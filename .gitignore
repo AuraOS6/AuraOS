@@ -1,0 +1,4 @@
+# Local build/test caches. Distribution output is kept under 编译产物/.
+用户源码/Aura桌面2.0/target/
+**/__pycache__/
+*.pyc
