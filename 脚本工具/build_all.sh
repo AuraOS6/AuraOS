@@ -70,11 +70,11 @@ else
     echo "  提示：没有 Rust 工具链时 ISO 仍可生成，但桌面包缺失。"
 fi
 
-# 2c) Rust 内置应用：任务管理器 / 文件管理器 / 设置。
+# 2c) Rust 内置应用：任务管理器 / 设置 / 文件管理器 / 计算器 / 记事本。
 # ISO 的快捷方式目录 /usr/root/zm 直接收录这些包；不打包则桌面只有壁纸和 Dock，
 # 开始菜单/桌面图标/快捷键找不到任何 Aura 应用。
 if command -v cargo > /dev/null 2>&1; then
-    step "2c) Rust 内置应用：任务管理器 / 文件管理器 / 设置" "$LOG_DIR/内置应用.log" \
+    step "2c) Rust 内置应用：任务管理器 / 设置 / 文件管理器 / 计算器 / 记事本" "$LOG_DIR/内置应用.log" \
          bash "$APP/build_zm.sh"
 else
     echo "=== 2c) 跳过 Rust 内置应用（未找到 cargo）==="

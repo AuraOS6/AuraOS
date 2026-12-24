@@ -5,7 +5,7 @@
 #   make apps       只构建用户态应用（.aua）
 #   make terminal   只构建终端
 #   make desktop    只构建 Rust 桌面（需要 cargo）
-#   make builtin-apps  构建任务管理器/文件管理器/设置三个 Rust 应用
+#   make builtin-apps  构建任务管理器/设置/文件管理器/计算器/记事本五个 Rust 应用
 #   make kernel     只编译内核
 #   make iso        只打包 ISO（前提：应用/内核已构建）
 #   make test       调度器冒烟测试（用户态，不需要虚拟机）
