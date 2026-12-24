@@ -303,9 +303,9 @@ $(BUILD_DIR)/软件包服务.elf: $(SVC_PKG_OBJS) $(LIBC_OBJS)
 服务/deb_local_payload.c:
 	@echo "错误: 缺少 服务/deb_local_payload.c（仓库应自带该文件）" >&2; exit 1
 
-$(BUILD_DIR)/debin.elf: $(BUILD_DIR)/as/debin.o $(BUILD_DIR)/服务/deb_local_payload.o $(LIBC_OBJS)
+$(BUILD_DIR)/debin.elf: $(BUILD_DIR)/服务/debin.o $(BUILD_DIR)/服务/deb_local_payload.o $(LIBC_OBJS)
 	@mkdir -p "$(dir $@)"
-	$(LD) $(LDFLAGS) --defsym=BASE=$(BASE_LINK) -o $@ $(BUILD_DIR)/as/debin.o $(BUILD_DIR)/服务/deb_local_payload.o $(LIBC_OBJS)
+	$(LD) $(LDFLAGS) --defsym=BASE=$(BASE_LINK) -o $@ $(BUILD_DIR)/服务/debin.o $(BUILD_DIR)/服务/deb_local_payload.o $(LIBC_OBJS)
 
 # --- [瘦身] 用户态服务程序: 窗口管理服务 (迁出内核的模块) ---
 $(BUILD_DIR)/窗口管理服务.elf: $(SVC_WM_OBJS) $(LIBC_OBJS)
