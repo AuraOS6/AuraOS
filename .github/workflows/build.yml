@@ -13,7 +13,21 @@ jobs:
       - name: 安装依赖
         run: |
           sudo apt-get update
-          sudo apt-get install -y build-essential xorriso mtools grub-pc-bin
+          sudo apt-get install -y build-essential python3 xorriso mtools \
+              grub-pc-bin grub-efi-amd64-bin grub-common
+
+      - name: 安装 Rust nightly 工具链
+        run: rustup toolchain install nightly --component rust-src
+
+      - name: 编译用户态应用与终端
+        run: |
+          make apps
+          make terminal
+
+      - name: 编译 Rust 桌面与内置应用
+        run: |
+          make desktop
+          make builtin-apps
 
       - name: 编译内核
         run: make kernel
@@ -21,7 +35,11 @@ jobs:
       - name: 调度器冒烟测试
         run: make test
 
-      - name: 校验内核产物
+      - name: 打包 ISO
+        run: make iso
+
+      - name: 校验构建产物
         run: |
           test -f 编译产物/内核构建/AuraOS-kernel.elf
-          ls -lh 编译产物/内核构建/AuraOS-kernel.elf
+          test -f 编译产物/AuraOS.iso
+          ls -lh 编译产物/内核构建/AuraOS-kernel.elf 编译产物/AuraOS.iso

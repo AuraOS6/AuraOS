@@ -14,7 +14,7 @@
 set -e
 
 # K62d: 强制 UTF-8 locale——中文 .aua 文件名(basename/cp/环境变量)在 C locale 下
-#   会乱码, 导致 limine.conf 的 module_string 丢中文 → 内核 VFS 注册失败。
+#   会乱码, 导致 grub.cfg 的 module_string 丢中文 → 内核 VFS 注册失败。
 export LC_ALL=zh_CN.UTF-8 LANG=zh_CN.UTF-8
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
@@ -27,16 +27,16 @@ ISO_DIR="$OUT_ROOT/镜像暂存"
 ISO="${ISO_OUT:-$OUT_ROOT/AuraOS.iso}"
 MANIFEST="$OUT_ROOT/内核构建/fs_manifest.h"
 
-# [瘦身] 纯命令行版开关: 设为 1 时, ISO 只含 内核 + cm/终端模块(含 cm/命令 命令包),
-#   不收集 as/ 桌面应用、limine.conf 只留 Console(term=1) 单条目、不进桌面。
+# [瘦身] 纯命令行版开关: 设为 1 时, ISO 只含 内核 + 终端 tty(含命令包等),
+#   不收集桌面应用、grub.cfg 只保留终端与关机等条目、不进桌面。
 #   用法: make iso-console   (等价 CONSOLE_ONLY=1 bash build_iso.sh)
 CONSOLE_ONLY="${CONSOLE_ONLY:-0}"
-export CONSOLE_ONLY          # python 段(limine.conf 生成)也要读它
+export CONSOLE_ONLY          # python 段(grub.cfg 生成)也要读它
 
 # 【2026-11-07】第 1 代 dt HTML 桌面（C 引擎 + Aura桌面.html + 图标/壁纸）已彻底退休。
 #   桌面由 Rust 的 run/Aura图形引擎2.0/ 承担。旧 dt 渲染引擎**既不编译、也不进镜像**：
 #     · Aura渲染引擎.aua（旧 HTML 桌面宿主）—— 见下方 run/ 收集循环的硬排除
-#     · dt 素材（HTML/图标/壁纸/软件页/limine 壁纸）默认不进 ISO，DT_ASSETS=1 才拷素材
+#     · dt 素材（HTML/图标/壁纸/软件页/引导壁纸）默认不进 ISO，DT_ASSETS=1 才拷素材
 #   dt/ 源码保留在工作区供查阅，但 Makefile 不再有任何生成旧引擎 ELF/.aua 的规则。
 DT_ASSETS="${DT_ASSETS:-0}"
 
@@ -182,7 +182,7 @@ if [ "${MINI_GUI:-0}" = 1 ]; then
         echo "  [MINI_GUI] 未找到 $DESKTOP_APP —— 本次镜像不带桌面（只出终端）"
     fi
     # 【2026-11-07 修复】终端 tty 必须常驻精简集：
-    #   · limine 的 Console 菜单项 cmdline 是 init=run/Aura终端tty/Aura终端tty.aua；
+    #   · GRUB 的终端菜单项 cmdline 是 init=run/Aura终端tty/Aura终端tty.aua；
     #   · 桌面里的"终端"应用也从同一个包加载。
     #   精简集漏掉它的表现（实测）：进 Console 后无限刷
     #     "[AURA] 读取失败: run/Aura终端tty/Aura终端tty.aua"
@@ -258,7 +258,7 @@ if [ "$CONSOLE_ONLY" != 1 ]; then
     done
 fi
 
-# 桌面菜单项只在桌面包真的进镜像时才生成 —— 否则 limine 会引导一个不存在的
+# 桌面菜单项只在桌面包真的进镜像时才生成 —— 否则 GRUB 会引导一个不存在的
 # init=run/... 模块，内核只能报"读取失败"。
 HAS_DESKTOP=0
 for hf in "${aura_files[@]}"; do
@@ -276,7 +276,7 @@ if [ "$DT_ASSETS" = 1 ] && [ -f "$DT_HTML_SRC" ]; then
 fi
 # 终端模块(Aura终端tty)已并入 run/ 分包收集，不再单独列出。
 # K93: 独立命令包打包为单个"命令包仓库" run/命令.pack ——
-#   引导器(limine)对单个菜单条目的模块解析存在截断(约第 30 个模块后丢弃),
+#   引导器(limine 时期发现)对单个菜单条目的模块解析存在截断(约第 30 个模块后丢弃),
 #   129 个 .ml 逐个作模块会导致 ls/tar 等字典序靠后的命令包全部丢失
 #   (终端报 "读取失败" 并回退内置实现)。改为打包成单个模块, 由内核
 #   install_iso_apps 按内部目录解包注册到 VFS run/命令/。
@@ -524,7 +524,7 @@ fi
 # ---------- 6z. 桌面页面素材: run/Aura桌面图标/*.png ----------
 #   Aura桌面.html 用【文档相对路径】引用图标(src="Aura桌面图标/此电脑.png")。
 #   浏览器语义下这些路径相对文档所在目录, 即 ISO 的 run/ —— 所以素材就按原样
-#   放在 Aura桌面.html 旁边, 逐文件作为 limine module 传入; 内核只做"模块 → VFS 文件"
+#   放在 Aura桌面.html 旁边, 逐文件作为 GRUB module2 传入; 内核只做"模块 → VFS 文件"
 #   的通用搬运(不按后缀过滤、不认识任何具体目录名), 由宿主按文档目录解析相对路径。
 #   ASSETS=0 可关闭(只打页面本身)。
 if [ "$DT_ASSETS" = 1 ] && [ -d "$EXTRA_ASSET_ROOT/Aura桌面图标" ]; then
@@ -649,7 +649,7 @@ fi
 
 # ---------- 7. 本地 deb 包 -> ISO usr/<默认账户>/<文档>/ ----------
 # 2026-11-02: deb 已随 rootfs.pack 进 VFS(条目路径就是 usr/<账户>/<文档>/<deb>),
-#   不再作为独立 limine 模块 —— 旧做法会被 basename 处理成 /run/<deb>, 路径错误。
+#   不再作为独立 GRUB 模块 —— 旧做法会被 basename 处理成 /run/<deb>, 路径错误。
 #   这里仅保留 ISO 内的实体副本, 便于光盘检查; VFS 内容以 rootfs.pack 为准。
 # 【2026-11-06】测试 deb(aura-hello) 无实际用途，默认不再进 ISO；
 #   需要时 DEB_ASSETS=1。
@@ -673,13 +673,12 @@ else
     echo "  (跳过: 无 $DEBSRC 目录)"
 fi
 
-# ---------- Limine 菜单外观：壁纸 ----------
-# Limine 12 的图形菜单支持 PNG/JPEG/BMP/QOI 壁纸。这里复用桌面的"夜空"壁纸,
+# ---------- GRUB 菜单外观：壁纸 ----------
+# GRUB 图形菜单支持 PNG/JPEG 等壁纸。这里复用桌面的"夜空"壁纸,
 # 让引导界面与进入系统后是同一套视觉。找不到文件就退化成纯色主题。
 # 【壁纸 2026-11-05】按用户要求换回 壁纸2.png（1920×1080 / 1.6MB）。
-#   之前试过 壁纸3（2560×1440 / 4.2MB），Limine 在 UEFI 下解码要 ~15MB 固件堆，
-#   实测会让随后读内核时 VirtualBox 的 EnhancedFatDxe 报 #PF（菜单后卡住）。
-#   壁纸2 尺寸/内存都更小，且已有实测可用记录，故回到它。
+#   （历史备注：limine 时期 2560×1440 壁纸在 UEFI 下会耗尽固件堆导致读内核 #PF，
+#   故选用更小的壁纸2。）
 # 壁纸取"内核源码/主题/"目录（引导界面素材目录），找不到再回退桌面壁纸。
 #   GRUB 主题文件（theme.txt / background.png / select_*.png）由下面 python 段
 #   生成到 boot/grub/themes/auraos/；此处只定位源图。
@@ -729,15 +728,12 @@ if os.environ.get('CMDLINE_EXTRA'):
 #   init=<模块路径>  要加载并循环重启的用户态模块
 #   headless=1       无窗口环境(BSP 主线同步运行), 缺省则作为调度任务
 #   poweroff=1       内核执行关机(ACPI)
-# 【菜单默认项 2026-11-05】桌面放在第一项: 开机 10 秒无操作直接进图形桌面,
-#   命令行退到第二项(原来的默认)。要回到"默认命令行"就跟 Console 行对调。
-#   注意: Limine 用 CP437 点阵字库, 标题必须是 ASCII —— 写中文会变乱码,
-#   所以中文说明放在 comment 之外用英文(comment 同样是 CP437)。
+# 【菜单默认项】有桌面包时终端排第一项、桌面排第二项并用 set default=1 默认高亮桌面
+#   （见下方 _default = 1）；没有桌面包时默认高亮终端项。
+#   标题按 UTF-8 写入 grub.cfg，中文由 unicode.pf2 显示；英文说明写在菜单项上方注释。
 _has_desktop = os.environ.get('HAS_DESKTOP') == '1'
-# 【2026-11-09 ring3 灰度】终端 tty 已在 CPL3 跑通（页表 U 位 + LSTAR 入口 + 蹦床导出）:
-#   这两项 Console 默认带 ring3=1，ring3path 限定只有 tty 进 CPL3；
-#   桌面/文件管理器等仍是 ring0，逐个迁移。要临时关掉: CMDLINE_EXTRA='ring3=0' 不生效
-#   —— cmdline_has 只认 ring3=1，直接改这两行或临时注释。
+# 【ring3 兼容参数】所有 .aua 已固定进入 CPL3；ring3=1 / ring3path= 仅作为兼容参数
+#   保留在终端菜单命令行中，不再决定特权级。
 _r3 = ' ring3=1 ring3path=Aura终端tty'
 if os.environ.get('CONSOLE_ONLY') == '1' or not _has_desktop:
     entries = [
@@ -1043,7 +1039,7 @@ done
 #   【本地包】预置进用户目录（/usr/root/wd = 管理员"我的文档"），
 #   这样可以在不依赖网络的前提下验证 "deb 装载 → 解包 → 安装 → 运行" 全链路。
 #   来源固定为仓库内 用户源码/deb包/，避免产物被清理后丢失。
-#   【已上移到 limine.conf 生成之前】—— 模块行必须参与配置生成，
+#   【已上移到 grub.cfg 生成之前】—— 模块行必须参与配置生成，
 #   放在这里（生成之后）会无效。此处保留说明以免后人再放错位置。
 
 echo "=== 目录树已生成, 结构如下 ==="
@@ -1052,7 +1048,7 @@ echo "=== 目录树已生成, 结构如下 ==="
 # ---------- 8. 打包 ISO (GRUB2 + grub-mkrescue) ----------
 #   grub-mkrescue 直接吃"目录树 + boot/grub/grub.cfg":
 #     · i386-pc  (BIOS/El Torito no-emul) 与 x86_64-efi (UEFI) 一次生成;
-#     · 不再需要任何预编译引导器镜像 (原 limine-uefi-cd.bin / BOOTX64.EFI 已删除);
+#     · 不再需要任何预编译引导器镜像 (原 limine 时期的 limine-uefi-cd.bin / BOOTX64.EFI 已删除);
 #     · grub-mkrescue 会自行调用 xorriso, 参数经 "--" 透传给 xorriso。
 echo "  使用引导器: $GRUB_MKRESCUE ($("$GRUB_MKRESCUE" --version 2>/dev/null | head -1))"
 rm -f "$ISO"

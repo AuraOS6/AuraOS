@@ -50,9 +50,9 @@ rustup toolchain install nightly --component rust-src
 make            # 用户态应用 → 终端 → Rust 桌面 → 内核 → ISO
 ```
 
-生成的镜像位于 `编译产物/AuraOS.iso`，中间编译产物也统一放在 `编译产物/`。根 `make` 产出的 ISO 是精简桌面集，包含文本终端与 Rust 桌面；`make clean` 会清理中间产物但保留最终 ISO。使用 VirtualBox 启动（需要已有名为 `AuraOS` 的虚拟机）：
+生成的镜像位于 `编译产物/AuraOS.iso`，中间编译产物也统一放在 `编译产物/`。根 `make` 产出的 ISO 是精简桌面集，包含文本终端、Rust 桌面及五个内置应用（任务管理器、设置、文件管理器、计算器、记事本）；`make clean` 会清理中间产物但保留最终 ISO。使用 VirtualBox 启动（需要已有名为 `AuraOS` 的虚拟机）：
 
-**直接下载最新镜像：** [AuraOS.iso（25.6 MB）](https://github.com/AuraOS6/AuraOS/raw/refs/heads/main/%E7%BC%96%E8%AF%91%E4%BA%A7%E7%89%A9/AuraOS.iso)
+**直接下载最新镜像：** [AuraOS.iso（约 67 MB）](https://github.com/AuraOS6/AuraOS/raw/refs/heads/main/%E7%BC%96%E8%AF%91%E4%BA%A7%E7%89%A9/AuraOS.iso)
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File 脚本工具\run_vm.ps1 -VmName "AuraOS" -Headless
@@ -91,12 +91,12 @@ AuraOS/
 
 AuraOS 仍处于早期开发阶段，接口与行为会持续演进。当前版本的已知情况：
 
-- **ring3 为实验性灰度**：默认终端菜单项以 ring3 运行；桌面及其余应用仍主要在 ring0 运行。当前同一时刻只允许一个 ring3 应用，其他符合条件的新加载会降级为 ring0；当前版本还不把 ring3 作为可依赖的安全隔离边界，相关入口与权限模型仍在加固中。
+- **所有 `.aua` 应用统一在 CPL3（ring3）运行**：加载器为每个应用建立独立页表并通过 `iretq` 进入 CPL3，不再按路径过滤或把并发应用降级到 ring0；每个任务拥有独立的内核入口栈、用户返回现场和蹦床表，调度切换时恢复对应的 CR3 与现场。`ring3=1`、`ring3path=` 仅作为兼容参数保留。CPL3 权限模型与内核入口仍在持续加固，暂不应将其视为完整的安全隔离边界。
 - **用户态服务回复路径未接通**：用户态服务宿主的自动启动暂时关闭，`0x0600` 的跨域调用目前使用内核内注册的处理函数来演示。
 - **AHCI 只读**：块设备层的 AHCI 后端目前只登记了读路径，暂不支持经 AHCI 写盘；NVMe 与 virtio-blk 支持读写。
 - **VFS 持久化仅支持显式回写**：普通 VFS 写入只修改内存 inode；只有通过 `sys_mount_fat` 投影的普通文件，在调用 `fsync` 时才会把当前内容写回 FAT。其他 VFS inode 的 `fsync` 返回 `EOPNOTSUPP`，`close` 也不保证落盘。
 - **自动化测试覆盖有限**：目前只有调度器的阻塞/唤醒与定时睡眠两个用户态探针接入 `make test`，尚无自动化的文件系统、网络和虚拟机启动测试。
-- **默认镜像**：包含终端、桌面，以及可直接打开的 Aura 任务管理器、文件管理器和设置；软件包等开发工具仍可按需单独构建。
+- **默认镜像**：包含终端、Rust 桌面，以及可直接打开的 Aura 任务管理器、设置、文件管理器、计算器和记事本；debin、软件包服务等开发与服务工具仍可按需单独构建。
 
 ## 参与贡献
 
