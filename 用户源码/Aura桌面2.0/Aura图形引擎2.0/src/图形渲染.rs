@@ -25,6 +25,79 @@ pub fn 变体选择符(c: char) -> bool {
     matches!(c as u32, 0xFE0E | 0xFE0F)
 }
 
+/// 统一窗口宿主的平移画布：把应用按客户区(0,0)绘制的坐标映射到桌面大画布上，
+/// 并把应用内部裁剪限制在宿主给它的窗口+dirty区域内。应用源码无需知道
+/// 自己是被桌面包成窗口，还是被独立运行时驱动。
+pub struct 平移画布<'a> {
+    内: &'a mut dyn 画布,
+    横: i32,
+    纵: i32,
+    宽: u32,
+    高: u32,
+    允许: 矩形,
+    裁剪: 矩形,
+}
+
+impl<'a> 平移画布<'a> {
+    pub fn 新(内: &'a mut dyn 画布, 横: i32, 纵: i32, 宽: u32, 高: u32, 宿主裁剪: 矩形) -> Self {
+        let 自己 = 矩形::新(横, 纵, 宽, 高);
+        let 允许 = 宿主裁剪.相交(&自己).unwrap_or(矩形::零());
+        let 局部 = 矩形::新(允许.x.saturating_sub(横), 允许.y.saturating_sub(纵), 允许.宽, 允许.高);
+        let mut 画 = Self { 内, 横, 纵, 宽, 高, 允许: 局部, 裁剪: 局部 };
+        画.应用裁剪();
+        画
+    }
+
+    fn 应用裁剪(&mut self) {
+        let c = self.裁剪;
+        self.内.设裁剪(矩形::新(c.x + self.横, c.y + self.纵, c.宽, c.高));
+    }
+    fn 盒(&self, 盒: 矩形) -> 矩形 {
+        矩形::新(盒.x + self.横, 盒.y + self.纵, 盒.宽, 盒.高)
+    }
+}
+
+impl<'a> 画布 for 平移画布<'a> {
+    fn 宽(&self) -> u32 { self.宽 }
+    fn 高(&self) -> u32 { self.高 }
+    fn 填像素(&mut self, x: i32, y: i32, 色: 颜色) {
+        self.内.填像素(x + self.横, y + self.纵, 色);
+    }
+    fn 填像素原样(&mut self, x: i32, y: i32, 色: 颜色) {
+        self.内.填像素原样(x + self.横, y + self.纵, 色);
+    }
+    fn 读像素(&self, x: i32, y: i32) -> Option<颜色> {
+        self.内.读像素(x + self.横, y + self.纵)
+    }
+    fn 填矩形(&mut self, 盒: 矩形, 色: 颜色) { self.内.填矩形(self.盒(盒), 色); }
+    fn 拷贝(&mut self, 目标: 矩形, 源: &[u32], 源跨距: u32) {
+        self.内.拷贝(self.盒(目标), 源, 源跨距);
+    }
+    fn 毛玻璃(&mut self, 盒: 矩形, 圆角: u16, 半径: u8, 色调: 颜色) {
+        self.内.毛玻璃(self.盒(盒), 圆角, 半径, 色调);
+    }
+    fn 文本(&mut self, 位置: 点, 内容: &str, 色: 颜色, 字号: u16) {
+        self.内.文本(点::新(位置.x + self.横, 位置.y + self.纵), 内容, 色, 字号);
+    }
+    fn 文本加粗(&mut self, 位置: 点, 内容: &str, 色: 颜色, 字号: u16) {
+        self.内.文本加粗(点::新(位置.x + self.横, 位置.y + self.纵), 内容, 色, 字号);
+    }
+    fn 彩色字形(&mut self, 盒: 矩形, 码: u32, 底色: 颜色) { self.内.彩色字形(self.盒(盒), 码, 底色); }
+    fn 彩色字形镜像(&mut self, 盒: 矩形, 码: u32, 底色: 颜色) { self.内.彩色字形镜像(self.盒(盒), 码, 底色); }
+    fn 图标(&mut self, 盒: 矩形, 源: &[u8], 宽: u32, 高: u32) { self.内.图标(self.盒(盒), 源, 宽, 高); }
+    fn 彩色字形圆盘(&mut self, 盒: 矩形, 码: u32, 底色: 颜色, 角度: u16, 镜像: bool) {
+        self.内.彩色字形圆盘(self.盒(盒), 码, 底色, 角度, 镜像);
+    }
+    fn 字符宽(&self, c: char, 字号: u16) -> u32 { self.内.字符宽(c, 字号) }
+    fn 文本度量(&self, 内容: &str, 字号: u16) -> u32 { self.内.文本度量(内容, 字号) }
+    fn 文本行高(&self, 字号: u16, 行高: u16) -> u32 { self.内.文本行高(字号, 行高) }
+    fn 设裁剪(&mut self, 盒: 矩形) {
+        self.裁剪 = 盒.相交(&self.允许).unwrap_or(矩形::零());
+        self.应用裁剪();
+    }
+    fn 提交(&mut self) { self.内.提交(); }
+}
+
 /// 绘制后端。所有方法都只写像素，不做布局、不做样式继承。
 pub trait 画布 {
     fn 宽(&self) -> u32;
@@ -505,6 +578,37 @@ fn 铺底(目标: &mut dyn 画布, 区: 矩形, 底: 底图<'_>) {
             let 下 = 区.下();
             let 末列 = 跨距 - 1;
             let 末行 = 高 - 1;
+            let 区宽 = (右 - 区.x as i64).max(0) as usize;
+            if 区.x >= 0 && 区.y >= 0 && 区宽 <= 2048 && 跨距 <= 65535 && 区.宽 as usize == 区宽
+                && 右 <= 屏宽 as i64 && 下 <= 屏高 as i64
+            {
+                /* 常见整屏/大窗拖动：最近邻铺壁纸时逐像素两次除法+虚调用
+                   曾占满软件帧预算。这里一帧只算一次x映射，每个扫描行先填
+                   局部行缓冲，再整行批量拷入画布（32个像素只标一次瓦片）。 */
+                let mut 映射 = [0u16; 2048];
+                let mut i = 0usize;
+                while i < 区宽 {
+                    let sx = (((区.x as u32 + i as u32) * 跨距) / 屏宽).min(末列);
+                    映射[i] = sx as u16;
+                    i += 1;
+                }
+                let mut 行缓冲 = [0u32; 2048];
+                let mut y = 区.y;
+                while y < 下 as i32 {
+                    let sy = ((y as u32 * 高) / 屏高).min(末行) as usize;
+                    let 行基 = sy * 跨距 as usize;
+                    let mut k = 0usize;
+                    while k < 区宽 {
+                        if let Some(v) = 源.get(行基 + 映射[k] as usize) {
+                            行缓冲[k] = *v;
+                        }
+                        k += 1;
+                    }
+                    目标.拷贝(矩形::新(区.x, y, 区宽 as u32, 1), &行缓冲[..区宽], 区宽 as u32);
+                    y += 1;
+                }
+                return;
+            }
             let mut y = 区.y;
             while (y as i64) < 下 {
                 if y < 0 {

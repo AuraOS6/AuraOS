@@ -39,6 +39,9 @@ mod 图标池;
 #[path = "壁纸池.rs"]
 #[allow(unsafe_code)]
 pub mod 壁纸池;
+#[path = "壁纸缩略缓存.rs"]
+#[allow(unsafe_code)]
+mod 壁纸缩略缓存;
 
 pub use 宿主::{宿主 as 宿主接口, 时刻};
 pub use 状态::{主题, 桌面状态, 桌面项, 运行窗口项, 运行窗口最多};

@@ -141,27 +141,49 @@ impl 窗口层 {
             return true;
         }
 
-        let mut 结构变 = self.上次数 != self.用量 || self.上次焦点 != self.焦点;
-        if !结构变 {
+        /* 纯几何变化不再退化整屏：窗口拖动每帧移动几像素，只需旧/新盒。
+           旧位置重合成会露出桌面/下层窗口，新位置重合成会贴上新内容。
+           焦点、Z序、最优化、标题、认领等变化仍走整屏，先保证语义正确。 */
+        let mut 全屏变 = self.上次数 != self.用量 || self.上次焦点 != self.焦点;
+        let mut 有几何变 = false;
+        if !全屏变 {
             for i in 0..self.用量 {
                 let a = &self.上次项[i];
                 let b = &self.项[i];
-                if a.号 != b.号 || a.x != b.x || a.y != b.y || a.宽 != b.宽 || a.高 != b.高
-                    || a.层级 != b.层级 || a.最小化 != b.最小化 || a.最大化 != b.最大化
+                if a.号 != b.号 || a.层级 != b.层级 || a.最小化 != b.最小化 || a.最大化 != b.最大化
                     || a.标题长 != b.标题长 || a.标题[..a.标题长] != b.标题[..b.标题长]
                     || self.上次认领[i] != 当前认领[i]
                 {
-                    结构变 = true;
+                    全屏变 = true;
                     break;
+                }
+                if a.x != b.x || a.y != b.y || a.宽 != b.宽 || a.高 != b.高 {
+                    有几何变 = true;
                 }
             }
         }
 
         let mut 有脏 = false;
-        if 结构变 {
+        if 全屏变 {
             目标引擎.标记整屏();
             有脏 = true;
         } else {
+            if 有几何变 {
+                for i in 0..self.用量 {
+                    let a = &self.上次项[i];
+                    let b = &self.项[i];
+                    if a.x != b.x || a.y != b.y || a.宽 != b.宽 || a.高 != b.高 {
+                        if !a.最小化 {
+                            目标引擎.标记脏(a.盒());
+                            有脏 = true;
+                        }
+                        if !b.最小化 {
+                            目标引擎.标记脏(b.盒());
+                            有脏 = true;
+                        }
+                    }
+                }
+            }
             for i in 0..self.用量 {
                 let w = &self.项[i];
                 if !w.最小化 && 运行时::窗口脏(w.号) {
@@ -258,12 +280,18 @@ impl 窗口层 {
             return None;
         }
         let 工作高 = 屏.高.saturating_sub(任务栏高);
-        let 宽 = ((屏.宽 * 3) / 5)
+        let mut 宽 = ((屏.宽 * 3) / 5)
             .max(最小宽)
             .min(屏.宽.saturating_sub(40).max(最小宽));
-        let 高 = ((工作高 * 3) / 5)
+        let mut 高 = ((工作高 * 3) / 5)
             .max(最小高)
             .min(工作高.saturating_sub(40).max(最小高));
+        /* 计算器是竖式键盘应用：通用窗口的60%宽扁比例会把键盘拉得过宽。
+           只调整默认几何，之后仍由统一窗口层拖动/缩放，不与桌面源码耦合。 */
+        if 标题 == "计算器" {
+            宽 = 460u32.min(屏.宽.saturating_sub(40)).max(最小宽);
+            高 = 588u32.min(工作高.saturating_sub(40)).max(最小高);
+        }
         let 错开 = (self.用量 as i32 % 5) * 24;
         let x = ((屏.宽 as i32 - 宽 as i32) / 2 + 错开)
             .max(0)

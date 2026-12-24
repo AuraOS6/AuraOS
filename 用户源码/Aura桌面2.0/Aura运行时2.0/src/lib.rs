@@ -49,6 +49,8 @@ extern "C" {
     /// Ring3 下由加载器重定向到本任务堆窗；窗口像素与屏幕后备缓冲都从这里分配。
     fn kmalloc(size: usize, flags: u32) -> *mut u8;
     fn fbcon_get_fb_info(w: *mut u32, h: *mut u32, p: *mut u32, v: *mut *mut u32) -> i32;
+    /// virtio-gpu已接管时提交扫描输出；线性帧缓冲后端返回-1，调用方忽略。
+    fn aura_gpu_flush_rect(x: u32, y: u32, w: u32, h: u32) -> i32;
     fn fbcon_suspend();
     fn fbcon_char_width(cp: u32) -> i32;
     /// 字模【只读数据】查询：返回 32 字节 16x16 点阵，wide=1/2 列。
@@ -1012,6 +1014,7 @@ impl 屏幕画布 {
             self.排空累计(宽 as u32);
             y += 1;
         }
+        unsafe { aura_gpu_flush_rect(x0 as u32, y0 as u32, 宽 as u32, (y1 - y0) as u32); }
     }
 
     fn 清待呈位图(&mut self) {
@@ -1132,10 +1135,21 @@ impl 屏幕画布 {
         if sw == 0 || sh == 0 || dw == 0 || dh == 0 {
             return;
         }
-        self.标待呈(dx, dy, dx.saturating_add(dw as i32), dy.saturating_add(dh as i32));
-        for oy in 0..dh {
+        /* 只扫描当前裁剪区内的目标像素。旧实现每个图标都缩放整张256×256，
+           即使拖拽脏区只有几十像素；与光标/窗口无关的99%工作在取像素里被剪掉。 */
+        let x0 = dx.max(self.裁剪x0);
+        let y0 = dy.max(self.裁剪y0);
+        let x1 = dx.saturating_add(dw as i32).min(self.裁剪x1);
+        let y1 = dy.saturating_add(dh as i32).min(self.裁剪y1);
+        if x1 <= x0 || y1 <= y0 {
+            return;
+        }
+        self.标待呈(x0, y0, x1, y1);
+        for py in y0..y1 {
+            let oy = (py - dy) as u32;
             let sy = ((oy as u64) * sh as u64 / dh as u64) as usize;
-            for ox in 0..dw {
+            for px in x0..x1 {
+                let ox = (px - dx) as u32;
                 let sx = ((ox as u64) * sw as u64 / dw as u64) as usize;
                 let i = (sy * sw as usize + sx) * 4;
                 if i + 3 >= 源.len() {
@@ -1145,8 +1159,6 @@ impl 屏幕画布 {
                 if a == 0 {
                     continue;
                 }
-                let px = dx + ox as i32;
-                let py = dy + oy as i32;
                 let 旧 = self.取像素(px, py);
                 let ia = 255 - a;
                 let r = 源[i + 2] as u32;
@@ -1158,18 +1170,14 @@ impl 屏幕画布 {
                 self.盒内点(px, py, 0xFF000000u32 | (nr << 16) | (ng << 8) | nb);
             }
             // 图标/彩色字形按行写，每行也给 8042 一次喘息，别让大位图饿死鼠标。
-            self.排空累计(dw);
+            self.排空累计((x1 - x0) as u32);
         }
     }
 
     /// 在盒子内画一个字：铺格底 → 彩色字库优先 → 16x16 单色点阵。
     fn 盒内字形(&mut self, cp: u32, x: i32, y: i32, 宽: i32, fg: u32, bg: u32) {
-        self.标待呈(x, y, x.saturating_add(宽), y.saturating_add(16));
-        for dy in 0..16 {
-            for dx in 0..宽 {
-                self.盒内点(x + dx, y + dy, bg);
-            }
-        }
+        // 字格底走裁剪后的批量矩形，不再为裁剪区外逐像素空转。
+        self.填矩形(矩形::新(x, y, 宽.max(0) as u32, 16), 颜色::从ARGB(bg));
         // 字模只从 fbcon 取【只读数据】，栅格化（写哪个缓冲、怎么裁剪）
         // 全部由 Rust 决定；fbcon 不再参与任何像素写入。
         let mut 彩 = [0u8; 32 * 32 * 4];
@@ -1193,11 +1201,16 @@ impl 屏幕画布 {
         unsafe { core::ptr::copy_nonoverlapping(模, 位图.as_mut_ptr(), 32) };
         let 点宽 = if 列 == 2 { 16 } else { 8 };
         for row in 0..16i32 {
+            let py = y + row;
+            if py < self.裁剪y0 || py >= self.裁剪y1 {
+                continue;
+            }
             let 行 = ((位图[row as usize * 2] as u16) << 8)
                 | 位图[row as usize * 2 + 1] as u16;
             for col in 0..点宽 {
-                if (行 >> (15 - col)) & 1 != 0 {
-                    self.盒内点(x + col, y + row, fg);
+                let px = x + col;
+                if px >= self.裁剪x0 && px < self.裁剪x1 && (行 >> (15 - col)) & 1 != 0 {
+                    self.盒内点(px, py, fg);
                 }
             }
         }
@@ -1574,21 +1587,17 @@ impl 画布 for 屏幕画布 {
                 continue;
             }
             self.标待呈(目标.x + x0, 目y, 目标.x + x1, 目y + 1);
-            let mut 列 = x0 as u32;
-            let 止 = x1 as u32;
-            while 列 < 止 {
-                let 源i = (行 as usize) * (源跨距 as usize) + 列 as usize;
-                if let Some(色) = 源.get(源i) {
-                    let 目x = 目标.x + 列 as i32;
-                    unsafe {
-                        *self
-                            .基址
-                            .add(目y as usize * self.跨距像素 as usize + 目x as usize) = *色;
-                    }
+            let 列 = x0 as usize;
+            let 长 = (x1 - x0) as usize;
+            let 源i = (行 as usize) * (源跨距 as usize) + 列;
+            let 目i = 目y as usize * self.跨距像素 as usize + (目标.x + 列 as i32) as usize;
+            if 长 > 0 && 源i.saturating_add(长) <= 源.len() {
+                unsafe {
+                    // 整行像素顺序不变，批量拷贝替代逐像素 get/写指针。
+                    core::ptr::copy(源.as_ptr().add(源i), self.基址.add(目i), 长);
                 }
-                列 += 1;
             }
-            self.排空累计(止 - x0 as u32);
+            self.排空累计(长 as u32);
             行 += 1;
         }
     }
@@ -1608,7 +1617,9 @@ impl 画布 for 屏幕画布 {
                 continue;
             }
             let 宽 = 列 * 8;
-            if 位置.y + 16 <= self.裁剪y0 || 位置.y >= self.裁剪y1 || x >= self.裁剪x1 {
+            if 位置.y + 16 <= self.裁剪y0 || 位置.y >= self.裁剪y1
+                || x >= self.裁剪x1 || x + 宽 <= self.裁剪x0
+            {
                 x += 宽;
                 continue;
             }
@@ -2360,8 +2371,13 @@ pub fn 媒体内存重置() {
 /// 直接复用 用户源码/媒体/图像解码器.c（PNG/BMP，8bit RGB/RGBA）。
 /// 返回 ARGB 像素切片的生命周期仅到下次调用/重置；壁纸/图标应复制后保存。
 pub fn 解码PNG(路径: &[u8]) -> Option<(&'static [u32], u32, u32)> {
-    媒体内存重置();
     let 长 = 文件长度(路径) as usize;
+    解码PNG范围(路径, 0, 长)
+}
+
+/// 解码 PNG 所在的文件区间（壁纸归档中的原始 PNG 字节直接交给同一解码器）。
+pub fn 解码PNG范围(路径: &[u8], 偏移: u32, 长: usize) -> Option<(&'static [u32], u32, u32)> {
+    媒体内存重置();
     if 长 < 33 || 长 > 8 * 1024 * 1024 {
         return None;
     }
@@ -2371,7 +2387,7 @@ pub fn 解码PNG(路径: &[u8]) -> Option<(&'static [u32], u32, u32)> {
             return None;
         }
         let 切片 = core::slice::from_raw_parts_mut(源, 长);
-        if 读文件(路径, 切片) != 长 {
+        if 读文件范围(路径, 偏移, 切片) != 长 {
             return None;
         }
         let 位 = img_decode(源, 长);
@@ -2379,7 +2395,8 @@ pub fn 解码PNG(路径: &[u8]) -> Option<(&'static [u32], u32, u32)> {
             return None;
         }
         let 图 = &*位;
-        if 图.宽 == 0 || 图.高 == 0 || 图.宽 > 2560 || 图.高 > 1440 || 图.数据.is_null() {
+        /* 资源里有 3840×2160 壁纸；先完整解码到媒体 arena，再由壁纸池缩到持久缓冲。 */
+        if 图.宽 == 0 || 图.高 == 0 || 图.宽 > 3840 || 图.高 > 2160 || 图.数据.is_null() {
             return None;
         }
         let 数 = (图.宽 as usize).checked_mul(图.高 as usize)?;

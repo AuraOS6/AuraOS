@@ -1,0 +1,14 @@
+[package]
+name = "aura-calculator-2"
+version = "0.1.0"
+edition = "2021"
+description = "Aura 计算器 2.0 —— 独立窗口应用"
+
+[lib]
+name = "aura_calculator_2"
+path = "src/lib.rs"
+crate-type = ["rlib"]
+
+[dependencies]
+aura-graphics-engine-2 = { path = "../Aura图形引擎2.0" }
+aura-runtime-2 = { path = "../Aura运行时2.0" }

@@ -39,6 +39,7 @@ int nvme_模块注册总线(void);
 int virtio_blk_模块注册总线(void);
 int 键盘鼠标_模块注册总线(void);
 int 显示模块_模块注册总线(void);
+int 通用GPU驱动_模块注册总线(void);
 int ahci_模块注册总线(void);
 int virtio_net_模块注册总线(void);
 int e1000e_模块注册总线(void);

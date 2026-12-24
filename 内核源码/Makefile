@@ -84,6 +84,7 @@ LDFLAGS = -nostdlib -static -T linker.ld -z max-page-size=0x1000 \
 #   【链接顺序保持原样】运行库桩 先于 内存管理模块 等，避免弱符号/重复定义的解析顺序发生变化。
 C_SOURCES = $(SRC_DIR)/Aura内核/CPU初始化.c \
             $(SRC_DIR)/驱动文件(x86-64)/Aura显示.c \
+            $(SRC_DIR)/驱动文件(x86-64)/通用GPU驱动.c \
             $(SRC_DIR)/驱动文件(x86-64)/time_rt.c \
             $(SRC_DIR)/Aura内核/运行库桩.c \
             $(SRC_DIR)/Aura内核/中断初始化.c \

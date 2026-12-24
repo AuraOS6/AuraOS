@@ -1,0 +1,12 @@
+[package]
+name = "aura-file-picker-2"
+version = "0.1.0"
+edition = "2021"
+description = "Aura 2.0 全局位置选择器：真实目录浏览，供记事本、设置及统一宿主复用"
+[lib]
+name = "aura_file_picker_2"
+path = "src/lib.rs"
+crate-type = ["rlib"]
+[dependencies]
+aura-graphics-engine-2 = { path = "../Aura图形引擎2.0" }
+aura-runtime-2 = { path = "../Aura运行时2.0" }

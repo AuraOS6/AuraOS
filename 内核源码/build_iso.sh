@@ -117,7 +117,7 @@ shopt -s nullglob
 #   功能改由 dt/Aura桌面/Aura桌面.html 内的 HTML 应用承担 —— 同样排除残留包。
 # 【2026-11-07】Aura渲染引擎.aua 也排除：第 1 代 dt HTML 桌面宿主，源码树里
 #   还留着旧产物 run/Aura渲染引擎/Aura渲染引擎.aua，不排除就会被 glob 重新打进镜像。
-EXCLUDE_AS_DEFAULT="hello_usr.aua debin.aua 浏览器.aua 视频播放器.aua 终端.aua 窗口管理服务.aua 文件管理器.aua 任务管理器.aua 设置.aua Aura任务管理器.aua 文件管理器2.0.aua Aura渲染引擎.aua"
+EXCLUDE_AS_DEFAULT="hello_usr.aua debin.aua 浏览器.aua 视频播放器.aua 终端.aua 窗口管理服务.aua 文件管理器.aua 任务管理器.aua 设置.aua Aura任务管理器.aua 文件管理器2.0.aua Aura渲染引擎.aua 计算器.aua 记事本.aua"
 EXCLUDE_AS="${EXCLUDE_AS:-$EXCLUDE_AS_DEFAULT}"
 # 2026-11-06 应用分包：产物统一落在 编译产物/应用产物/<应用名>/<应用名>.aua，
 #   本脚本只从这里收集；旧的 用户源码/*.aua、终端源码/*.aua 扁平产物不再读取。
@@ -233,27 +233,28 @@ if [ ${#aura_files[@]} -gt 0 ]; then
     done
 fi
 
-# ---------- 6x2. 快捷方式目录 usr/root/zm/ ----------
-# 桌面启动时扫描 /usr/root/zm 下的 .aua 生成图标：目录里放什么就显示什么。
-# rootfs.pack 已建好 usr/root/zm（AURA_ACCOUNTS=root + AURA_USER_SUBDIRS 含 zm），
-# 这里只把包按模块注册进该目录；不再放 run/ 下，避免同一包在镜像里出现两份。
+# ---------- 6x2. 应用真实安装目录 /run/<应用名>/ ----------
+# 桌面启动时扫描 /run 下每个应用自己的目录并读取 <应用名>.aua。
+# 不再往 /usr/root/zm 复制整套应用包；那里只保留用户普通桌面文件。
+# GRUB 模块上限61，五个应用各一个模块，总计54。
 if [ "$CONSOLE_ONLY" != 1 ]; then
-    ZM_SUBDIR="usr/root/zm"
-    mkdir -p "$ISO_DIR/$ZM_SUBDIR"
     _zm_n=0
-    for _z in "Aura任务管理器" "设置" "文件管理器"; do
+    for _z in "Aura任务管理器" "设置" "文件管理器" "计算器" "记事本"; do
+        # 清掉旧版构建留在暂存区的快捷方式副本，应用只在 /run 存一份真实文件。
+        rm -f "$ISO_DIR/usr/root/zm/$_z.aua"
         _src="$APP_RUN_ROOT/$_z/$_z.aua"
         if [ ! -f "$_src" ]; then
-            echo "  [zm] 缺少 $_src —— 桌面不会显示该快捷方式"
+            echo "  [/run] 缺少 $_src —— 桌面不会显示该应用"
             continue
         fi
         _zm_n=$((_zm_n + 1))
         _stage="zm_${_zm_n}.aua"
         cp "$_src" "$STAGE_DIR/$_stage"
-        cp "$STAGE_DIR/$_stage" "$ISO_DIR/$ZM_SUBDIR/$_z.aua"
-        MODULE_LINES="${MODULE_LINES}    module_path: odd(1:):/${ZM_SUBDIR}/${_z}.aua"$'\n'
-        MODULE_LINES="${MODULE_LINES}    module_string: ${ZM_SUBDIR}/${_z}.aua"$'\n'
-        echo "  快捷方式: $ZM_SUBDIR/$_z.aua"
+        mkdir -p "$ISO_DIR/run/$_z"
+        cp "$STAGE_DIR/$_stage" "$ISO_DIR/run/$_z/$_z.aua"
+        MODULE_LINES="${MODULE_LINES}    module_path: odd(1:):/run/${_z}/${_z}.aua"$'\n'
+        MODULE_LINES="${MODULE_LINES}    module_string: run/${_z}/${_z}.aua"$'\n'
+        echo "  安装目录: run/$_z/$_z.aua"
     done
 fi
 
@@ -421,7 +422,7 @@ for acct in accounts:
 # --- 2) 系统目录骨架 + 真实模块字节(名字取自构建期清单, 内容取真实 .o) ---
 for d in ('auraos', 'auraos/aurakl', 'auraos/aurakl/内核组件',
           'auraos/驱动', 'auraos/系统配置',
-          'run', 'run/命令', 'run/软件', 'boot', 'etc'):
+          'run', 'boot', 'etc'):
     add_dir(d)
 
 manifest = os.path.join(kdir, 'build', 'fs_manifest.h')
@@ -559,14 +560,19 @@ if [ "$DT_ASSETS" = 1 ] && [ -d "$EXTRA_ASSET_ROOT/Aura壁纸" ]; then
     echo "  桌面壁纸: ${_wp_n} 张 → ${SW_DIR_NAME}/Aura壁纸/"
 fi
 
-# ---------- 6z4. Rust 桌面资源：四张 PNG 壁纸 + 用户目录 PNG 图标 ----------
+# ---------- 6z4. Rust 桌面资源：目录发现的 PNG 壁纸 + 固定槽位图标 ----------
 # 不编译进二进制，原图作为 VFS 模块直接进 /run/Aura桌面资源；运行时用
 # 用户源码/媒体/图像解码器.c 解码，切换壁纸无需重新打包壁纸像素表。
 AURA_RES_SRC="$SCRIPT_DIR/../用户源码/Aura桌面2.0/Aura桌面资源"
 if [ -d "$AURA_RES_SRC" ]; then
     # 扁平 ASCII 文件名：避免 GRUB module2 对空格/多级中文路径解析差异。
-    FLAT_SRC=(
-        "Aura壁纸/壁纸1.png" "Aura壁纸/壁纸2.png" "Aura壁纸/壁纸3.png" "Aura壁纸/壁纸4.png"
+    # 壁纸由资源目录现扫，不写死数量或文件名；顺序按自然序号，wall1..wallN。
+    WALL_FILES=()
+    while IFS= read -r _wf; do
+        [ -n "$_wf" ] && WALL_FILES+=("$_wf")
+    done < <(find "$AURA_RES_SRC/Aura壁纸" -maxdepth 1 -type f -iname '*.png' -print | sort -V)
+    # 图标固定槽位 res00..res37。
+    ICON_FILES=(
         "用户目录文件图标/主文件夹.png" "Aura桌面图标/文件夹.png" "用户目录文件图标/文档.png"
         "用户目录文件图标/图片.png" "用户目录文件图标/音乐.png" "用户目录文件图标/下载.png"
         "用户目录文件图标/视频.png" "Aura桌面图标/回收站.png" "Aura桌面图标/文本文档.png"
@@ -585,19 +591,42 @@ if [ -d "$AURA_RES_SRC" ]; then
     )
     _dst="$ISO_DIR/run/aura_res"
     mkdir -p "$_dst"
-    for _fi in "${!FLAT_SRC[@]}"; do
-        _rf="$AURA_RES_SRC/${FLAT_SRC[$_fi]}"
+    # GRUB 的 module2 列表在当前虚拟机只能稳定送入前 61 个。壁纸仍按原 PNG
+    # 字节保存（不转码、不硬编码），但每 4 张组成一个 AURAWAL1 归档模块：
+    # 原图不丢字节绝对路径信息由归档索引给出，桌面运行时读区间交同一个解码器。
+    _wall_n="${#WALL_FILES[@]}"
+    _pack_n=0
+    for ((_start=0; _start<_wall_n; _start+=4)); do
+        _pack_n=$((_pack_n + 1))
+        _pack_name="$(printf 'wallpapers%02d.pack' "$_pack_n")"
+        python3 - "$_dst/$_pack_name" "${WALL_FILES[@]:_start:4}" <<'PYWALL'
+import sys, struct
+out, srcs = sys.argv[1], sys.argv[2:]
+payload = bytearray()
+entries = []
+for src in srcs:
+    data = open(src, 'rb').read()
+    entries.append((12 + 8 * len(srcs) + len(payload), len(data)))
+    payload += data
+with open(out, 'wb') as f:
+    f.write(b'AURAWAL1' + struct.pack('<I', len(entries)))
+    for off, size in entries:
+        f.write(struct.pack('<II', off, size))
+    f.write(payload)
+PYWALL
+        MODULE_LINES="${MODULE_LINES}    module_path: odd(1:):/run/aura_res/${_pack_name}"$'\n'
+        MODULE_LINES="${MODULE_LINES}    module_string: run/aura_res/${_pack_name}"$'\n'
+    done
+    for _fi in "${!ICON_FILES[@]}"; do
+        _rf="$AURA_RES_SRC/${ICON_FILES[$_fi]}"
         [ -f "$_rf" ] || { echo "缺少资源: $_rf" >&2; exit 1; }
-        if [ "$_fi" -lt 4 ]; then
-            _rn="wall$((_fi + 1)).png"
-        else
-            _rn="$(printf 'res%02d.png' $((_fi - 4)))"
-        fi
+        _rn="$(printf 'res%02d.png' "$_fi")"
         cp -f "$_rf" "$_dst/$_rn"
         MODULE_LINES="${MODULE_LINES}    module_path: odd(1:):/run/aura_res/${_rn}"$'\n'
         MODULE_LINES="${MODULE_LINES}    module_string: run/aura_res/${_rn}"$'\n'
     done
-    echo "  Aura 桌面资源: 4 张壁纸 + 38 张图标 → run/aura_res/ (ASCII flat)"
+    [ "$_wall_n" -gt 0 ] || { echo "Aura壁纸目录没有 PNG" >&2; exit 1; }
+    echo "  Aura 桌面资源: ${_wall_n} 张壁纸原图 → ${_pack_n} 个 AURAWAL1 归档 + 38 张图标 → run/aura_res/"
 fi
 
 # ---------- 6z2. 桌面应用: run/软件/*.html ----------
@@ -736,9 +765,10 @@ else:
         ('关机', 'mouse=1 poweroff=1' + _extra,
          'Shut down the machine (ACPI)'),
     ]
-    # 开机默认进第一项(终端 tty)。用户 2026-11-13 明确要求默认第一个。
+    # 有桌面构建时默认高亮图形桌面：终端 tty 保留在第一项供调试，但无交互输入时
+    # 会停在文本模式/看起来黑屏，直接回车应当进入桌面。
     # 桌面项仍带 headless=1 —— 桌面直启走 run_user_app_sync(BSP 主线同步宿主)。
-    _default = 0
+    _default = 1
 
 # 生成时间写进菜单注释：磁盘上常有多个旧 ISO，看清时间才能确认读到本次构建的配置。
 stamp = time.strftime('%Y-%m-%d %H:%M:%S')
@@ -934,14 +964,16 @@ mkdir -p "$CMD"
 # 4.2 K71: 独立命令包 run/命令/*.ml (通用惯例: 一命令一文件;
 #     终端 execute_command 未命中内置命令时按名查找 run/命令/<name>.ml 执行)
 CMD2="$ISO_DIR/${SW_DIR_NAME}/命令"
-mkdir -p "$CMD2"
 if [ ${#cmd_dir_aura_files[@]} -gt 0 ]; then
+    mkdir -p "$CMD2"
     for hf in "${cmd_dir_aura_files[@]}"; do
         bn="$(basename "$hf")"
         cp "$hf" "$CMD2/$bn"
         echo "  嵌入命令包: $CMD2/$bn"
     done
 else
+    rmdir "$CMD2" 2>/dev/null || true
+    rmdir "$ISO_DIR/${SW_DIR_NAME}/软件" 2>/dev/null || true
     echo "!! 警告: ${SW_DIR_NAME}/命令/ 下没有任何 .ml（请先运行 终端源码/build_cmds.sh）"
 fi
 

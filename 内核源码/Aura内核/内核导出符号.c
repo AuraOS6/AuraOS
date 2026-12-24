@@ -189,6 +189,7 @@ extern int      iostat_enum(int index, uint32_t *tid_out,
 extern int      sys_trace_ctl(int mode);       /* 跟踪开关(strace) */
 extern long     sys_getrandom(void *buf, unsigned long len, unsigned int flags); /* 随机数(终端 shuf) */
 extern uint64_t 平台_取微秒(void);
+extern uint64_t 平台_取微秒_快速(void);
 /* [瘦身] 软件包管理(deb_install/pkg_*)已移出内核(实现源码: 用户源码/服务/
    软件包管理.c + 服务/deb_payload.c), 相关导出符号随之移除。 */
 extern int run_aura_app(const char *path, int argc, char **argv);   /* 终端 cmd_run 直接运行 .aua */
@@ -236,6 +237,7 @@ extern void ps2_input_poll(void);
 extern int  ps2_input_poll_ex(void);   /* : 取字节返回 1/无数据返回 0, 供应用循环排空 8042 */
 extern void usb_xhci_poll(void);
 extern bool gpu_fill_rect(uint32_t x, uint32_t y, uint32_t ww, uint32_t hh, uint32_t color);
+extern int aura_gpu_flush_rect(uint32_t x, uint32_t y, uint32_t w, uint32_t h);
 extern void halt(void);
 extern int  aura_read_meta(const char *path, char *out_display, int *out_icon, uint32_t *out_color);
 /* [瘦身] 壁纸引擎/壁纸素材已迁用户态(壁纸服务.aua)——wall_boot 等符号经下方
@@ -880,7 +882,9 @@ static const ksym_t g_kernel_exports[] = {
      * 处置: 在导出表登记英文别名, 指向同一内核实现(语义完全一致:
      *   platform_get_time_us ≡ 平台_取微秒 = HPET 全局单调微秒;
      *   platform_spin_wait   ≡ 平台_自旋等 = TSC 自旋延时)。 */
-    {"platform_get_time_us",    (void *)平台_取微秒},
+    /* 高频用户态时钟走本核TSC，避免每次读HPET MMIO触发VM-exit；
+       调度器内部跨核时间仍统一走全局HPET的“平台_取微秒”。 */
+    {"platform_get_time_us",    (void *)平台_取微秒_快速},
     {"platform_spin_wait",      (void *)平台_自旋等},
     /* ---- [2026-09 统一通信接口] 原生 libc 直调: kapi_* + 服务注册 ---- */
     {"kapi_puts",             (void *)kapi_puts},
@@ -927,6 +931,7 @@ static const ksym_t g_kernel_exports[] = {
     {"ps2_input_poll_ex",     (void *)ps2_input_poll_ex},
     {"usb_xhci_poll",         (void *)usb_xhci_poll},
     {"gpu_fill_rect",         (void *)gpu_fill_rect},
+    {"aura_gpu_flush_rect",   (void *)aura_gpu_flush_rect},
     {"halt",                  (void *)halt},
     {"aura_read_meta",        (void *)aura_read_meta},
     {"wall_boot",             (void *)svc_shell_wall_boot},

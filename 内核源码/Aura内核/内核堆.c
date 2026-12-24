@@ -212,8 +212,9 @@ void *malloc(size_t size) {
         hdr[0] = SLAB_BIG_MAGIC;
         hdr[1] = slab_hdr_encode(o, src);            /* 来源+阶 一并写死 */
         mm_unlock_irqrestore(flags);
-        memset((char *)pg + SLAB_BIG_HDR, 0,
-               (((size_t)1 << o) << 12) - SLAB_BIG_HDR);
+        /* malloc 遵循 C 语义不保证清零；kmalloc 才负责清零。
+           原先这里把整个 2^order 页块清零一次，kmalloc 又把请求长度清零
+           一次，大对象会白写数MB。只保留 kmalloc/calloc/aligned_alloc 的一次清零。 */
         return (char *)pg + SLAB_BIG_HDR;
     }
 
@@ -261,7 +262,7 @@ void *malloc(size_t size) {
     h[0] = SLAB_SMALL_MAGIC;                         /* header：小对象魔数 */
     h[1] = (uintptr_t)b;                             /* 桶索引 */
     mm_unlock_irqrestore(flags);
-    memset((char *)p + SLAB_HDR, 0, g_slab_sizes[b]);
+    /* 同大对象：malloc 不清零，清零交给 kmalloc/calloc。 */
     return (char *)p + SLAB_HDR;
 }
 
@@ -443,10 +444,11 @@ void *aligned_alloc(size_t alignment, size_t size) {
     /* 对齐必须是 2 的幂：下面的 `& ~(alignment-1)` 只对 2 的幂成立，
        否则取出的地址根本不对齐（静默错误，比失败更糟）。 */
     if (alignment & (alignment - 1)) return NULL;
-    /* 【原理⑥】need = size + alignment + SLAB_ALIGN_HDR 的【加法本身】要么先验不溢出:
-       否则回绕成小值 -> malloc 成功返回小缓冲 -> 下面 memset(size) 与调用方写入
-       都越界（malloc 内部的守卫看不到这个已回绕的值，因为它收到的是小 need）。 */
-    if (size > (size_t)-1 - alignment - SLAB_ALIGN_HDR) return NULL;
+    /* 【原理⑥】need = size + alignment + SLAB_ALIGN_HDR 的加法不得回绕。
+       原式 `size > SIZE_MAX - alignment - 16` 在 alignment 接近 SIZE_MAX 时
+       右侧减法自身先回绕，校验失效。改为分两步：先扣头部，再扣用户长度。 */
+    if (size > (size_t)-1 - SLAB_ALIGN_HDR) return NULL;
+    if (alignment > (size_t)-1 - SLAB_ALIGN_HDR - size) return NULL;
     size_t need = size + alignment + SLAB_ALIGN_HDR;
     void *raw = malloc(need);
     if (!raw) return NULL;

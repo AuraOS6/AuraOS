@@ -1,0 +1,15 @@
+[package]
+name = "aura-notepad-2-entry"
+version = "0.1.0"
+edition = "2021"
+description = "Aura 记事本 2.0 —— 独立窗口入口"
+
+[lib]
+name = "aura_notepad_2_entry"
+path = "src/lib.rs"
+crate-type = ["staticlib"]
+
+[dependencies]
+aura-notepad-2 = { path = "../Aura记事本2.0" }
+aura-runtime-2 = { path = "../Aura运行时2.0" }
+aura-graphics-engine-2 = { path = "../Aura图形引擎2.0" }

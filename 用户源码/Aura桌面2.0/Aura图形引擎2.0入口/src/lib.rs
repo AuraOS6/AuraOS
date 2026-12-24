@@ -358,6 +358,14 @@ impl 宿主接口 for 内核宿主 {
         运行时::日志(b"[aura2] %s\n\0".as_ptr(), &[串.as_ptr() as u64]);
     }
 
+    fn 内存统计(&self) -> (u64, u64) {
+        extern "C" {
+            fn mem_get_total_bytes() -> u64;
+            fn mem_get_free_bytes() -> u64;
+        }
+        unsafe { (mem_get_total_bytes(), mem_get_free_bytes()) }
+    }
+
     fn 枚举任务(&mut self, 回调: &mut dyn FnMut(u32, &str, u64, u8)) {
         unsafe {
             let 量 = sched_enum_tasks(

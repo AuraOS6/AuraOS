@@ -1,4 +1,6 @@
-# Local build/test caches. Distribution output is kept under 编译产物/.
-用户源码/Aura桌面2.0/target/
+# 本地构建/测试缓存。只保留 GitHub 直接下载的最终 ISO，其余编译产物不入库。
+编译产物/*
+!编译产物/AuraOS.iso
+**/target/
 **/__pycache__/
 *.pyc

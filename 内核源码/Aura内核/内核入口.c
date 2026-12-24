@@ -177,6 +177,7 @@ static const 模块注册入口 g_驱动类模块注册表[] = {
     { "virtio-blk驱动", virtio_blk_模块注册总线 },
     { "键盘鼠标驱动", 键盘鼠标_模块注册总线 },
     { "显示驱动", 显示模块_模块注册总线 },
+    { "通用GPU驱动", 通用GPU驱动_模块注册总线 },
     { "AHCI驱动", ahci_模块注册总线 },
     { "virtio-net驱动", virtio_net_模块注册总线 },
     { "e1000e驱动", e1000e_模块注册总线 },
@@ -628,7 +629,12 @@ static int aura_timer_irq_handler(int irq, void *dev_id) {
         {
             extern uint32_t 模块节拍_执行(void);
             extern uint32_t 模块节拍_数量(void);
-            if (模块节拍_数量()) (void)模块节拍_执行();
+            /* 最细的模块节拍是500ms；不需要每个1ms硬中断都读时间/遍历表。
+               每4个tick检查一次：活动任务约4ms一次，idle时50ms tick下约
+               200ms一次，到期误差小于一个节拍周期。 */
+            static uint32_t 模块节拍分频;
+            if ((++模块节拍分频 & 3u) == 0u && 模块节拍_数量())
+                (void)模块节拍_执行();
         }
         /* 【中断态审计】1 秒时通过 COM1 直写打印（避开 printk 的路由/缓冲，
            应用接管后也能看到）。 */
@@ -761,9 +767,10 @@ static int aura_timer_irq_handler(int irq, void *dev_id) {
         if (fallback_now) net_fallback_div = 0;
         if (fallback_now || !e1000e_irq_active())     e1000e_poll();
         if (fallback_now || !virtio_net_irq_active()) virtio_net_poll();
-        /* TCP SYN 超时重传/半开连接回收：同样依赖周期性 tick。 */
+        /* TCP SYN 超时重传/半开连接回收：1s重传，与网卡兜底同步降为每10tick
+           调用；函数内部仍以100ms墙钟限频。避免空闲每个tick读时间。 */
         extern void net_poll_timeouts(void);
-        net_poll_timeouts();
+        if (fallback_now) net_poll_timeouts();
     }
     /* ========================================================================
      * 【修复：不得把上游特意关掉的中断重新打开】
@@ -2780,6 +2787,17 @@ uint64_t 平台_取微秒(void) {
     /* HPET 不可用回退：TSC */
     if (g_tsc_freq == 0) return 0;
     return rdtsc() / (g_tsc_freq / 1000000);
+}
+
+/* 用户态高频查询专用的本地单调时钟。HPET计数器位于MMIO，每次读都是一次
+   虚拟机退出；桌面每帧多次查询会把等待循环和帧钟变成VM-exit放大器。TSC
+   在同一个vCPU上是恒定递增的，校准频率后可用乘法/除法换微秒。这个入口
+   只供导出表里的platform_get_time_us（帧节拍/本地超时）使用；内核调度器、
+   睡眠堆、跨核截止时间仍用平台_取微秒()的全局HPET，避免多核TSC不同步。 */
+uint64_t 平台_取微秒_快速(void) {
+    uint64_t 每微秒拍 = g_tsc_freq / 1000000ULL;
+    if (每微秒拍 == 0) return 平台_取微秒();
+    return rdtsc() / 每微秒拍;
 }
 
 int 平台_时基为真(void) {

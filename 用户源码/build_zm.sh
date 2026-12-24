@@ -30,7 +30,7 @@ CARGO_PROFILE_RELEASE_LTO=false \
 CARGO_TARGET_DIR="$RUST_OUT" \
     "$CARGO" +nightly build -Z build-std=core \
     --target "$TARGET" --release \
-    -p aura-taskman-2-entry -p aura-settings-2-entry -p aura-files-2-entry
+    -p aura-taskman-2-entry -p aura-settings-2-entry -p aura-files-2-entry -p aura-calculator-2-entry -p aura-notepad-2-entry
 
 cd "$ROOT"
 
@@ -66,3 +66,13 @@ pack libaura_files_2_entry.a \
     文件管理器2.0.elf "文件管理器/文件管理器" \
     "name=文件管理器;display=文件管理器;icon=0;color=0xFFFFC94A;version=2.0" \
     "icons/文件管理器.bgra"
+
+pack libaura_calculator_2_entry.a \
+    计算器2.0.elf "计算器/计算器" \
+    "name=计算器;display=计算器;icon=0;color=0xFF2F8BFF;version=2.0" \
+    "icons/计算器.bgra"
+
+pack libaura_notepad_2_entry.a \
+    记事本2.0.elf "记事本/记事本" \
+    "name=记事本;display=记事本;icon=0;color=0xFF122F4C;version=2.0" \
+    "icons/记事本.bgra"
