@@ -290,6 +290,38 @@ $(BUILD_DIR)/视频播放器.elf: $(PLAYER_OBJS) $(LIBC_OBJS)
 #   DESKTOP_OBJS / SVC_WM_OBJS / dt/%.o 只是历史变量与模式规则，
 #   没有任何目标依赖它们，make / make all 不会触碰 dt/ 目录。
 
+# --- [系统服务] 用户态共享服务库: 产物 应用产物/aura服务/<名>.aua ---
+# 图像解码/视频解码从桌面静态链接里迁出，作为独立 .aua 服务包；内核引导期
+# 以“共享服务库”映射进每个应用地址空间，应用加载期绑定 aura_* 符号并直接调用
+# （不经内核桥）。不进 AURAS 默认清单（不摆桌面）。
+SVC_IMG_OBJS = $(BUILD_DIR)/服务/图像解码服务.o $(BUILD_DIR)/媒体/图像解码器.o $(BUILD_DIR)/媒体/解压.o
+SVC_VID_OBJS = $(BUILD_DIR)/服务/视频解码服务.o $(BUILD_DIR)/媒体/视频解码器.o
+$(BUILD_DIR)/服务/图像解码服务.o: 服务/图像解码服务.c
+	@mkdir -p "$(dir $@)"
+	$(CC) $(CFLAGS) $(KDIR_INC) -Dprintk_impl=printf -c $< -o $@
+$(BUILD_DIR)/服务/视频解码服务.o: 服务/视频解码服务.c
+	@mkdir -p "$(dir $@)"
+	$(CC) $(CFLAGS) $(KDIR_INC) -Dprintk_impl=printf -c $< -o $@
+$(BUILD_DIR)/图像解码服务.elf: $(SVC_IMG_OBJS) $(LIBC_OBJS)
+	@mkdir -p "$(dir $@)"
+	$(LD) $(LDFLAGS) --defsym=BASE=$(BASE_LINK) -o $@ $(SVC_IMG_OBJS) $(LIBC_OBJS)
+$(BUILD_DIR)/视频解码服务.elf: $(SVC_VID_OBJS) $(LIBC_OBJS)
+	@mkdir -p "$(dir $@)"
+	$(LD) $(LDFLAGS) --defsym=BASE=$(BASE_LINK) -o $@ $(SVC_VID_OBJS) $(LIBC_OBJS)
+define meta_图像解码服务
+name=TUJIEMA;display=图像解码服务;icon=0;color=0xFF4FC3F7;version=1.0;hidden=1;heap_size=0x05000000
+endef
+define meta_视频解码服务
+name=SHIPINJIEMA;display=视频解码服务;icon=0;color=0xFF26A69A;version=1.0;hidden=1;heap_size=0x00800000
+endef
+AURA_SVC_DIR = $(APP_RUN)/aura服务
+SVC_AURAS = $(AURA_SVC_DIR)/图像解码服务.aua $(AURA_SVC_DIR)/视频解码服务.aua
+$(AURA_SVC_DIR)/%.aua: $(BUILD_DIR)/%.elf pack_aura.sh
+	@mkdir -p "$(dir $@)"
+	@echo "== 封包 .aua 服务: $@ =="
+	$(PACK_AURA) $< $@ "$(meta_$*)"
+all: $(SVC_AURAS)
+
 # --- [瘦身] 用户态服务程序: 软件包服务 (迁出内核的模块) ---
 $(BUILD_DIR)/软件包服务.elf: $(SVC_PKG_OBJS) $(LIBC_OBJS)
 	@mkdir -p "$(dir $@)"
@@ -325,5 +357,5 @@ $(foreach a,$(AURAS_STD),$(eval $(call AURA_PACK_RULE,$(a))))
 
 clean:
 	rm -rf $(BUILD_DIR)
-	rm -f $(AURAS)
+	rm -f $(AURAS) $(SVC_AURAS)
 	rm -f *.o libc/*.o 终端模块/*.o ZDJR/*.o WJGLQ/*.o HHLLQ/*.o LLQYG/*.o RWGLQ/*.o SPBFQ/*.o SZ/*.o dt/*.o 服务/*.o dt/Aura图形渲染引擎/*.o $(ELFS) $(AURAS_STD)

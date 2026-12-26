@@ -126,26 +126,25 @@ pub fn 初始化目录图标() {
         }
         路径[..b.len()].copy_from_slice(b);
         if let Some((像素, w, h)) = aura_runtime_2::解码PNG(&路径[..=b.len()]) {
-            if w == 256 && h == 256 {
-                unsafe {
-                    let 出 = &mut *core::ptr::addr_of_mut!(目录图标[i]);
+            if w == 0 || h == 0 || w > 4096 || h > 4096 {
+                continue;
+            }
+            unsafe {
+                let 出 = &mut *core::ptr::addr_of_mut!(目录图标[i]);
+                if w == 256 && h == 256 {
                     出.copy_from_slice(像素);
-                    目录图标宽[i] = w;
-                    目录图标高[i] = h;
-                }
-            } else if w == 512 && h == 512 {
-                /* 计算器图标是 512×512，用最近邻缩到统一槽尺寸。 */
-                unsafe {
-                    let 出 = &mut *core::ptr::addr_of_mut!(目录图标[i]);
-                    let mut y = 0usize;
-                    while y < 256 {
-                        let mut x = 0usize;
-                        while x < 256 {
-                            出[y * 256 + x] = 像素[(y * 2) * 512 + x * 2];
-                            x += 1;
-                        }
-                        y += 1;
-                    }
+                    目录图标宽[i] = 256;
+                    目录图标高[i] = 256;
+                } else if aura_graphics_engine_2::图形渲染::缩放::缩放ARGB(
+                    像素,
+                    w,
+                    h,
+                    &mut 出[..],
+                    256,
+                    256,
+                ) {
+                    /* 任意尺寸图标统一高质量缩到 256×256（面积平均 + 预乘 alpha），
+                       消除原 512×512 最近邻缩放带来的锯齿。 */
                     目录图标宽[i] = 256;
                     目录图标高[i] = 256;
                 }

@@ -112,6 +112,141 @@ fn 写数(出: &mut 文本<20>, mut 值: u32) {
 
 const 壁纸项最多: usize = 12;
 const 壁纸项容量: usize = 96;
+const 缩略宽: u32 = 64;
+const 缩略高: u32 = 36;
+const 缩略像素: usize = (缩略宽 as usize) * (缩略高 as usize);
+
+/* 内置壁纸预览图：由共享服务库 /run/aura服务/图像解码服务.aua 的 aura_img_decode
+   直接解码 PNG 后最近邻缩到 64×36（BSS，约 36KB）。 */
+static mut 壁纸缩略图: [[u32; 缩略像素]; 4] = [[0; 缩略像素]; 4];
+static mut 壁纸缩略有: [bool; 4] = [false; 4];
+static mut 壁纸项来源: [[u8; 128]; 4] = [[0; 128]; 4];
+static mut 壁纸项路径长: [usize; 4] = [0; 4];
+static mut 壁纸项偏移: [u32; 4] = [0; 4];
+static mut 壁纸项大小: [u32; 4] = [0; 4];
+static mut 壁纸项可解: [bool; 4] = [false; 4];
+
+/// 扫描 /run/aura_res/wallpapers*.pack（AURAWAL1 归档，与桌面同一批内置壁纸），
+/// 记录前 4 张的包路径与偏移/长度，供预览图按需解码。
+fn 扫描壁纸包() {
+    unsafe {
+        for i in 0..4 {
+            壁纸缩略有[i] = false;
+            壁纸项可解[i] = false;
+            壁纸项路径长[i] = 0;
+            壁纸项偏移[i] = 0;
+            壁纸项大小[i] = 0;
+        }
+    }
+    let mut 包: [[u8; 128]; 8] = [[0; 128]; 8];
+    let mut 包长: [usize; 8] = [0; 8];
+    let mut 包数 = 0usize;
+    运行时::列目录(b"/run/aura_res\0", &mut |名, 是目录| {
+        if 是目录 || 包数 >= 8 || !名.starts_with("wallpapers") || !名.ends_with(".pack") {
+            return;
+        }
+        let mut 路 = [0u8; 128];
+        let 前缀 = b"/run/aura_res/";
+        let mut n = 0usize;
+        for &b in 前缀 {
+            路[n] = b;
+            n += 1;
+        }
+        for &b in 名.as_bytes() {
+            if n < 127 {
+                路[n] = b;
+                n += 1;
+            }
+        }
+        包[包数] = 路;
+        包长[包数] = n;
+        包数 += 1;
+    });
+    // 按包名排序（wallpapers01..），与桌面 builtin 序号一致。
+    let mut i = 1usize;
+    while i < 包数 {
+        let mut j = i;
+        while j > 0 && 包[j - 1][..包长[j - 1]] > 包[j][..包长[j]] {
+            包.swap(j - 1, j);
+            包长.swap(j - 1, j);
+            j -= 1;
+        }
+        i += 1;
+    }
+    let mut 已取 = 0usize;
+    for p in 0..包数 {
+        if 已取 >= 4 {
+            break;
+        }
+        let 路 = 包[p];
+        let n = 包长[p];
+        let 切片 = &路[..=n];
+        let mut 头 = [0u8; 12];
+        if 运行时::读文件范围(切片, 0, &mut 头) != 12 || &头[..8] != b"AURAWAL1" {
+            continue;
+        }
+        let 包内 = u32::from_le_bytes([头[8], 头[9], 头[10], 头[11]]) as usize;
+        if 包内 == 0 || 包内 > 32 {
+            continue;
+        }
+        let mut 表 = [0u8; 32 * 8];
+        let 表长 = 包内 * 8;
+        if 运行时::读文件范围(切片, 12, &mut 表[..表长]) != 表长 {
+            continue;
+        }
+        for bi in 0..包内 {
+            if 已取 >= 4 {
+                break;
+            }
+            let b = bi * 8;
+            let 偏 = u32::from_le_bytes([表[b], 表[b + 1], 表[b + 2], 表[b + 3]]);
+            let 长 = u32::from_le_bytes([表[b + 4], 表[b + 5], 表[b + 6], 表[b + 7]]);
+            if 长 < 33 || 长 > 8 * 1024 * 1024 {
+                continue;
+            }
+            unsafe {
+                壁纸项来源[已取] = 路;
+                壁纸项路径长[已取] = n;
+                壁纸项偏移[已取] = 偏;
+                壁纸项大小[已取] = 长;
+                壁纸项可解[已取] = true;
+            }
+            已取 += 1;
+        }
+    }
+}
+
+/// 每帧最多解一张缺失的内置壁纸预览（避免一次点击卡住界面）。
+fn 推进壁纸预览() {
+    for i in 0..4usize {
+        unsafe {
+            if !壁纸项可解[i] || 壁纸缩略有[i] {
+                continue;
+            }
+            let 路 = &*core::ptr::addr_of!(壁纸项来源[i]);
+            let n = *core::ptr::addr_of!(壁纸项路径长[i]);
+            let 偏 = *core::ptr::addr_of!(壁纸项偏移[i]);
+            let 长 = *core::ptr::addr_of!(壁纸项大小[i]) as usize;
+            if let Some((像素, w, h)) = 运行时::解码PNG范围(&路[..=n], 偏, 长) {
+                let sw = w as usize;
+                let sh = h as usize;
+                if sw > 0 && sh > 0 {
+                    let 图 = &mut *core::ptr::addr_of_mut!(壁纸缩略图[i]);
+                    for y in 0..缩略高 as usize {
+                        let sy = y * sh / 缩略高 as usize;
+                        for x in 0..缩略宽 as usize {
+                            let sx = x * sw / 缩略宽 as usize;
+                            图[y * 缩略宽 as usize + x] = 像素[sy * sw + sx];
+                        }
+                    }
+                }
+                运行时::媒体内存重置();
+            }
+            壁纸缩略有[i] = true;
+            break;
+        }
+    }
+}
 
 struct 壁纸框 {
     开: bool,
@@ -194,12 +329,13 @@ impl 壁纸框 {
             标签表[*数].设(标.取());
             *数 += 1;
         });
+        扫描壁纸包();
         self.开 = true;
     }
 
     fn 盒(&self) -> 矩形 {
-        let 高 = 92 + self.数 as i32 * 34;
-        let 宽 = 460i32;
+        let 高 = 92 + self.数 as i32 * 44;
+        let 宽 = 480i32;
         矩形::新(
             ((self.宽 as i32 - 宽) / 2).max(0),
             ((self.高 as i32 - 高) / 2).max(0),
@@ -209,7 +345,7 @@ impl 壁纸框 {
     }
 
     fn 项盒(&self, 盒: 矩形, 序: usize) -> 矩形 {
-        矩形::新(盒.x + 10, 盒.y + 48 + 序 as i32 * 34, 盒.宽 - 20, 32)
+        矩形::新(盒.x + 10, 盒.y + 48 + 序 as i32 * 44, 盒.宽 - 20, 40)
     }
 
     /// 返回 `true` = 对话框已消费该输入。
@@ -286,7 +422,19 @@ impl 壁纸框 {
                 颜色::从ARGB(0xFF303742)
             };
             画布.填矩形(项, 底);
-            画布.文本(点::新(项.x + 10, 项.y + 8), self.标签[i].取(), 白, 13);
+            if i < 4 {
+                let 缩略盒 = 矩形::新(项.x + 6, 项.y + 2, 缩略宽, 缩略高);
+                let 有 = unsafe { *core::ptr::addr_of!(壁纸缩略有[i]) };
+                if 有 {
+                    let 图 = unsafe { &*core::ptr::addr_of!(壁纸缩略图[i]) };
+                    画布.拷贝(缩略盒, 图, 缩略宽);
+                } else {
+                    画布.填矩形(缩略盒, 颜色::从ARGB(0xFF1A1E24));
+                }
+                画布.文本(点::新(项.x + 80, 项.y + 12), self.标签[i].取(), 白, 13);
+            } else {
+                画布.文本(点::新(项.x + 10, 项.y + 12), self.标签[i].取(), 白, 13);
+            }
         }
         画布.文本(
             点::新(盒.x + 14, 盒.y + 盒.高 as i32 - 26),
@@ -393,6 +541,10 @@ impl 应用接口 for 壳 {
     }
 
     fn 更新(&mut self) {
+        // 壁纸选择框打开时按帧生成缺失预览（直接调用共享服务库的图像解码器）。
+        if self.壁纸框.开 {
+            推进壁纸预览();
+        }
         // 系统信息一秒刷一次；每帧刷会把界面一直标脏，光标就没法走增量路径。
         let 秒 = unsafe { kapi_gettime_ms() / 1000 };
         if 秒 != self.上次秒 {

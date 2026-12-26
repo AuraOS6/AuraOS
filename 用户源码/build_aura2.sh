@@ -29,20 +29,9 @@ OUT_AUA="$APP_OUT/Aura图形引擎2.0/Aura图形引擎2.0.aua"
 RUST_OUT="$BUILD_OUT/Rust"
 STATIC_LIB="$RUST_OUT/$TARGET/release/libaura_desktop_2_entry.a"
 mkdir -p "$BUILD_OUT" "$RUST_OUT"
-MEDIA_OBJ="$BUILD_OUT/媒体壁纸解码"
-mkdir -p "$MEDIA_OBJ"
-echo "[aura2] C 编译：用户源码/媒体/解压.c + 图像解码器.c (PNG 壁纸)"
-gcc -ffreestanding -fno-builtin -fno-stack-protector -O2 -fno-pie -fno-PIC \
-    -mno-red-zone -m64 -mcmodel=large -mno-sse -mno-mmx -mno-avx -msoft-float -mno-80387 \
-    -I"$ROOT/../内核源码/Aura内核/Aura头文件" -I"$ROOT/../内核源码/Aura内核" \
-    -c "$ROOT/媒体/解压.c" -o "$MEDIA_OBJ/inflate.o"
-gcc -ffreestanding -fno-builtin -fno-stack-protector -O2 -fno-pie -fno-PIC \
-    -mno-red-zone -m64 -mcmodel=large -mno-sse -mno-mmx -mno-avx -msoft-float -mno-80387 \
-    -Dkmalloc=aura_media_alloc -Dkfree=aura_media_free \
-    -I"$ROOT/../内核源码/Aura内核/Aura头文件" -I"$ROOT/../内核源码/Aura内核" \
-    -c "$ROOT/媒体/图像解码器.c" -o "$MEDIA_OBJ/img_decode.o"
-
-echo "[aura2] rustc: $($CARGO --version 2>/dev/null || echo missing)"
+# [共享服务库] PNG/BMP 解码由 /run/aura服务/ 下的用户态共享服务库（用户源码/Makefile
+# 的 图像解码服务/视频解码服务 目标）提供；桌面不再静态链接 媒体/图像解码器.c 与 媒体/解压.c，
+# 运行时直调 aura_img_decode（同一 CPL3/CR3 普通函数调用，不经内核）；媒体/ 源文件与内存缓冲区逻辑保留不动。
 
 cd "$ROOT/Aura桌面2.0"
 RUSTFLAGS="-C relocation-model=static -C code-model=large" \
@@ -54,7 +43,7 @@ CARGO_TARGET_DIR="$RUST_OUT" \
 cd "$ROOT"
 ld -nostdlib -static -T link_user.ld -z max-page-size=0x1000 -e _start \
     --unresolved-symbols=ignore-all -q --emit-relocs --defsym=BASE=$BASE \
-    -o "$OUT_ELF" "$BUILD_OUT/crt0.o" "$MEDIA_OBJ/img_decode.o" "$MEDIA_OBJ/inflate.o" "$STATIC_LIB"
+    -o "$OUT_ELF" "$BUILD_OUT/crt0.o" "$STATIC_LIB"
 
 # 保险：加载器只认 64/PC32/PLT32/RELATIVE/IRELATIVE/GLOB_DAT/JUMP_SLOT。
 if readelf -rW "$OUT_ELF" | grep -qE 'R_X86_64_(GOTPCREL|GOTPCRELX|32S?)'; then
@@ -64,6 +53,8 @@ if readelf -rW "$OUT_ELF" | grep -qE 'R_X86_64_(GOTPCREL|GOTPCRELX|32S?)'; then
 fi
 
 mkdir -p "$(dirname "$OUT_AUA")"
+# heap_size 从 128MB 降到 64MB：解码器与 44MB 媒体缓冲之外的大块（单轮峰值 60+MB）
+# 已迁到 图像解码服务（heap_size=80MB）；桌面只保留输入/输出媒体缓冲（共 <=44MB）。
 ./pack_aura.sh "$OUT_ELF" "$OUT_AUA" \
-    "name=AURA2;display=Aura图形引擎2.0;icon=0;color=0xFF4FC3F7;version=2.0;heap_size=0x08000000"
+    "name=AURA2;display=Aura图形引擎2.0;icon=0;color=0xFF4FC3F7;version=2.0;heap_size=0x04000000"
 echo "[aura2] 完成: $OUT_AUA"

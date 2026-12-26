@@ -8,6 +8,7 @@
 #include <stdint.h>
 #include <stddef.h>
 #include <string.h>
+#include "解压.h"
 
 // ==================== GZIP/DEFLATE 解压 ( 自研 RFC1951) ====================
 // 纯 C 实现 DEFLATE + gzip 头：支持存储块/固定 Huffman/动态 Huffman。
@@ -195,4 +196,182 @@ int gzip_decompress(const uint8_t *src, size_t src_size, uint8_t *dst, size_t ds
 int inflate_raw(const uint8_t *in, size_t in_len, uint8_t *out, size_t out_cap, size_t *out_len) {
     if (!in || in_len == 0) return -1;
     return inflate_stream(in, in_len, out, out_cap, out_len);
+}
+
+/* ============================================================================
+ * 流式 DEFLATE 解码（不分配堆内存，PNG 逐行解码用）
+ * ----------------------------------------------------------------------------
+ * 输入来自回调（PNG 直接跨 IDAT 块喂字节，无需拼接 zbuf），输出经回调按块送出；
+ * 内部用 32KB 滑动窗口处理 LZ77 距离回溯，栈占用约 33KB。
+ * ==========================================================================*/
+struct zbits {
+    inflate_src_fn src;
+    void          *ctx;
+    uint32_t       buf;
+    int            cnt;
+    int            err;
+};
+
+struct zout {
+    inflate_dst_fn dst;
+    void          *ctx;
+    uint8_t        ring[32768];
+    uint8_t        chunk[1024];
+    size_t         chunk_len;
+    size_t         total;
+    size_t         cap;
+};
+
+static int zout_flush(struct zout *z) {
+    if (!z->chunk_len) return 0;
+    if (z->dst(z->ctx, z->chunk, z->chunk_len)) return -1;
+    z->chunk_len = 0;
+    return 0;
+}
+
+static int zout_put(struct zout *z, uint8_t v) {
+    if (z->total >= z->cap) return -1;
+    z->ring[z->total & 32767u] = v;
+    z->chunk[z->chunk_len++] = v;
+    z->total++;
+    if (z->chunk_len == sizeof(z->chunk)) return zout_flush(z);
+    return 0;
+}
+
+static uint32_t zb_bits(struct zbits *b, int n) {
+    while (b->cnt < n) {
+        int c = b->src(b->ctx);
+        if (c < 0) { b->err = 1; return 0; }
+        b->buf |= ((uint32_t)c) << b->cnt;
+        b->cnt += 8;
+    }
+    uint32_t mask = (n >= 32) ? 0xFFFFFFFFu : ((1u << n) - 1u);
+    uint32_t v = b->buf & mask;
+    b->buf >>= n;
+    b->cnt -= n;
+    return v;
+}
+
+static void zb_align(struct zbits *b) {
+    int drop = b->cnt & 7;
+    b->buf >>= drop;
+    b->cnt -= drop;
+}
+
+static int zhuff_decode(struct zbits *b, const struct huff_table *h) {
+    uint32_t code = 0;
+    for (int len = 1; len <= h->max_len; len++) {
+        code = (code << 1) | zb_bits(b, 1);
+        if (b->err) return -1;
+        if (h->counts[len] && code >= h->first_code[len] &&
+            code < h->first_code[len] + h->counts[len])
+            return h->symbols[h->offs[len] + (code - h->first_code[len])];
+    }
+    return -1;
+}
+
+int inflate_deflate_stream(inflate_src_fn src, void *src_ctx,
+                           inflate_dst_fn dst, void *dst_ctx,
+                           size_t out_cap, size_t *out_len) {
+    if (!src || !dst) return -1;
+    struct zbits b;
+    b.src = src; b.ctx = src_ctx; b.buf = 0; b.cnt = 0; b.err = 0;
+    struct zout z;
+    z.dst = dst; z.ctx = dst_ctx; z.chunk_len = 0; z.total = 0; z.cap = out_cap;
+
+    int final = 0;
+    while (!final) {
+        if (b.err) return -1;
+        final = (int)zb_bits(&b, 1);
+        int btype = (int)zb_bits(&b, 2);
+        if (b.err) return -1;
+        if (btype == 0) {
+            zb_align(&b);
+            uint16_t len = (uint16_t)zb_bits(&b, 8);
+            len |= (uint16_t)zb_bits(&b, 8) << 8;
+            uint16_t nlen = (uint16_t)zb_bits(&b, 8);
+            nlen |= (uint16_t)zb_bits(&b, 8) << 8;
+            if (b.err) return -1;
+            if ((uint16_t)(len ^ 0xFFFF) != nlen) return -1;
+            for (uint32_t i = 0; i < len; i++) {
+                int c = (int)zb_bits(&b, 8);
+                if (b.err) return -1;
+                if (zout_put(&z, (uint8_t)c)) return -1;
+            }
+            continue;
+        }
+        struct huff_table lit, dist;
+        if (btype == 1) {
+            uint8_t ll[288];
+            for (int i = 0; i <= 143; i++) ll[i] = 8;
+            for (int i = 144; i <= 255; i++) ll[i] = 9;
+            for (int i = 256; i <= 279; i++) ll[i] = 7;
+            for (int i = 280; i <= 287; i++) ll[i] = 8;
+            huff_build_fixed(&lit, ll, 288);
+            uint8_t dd[30];
+            for (int i = 0; i < 30; i++) dd[i] = 5;
+            huff_build_fixed(&dist, dd, 30);
+        } else if (btype == 2) {
+            int hlit = (int)zb_bits(&b, 5) + 257;
+            int hdist = (int)zb_bits(&b, 5) + 1;
+            int hclen = (int)zb_bits(&b, 4) + 4;
+            if (b.err) return -1;
+            static const uint8_t CL_ORDER[19] = {16,17,18,0,8,7,9,6,10,5,11,4,12,3,13,2,14,1,15};
+            uint8_t clcl[19] = {0};
+            for (int i = 0; i < hclen; i++) clcl[CL_ORDER[i]] = (uint8_t)zb_bits(&b, 3);
+            if (b.err) return -1;
+            struct huff_table cltab;
+            huff_build_fixed(&cltab, clcl, 19);
+            uint8_t lengths[288 + 32];
+            int n = 0;
+            while (n < hlit + hdist) {
+                int sym = zhuff_decode(&b, &cltab);
+                if (sym < 0) return -1;
+                if (sym < 16) { lengths[n++] = (uint8_t)sym; }
+                else if (sym == 16) {
+                    if (n == 0) return -1;
+                    int rep = 3 + (int)zb_bits(&b, 2);
+                    uint8_t prev = lengths[n - 1];
+                    while (rep-- && n < hlit + hdist) lengths[n++] = prev;
+                } else if (sym == 17) {
+                    int rep = 3 + (int)zb_bits(&b, 3);
+                    while (rep-- && n < hlit + hdist) lengths[n++] = 0;
+                } else {
+                    int rep = 11 + (int)zb_bits(&b, 7);
+                    while (rep-- && n < hlit + hdist) lengths[n++] = 0;
+                }
+                if (b.err) return -1;
+            }
+            huff_build_fixed(&lit, lengths, hlit);
+            huff_build_fixed(&dist, lengths + hlit, hdist);
+        } else {
+            return -1;
+        }
+        for (;;) {
+            if (b.err) return -1;
+            int sym = zhuff_decode(&b, &lit);
+            if (sym < 0) return -1;
+            if (sym < 256) {
+                if (zout_put(&z, (uint8_t)sym)) return -1;
+            } else if (sym == 256) {
+                break;
+            } else {
+                int li = sym - 257;
+                if (li < 0 || li > 28) return -1;
+                int len = LEN_BASE[li] + (int)zb_bits(&b, LEN_EXTRA[li]);
+                int dsym = zhuff_decode(&b, &dist);
+                if (dsym < 0 || dsym > 29) return -1;
+                int d = DIST_BASE[dsym] + (int)zb_bits(&b, DIST_EXTRA[dsym]);
+                if (b.err) return -1;
+                if (d <= 0 || (size_t)d > z.total) return -1;
+                for (int k = 0; k < len; k++) {
+                    uint8_t v = z.ring[(z.total - (size_t)d) & 32767u];
+                    if (zout_put(&z, v)) return -1;
+                }
+            }
+        }
+    }
+    if (zout_flush(&z)) return -1;
+    if (out_len) *out_len = z.total;
+    return 0;
 }

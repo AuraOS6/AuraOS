@@ -121,82 +121,42 @@ pub fn 当前字节() -> &'static [u8] {
     unsafe { core::slice::from_raw_parts(p.as_ptr() as *const u8, p.len() * 4) }
 }
 
-/// 把媒体图像解码器解出的 ARGB 图复制进持久缓冲（最大 2560×1440）。
-pub fn 装入解码(源: &[u32], 宽参: u32, 高参: u32) -> bool {
-    /* 4K 原图用 2×2 盒式平均缩到 1920×1080，比最近邻缩略更干净。 */
-    if 宽参 == 3840 && 高参 == 2160 {
-        if 源.len() < (宽参 as usize) * (高参 as usize) {
-            return false;
-        }
-        let 新宽 = 1920u32;
-        let 新高 = 1080u32;
-        unsafe {
-            let 出 = &mut *core::ptr::addr_of_mut!(缓冲);
-            let mut y = 0u32;
-            while y < 新高 {
-                let mut x = 0u32;
-                while x < 新宽 {
-                    let i = ((y * 2) as usize) * 3840 + (x * 2) as usize;
-                    let p0 = 源[i];
-                    let p1 = 源[i + 1];
-                    let p2 = 源[i + 3840];
-                    let p3 = 源[i + 3841];
-                    let 通 = |移: u32| -> u32 {
-                        (((p0 >> 移) & 255) + ((p1 >> 移) & 255) + ((p2 >> 移) & 255) + ((p3 >> 移) & 255) + 2) / 4
-                    };
-                    出[(y * 新宽 + x) as usize] = 0xFF00_0000 | (通(16) << 16) | (通(8) << 8) | 通(0);
-                    x += 1;
-                }
-                y += 1;
-            }
-            当前宽 = 新宽;
-            当前高 = 新高;
-        }
-        return true;
+/// 把媒体图像解码器解出的 ARGB 图高质量缩放到目标屏幕尺寸并复制进持久缓冲。
+/// 任意源尺寸（4K/2K/自定义）都由面积平均/双线性统一处理，边缘无锯齿。
+pub fn 装入解码(
+    源: &[u32],
+    宽参: u32,
+    高参: u32,
+    目标宽: u32,
+    目标高: u32,
+) -> bool {
+    if 宽参 == 0
+        || 高参 == 0
+        || (宽参 as usize)
+            .checked_mul(高参 as usize)
+            .map_or(true, |n| 源.len() < n)
+    {
+        return false;
     }
-    let 原n = match (宽参 as usize).checked_mul(高参 as usize) {
-        Some(n) if n > 0 && 源.len() >= n => n,
-        _ => return false,
-    };
-    if 宽参 > 最大宽 || 高参 > 最大高 || 原n > 像素数 {
-        /* 其它超大自定义 PNG：等比缩到池容量内（最近邻，保持宽高比）。 */
-        let mut 新宽 = 宽参;
-        let mut 新高 = 高参;
-        if 新宽 > 最大宽 {
-            新高 = ((新高 as u64 * 最大宽 as u64) / 新宽 as u64).max(1) as u32;
-            新宽 = 最大宽;
-        }
-        if 新高 > 最大高 {
-            新宽 = ((新宽 as u64 * 最大高 as u64) / 新高 as u64).max(1) as u32;
-            新高 = 最大高;
-        }
-        if 新宽 == 0 || 新高 == 0 || (新宽 as usize) * (新高 as usize) > 像素数 {
-            return false;
-        }
-        unsafe {
-            let 出 = &mut *core::ptr::addr_of_mut!(缓冲);
-            let mut y = 0u32;
-            while y < 新高 {
-                let sy = (y as usize * 高参 as usize / 新高 as usize).min(高参 as usize - 1);
-                let mut x = 0u32;
-                while x < 新宽 {
-                    let sx = (x as usize * 宽参 as usize / 新宽 as usize).min(宽参 as usize - 1);
-                    出[(y * 新宽 + x) as usize] = 源[sy * 宽参 as usize + sx];
-                    x += 1;
-                }
-                y += 1;
-            }
-            当前宽 = 新宽;
-            当前高 = 新高;
-        }
-        return true;
+    let 新宽 = 目标宽.clamp(1, 最大宽);
+    let 新高 = 目标高.clamp(1, 最大高);
+    if (新宽 as usize).checked_mul(新高 as usize).map_or(true, |n| n > 像素数) {
+        return false;
     }
-    let n = 原n;
     unsafe {
         let 出 = &mut *core::ptr::addr_of_mut!(缓冲);
-        出[..n].copy_from_slice(&源[..n]);
-        当前宽 = 宽参;
-        当前高 = 高参;
+        if !aura_graphics_engine_2::图形渲染::缩放::缩放ARGB(
+            源,
+            宽参,
+            高参,
+            &mut 出[..],
+            新宽,
+            新高,
+        ) {
+            return false;
+        }
+        当前宽 = 新宽;
+        当前高 = 新高;
     }
     true
 }

@@ -11,6 +11,7 @@
 #include <stdbool.h>
 #include <string.h>
 #include "Aura内核唯一总契约头.h"
+#include "Aura服务.h"
 
 /* 内核运行库(运行库桩.c)实现，未在头文件公开，此处显式声明。 */
 unsigned long strtoul(const char *nptr, char **endptr, int base);
@@ -1447,8 +1448,9 @@ static void sy_exit(long code) {
        只有最外层退出(depth<=1)才做任务级清理: 嵌套应用与父应用共用同一 TID, 内层退出时清理会把外层注册的
        服务一起清掉 → 外层 handler 悬垂(指向随后被覆盖的代码段, 调用即跳飞)。窗口管理服务靠 keep 标志例外。 */
     extern int g_aura_keep_svc_on_exit;
-    if (!g_aura_keep_svc_on_exit && g_elf_depth <= 1)
+    if (!g_aura_keep_svc_on_exit && g_elf_depth <= 1) {
         svc_purge_tasks(sched_current_tid());
+    }
     /* 静默退出——不再打印"[ELF] 程序退出", 避免打断终端画面 */
     aura_prog_exit();            /* 不返回 */
 }
@@ -4496,9 +4498,15 @@ static bool elf_relocate(const uint8_t *d, uint32_t size, uint64_t lbase) {
                 tb[tp++] = '\n';
                 klog_put(tb, tp);
             }
-            /* ring3 层: 绑到用户态蹦床(不把内核地址写进应用); ring0 层保持原语义 */
+            /* 共享服务库优先：命中则直接绑定服务函数绝对地址（同一 CPL3/同一 CR3
+               下的普通函数调用，不经蹦床/syscall）。未命中保持原语义：ring3 层绑到
+               用户态蹦床(不把内核地址写进应用); ring0 层保持原语义 */
             void *target;
-        if (prog_ctx()->reloc_thunk_depth >= 0) {
+            {
+            uint64_t svc_addr = 0;
+            if (服务共享_符号(name, &svc_addr)) {
+                target = (void *)(uintptr_t)svc_addr;
+            } else if (prog_ctx()->reloc_thunk_depth >= 0) {
                 /* 【fail-closed】绑蹦床前先确认内核真的有这个导出。
                    原实现不校验目标是否存在 —— 缺目标也照样绑蹦床，装载"成功"，
                    失败被推迟到调用时刻: 每次调用打印"[RING3] 蹦床目标已消失"并返回
@@ -4516,9 +4524,10 @@ static bool elf_relocate(const uint8_t *d, uint32_t size, uint64_t lbase) {
                         *(uint32_t *)(uintptr_t)(rel->r_offset + lbase) = 0;
                     continue;
                 }
-        target = (void *)(uintptr_t)thunk_addr(prog_ctx()->reloc_thunk_depth, name);
+                target = (void *)(uintptr_t)thunk_addr(prog_ctx()->reloc_thunk_depth, name);
             } else {
                 target = kernel_export_lookup(name);
+            }
             }
             if (!target) {
                 printk("[ELF] 未解析符号: %s (类型 %u) @%lx\n", name, rtype,
@@ -4587,6 +4596,16 @@ static bool elf_relocate(const uint8_t *d, uint32_t size, uint64_t lbase) {
     /* 原为恒 return true —— 重定位失败/部分失败都不影响"加载成功"的结论, 错误处理形同死代码。
        现如实返回, 调用方据此拒绝加载。 */
     return ok;
+}
+
+/* 共享服务镜像重定位（服务共享.c 调用）：复用同一套重定位器，但不走蹦床 ——
+   服务镜像必须无外部内核依赖，未定义符号按 fail-closed 处理。返回 0 成功，-1 失败。 */
+int elf_relocate_shared(const uint8_t *d, uint32_t size, uint64_t lbase) {
+    int saved = prog_ctx()->reloc_thunk_depth;
+    prog_ctx()->reloc_thunk_depth = -1;
+    bool ok = elf_relocate(d, size, lbase);
+    prog_ctx()->reloc_thunk_depth = saved;
+    return ok ? 0 : -1;
 }
 
 /* 运行一个已读入内存的静态 ELF（带 argv，同步执行，退出后返回）。返回 0 成功。
@@ -5020,8 +5039,9 @@ static int elf_run_buffer(const uint8_t *d, uint32_t size, const char *execfn,
     {
         extern uint64_t pt_create_app_space(const uint64_t *keep, const uint64_t *attr,
                                             int keep_cnt, uint64_t drop_lo, uint64_t drop_hi);
-        uint64_t keep[ELF_SEG_MAX * 2 + 4];  /* 段 + 解释器 + 栈 + 堆 + 蹦床 的区间表 */
-        uint64_t attr[ELF_SEG_MAX + 2];
+        /* 段(<=ELF_SEG_MAX) + 解释器 + 栈 + 堆 + 蹦床 + 帧缓冲 + 共享服务库窗 */
+        uint64_t keep[(ELF_SEG_MAX + 16) * 2];
+        uint64_t attr[ELF_SEG_MAX + 16];
         int keep_cnt = 0;
         /* 帧缓冲本是内核的低半区恒等映射。桌面运行时在 CPL3 直接写像素，
            故为本应用私有页表增加一个 U=1、恒等、不归应用所有的设备窗。
@@ -5043,7 +5063,8 @@ static int elf_run_buffer(const uint8_t *d, uint32_t size, const char *execfn,
         const Elf64_Ehdr *eh = (const Elf64_Ehdr *)d;
         /* 段数必须在登记前判：旧上限 12 把第 13 段起静默丢在 keep 外,
            窄化摘页后"装载成功"却在执行到该段时 #PF。 */
-        int seg_cap = ELF_SEG_MAX - (interp_lo ? 1 : 0) - 2 - (thunk_lo ? 1 : 0);
+        int 共享窗数 = 服务共享_窗口数();
+        int seg_cap = ELF_SEG_MAX - (interp_lo ? 1 : 0) - 2 - (thunk_lo ? 1 : 0) - 共享窗数;
         int nload = elf_count_load(d, size);
         if (nload > seg_cap) {
             printk("[ELF] PT_LOAD 段数 %d 超过可登记上限 %d → 拒绝 %s\n",
@@ -5110,6 +5131,17 @@ static int elf_run_buffer(const uint8_t *d, uint32_t size, const char *execfn,
             printk("[ELF] 帧缓冲信息不可用，无法为 %s 建用户态显示窗 → 拒绝\n",
                    execfn ? execfn : "?");
             ELF_RUN_FAIL(-1);
+        }
+        /* 共享服务库窗（run/aura服务 目录下的 .aua）：所有应用共享映射同一物理页，
+           服务函数地址可直接被本应用调用（调用期不经过内核）。 */
+        for (int si = 0; si < 共享窗数; si++) {
+            uint64_t slo = 0, shi = 0;
+            if (!服务共享_窗口信息(si, &slo, &shi)) continue;
+            if (shi <= slo) continue;
+            keep[keep_cnt * 2]     = slo;
+            keep[keep_cnt * 2 + 1] = shi;
+            attr[keep_cnt] = PT_KEEP_SHARED | (uint64_t)(ring3 ? PT_KEEP_USER : 0);
+            keep_cnt++;
         }
 
         extern uint64_t pt_app_arena_lo(void);

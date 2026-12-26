@@ -59,7 +59,7 @@ pack libaura_taskman_2_entry.a \
 
 pack libaura_settings_2_entry.a \
     设置2.0.elf "设置/设置" \
-    "name=设置;display=设置;icon=0;color=0xFF3584E4;version=2.0" \
+    "name=设置;display=设置;icon=0;color=0xFF3584E4;version=2.0;heap_size=0x04000000" \
     "icons/设置.bgra"
 
 pack libaura_files_2_entry.a \

@@ -29,6 +29,7 @@
 #include <string.h>
 #include "Aura内核唯一总契约头.h"
 #include "Aura内核接口.h"
+#include "Aura服务.h"
 #include "multiboot2.h"
 
 /* ---- 内核侧提供的事实（引导器交进来的模块表与命令行） ---- */
@@ -184,6 +185,9 @@ void 用户态引导(void) {
         install_iso_apps();
     }
     serial_raw("[形态] 注册完成\n");
+    /* 用户态共享服务库：把 run/aura服务 目录下的 .aua 装进镜像区共享窗，
+       后续每个应用的私有页表都会以同一物理页共享映射它（应用直调，不经内核）。 */
+    服务共享_初始化();
 
     const char *init_path = boot_init_path();
     bool headless = cmdline_has(g_boot_cmdline, "headless=1") || !init_path;

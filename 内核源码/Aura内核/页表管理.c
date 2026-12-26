@@ -941,6 +941,13 @@ uint64_t pt_create_app_space(const uint64_t *keep, const uint64_t *attr, int kee
                        ki, (unsigned long)lo, (unsigned long)hi);
                 return PT_CREATE_ABORT;
             }
+        } else if (attr[ki] & PT_KEEP_SHARED) {
+            /* 共享服务库窗：内核装载器已在镜像区分配并校验；页对齐即可。 */
+            if ((lo & 0xFFFULL) || (hi & 0xFFFULL)) {
+                printk("[页表] 共享库窗口未页对齐: keep[%d]=[%lx,%lx)，拒绝建表\n",
+                       ki, (unsigned long)lo, (unsigned long)hi);
+                return PT_CREATE_ABORT;
+            }
         } else if (attr[ki] & PT_KEEP_DYN) {
             if (lo < user_dyn_arena_lo() || hi > user_dyn_arena_hi()) {
                 printk("[页表] 窗口冲突: 动态窗[%lx,%lx) 不在用户动态区[%lx,%lx)，拒绝建表\n",
@@ -1004,7 +1011,8 @@ uint64_t pt_create_app_space(const uint64_t *keep, const uint64_t *attr, int kee
         uint64_t k_lo = keep[ki * 2], k_hi = keep[ki * 2 + 1];
         int user = (attr[ki] & PT_KEEP_USER) ? 1 : 0;
         /* 栈窗保持恒等映射（见 PT_KEEP_STACK 注释）；镜像/堆窗才做 VA→PA 解耦。 */
-        int dyn_ok = g_app_dynmap && !(attr[ki] & (PT_KEEP_STACK | PT_KEEP_DEVICE));
+        int dyn_ok = g_app_dynmap &&
+                     !(attr[ki] & (PT_KEEP_STACK | PT_KEEP_DEVICE | PT_KEEP_SHARED));
         for (uint64_t va = k_lo & ~0x1FFFFFULL; va < k_hi; va += 0x200000ULL) {
             for (uint64_t off = 0; off < 0x200000ULL; off += 0x1000ULL) {
                 uint64_t v = va + off;
@@ -1355,6 +1363,36 @@ int pt_map_4k_in(uint64_t pml4_phys, uint64_t virt, uint64_t phys, int user, int
         if ((current_cr3 & PTE_ADDR_MASK) == (pml4_phys & PTE_ADDR_MASK))
             __asm__ __volatile__ ("mov %0, %%cr3" :: "r"(current_cr3) : "memory");
     }
+    return 0;
+}
+
+/* ============================================================================
+ * 【帧缓冲扩容】运行期改分辨率后，把新增的帧缓冲页补映射进【当前】应用私有页表。
+ * ----------------------------------------------------------------------------
+ * 应用装载时(aura加载器.c)只把当时几何的 [fb_lo, fb_hi) 设备窗按 4KB 恒等映射
+ * 并置 U=1；分辨率变大后 fbcon_set_resolution 只更新内核页表视图，应用私有页表里
+ * 新画面页仍只有内核 U=0 映射（或未映射）。ring3 桌面直接写 LFB 重绘第一行越过
+ * 旧窗末页就 #PF（CR2 = 旧 fb_hi）。这里把 [old_hi,new_hi) 逐页补成 U=1 恒等页，
+ * 语义与装载期帧缓冲窗完全一致（不拥有页帧、不参与回收）。
+ * virt_minus_phys = 帧缓冲虚拟地址 - 物理地址（低 4GB 恒等映射时为 0）。
+ * 当前 CR3 是内核主页表（纯内核态调用）时不动内核页表。
+ * 返回 0 成功；-1 页表资源不足。
+ * ==========================================================================*/
+int pt_extend_user_fb_window(uint64_t old_hi, uint64_t new_hi, uint64_t virt_minus_phys) {
+    if (new_hi <= old_hi) return 0;
+    uint64_t current_cr3;
+    __asm__ __volatile__ ("mov %%cr3, %0" : "=r"(current_cr3));
+    uint64_t root = current_cr3 & PTE_ADDR_MASK;
+    if (!root) return 0;
+    uint64_t kroot = pt_kernel_pml4_phys() & PTE_ADDR_MASK;
+    if (kroot && root == kroot) return 0;      /* 内核主页表：保持 U=0 不变 */
+    uint64_t va = (old_hi + 0xFFFULL) & ~0xFFFULL;
+    for (; va < new_hi; va += 0x1000ULL) {
+        uint64_t pa = va - virt_minus_phys;
+        if (pt_map_4k_into(root, va, pa, 1, 0) != 0) return -1;
+    }
+    /* 当前 CR3 就是这棵表：重载一次让新页与拆开的大页立即生效 */
+    __asm__ __volatile__ ("mov %0, %%cr3" :: "r"(current_cr3) : "memory");
     return 0;
 }
 

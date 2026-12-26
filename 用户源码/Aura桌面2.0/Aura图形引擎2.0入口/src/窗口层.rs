@@ -12,6 +12,7 @@
 use aura_graphics_engine_2::图形结构::{点, 尺寸, 矩形};
 use aura_graphics_engine_2::图形样式::颜色;
 use aura_graphics_engine_2::图形渲染::画布;
+use aura_graphics_engine_2::图形渲染::缩放::采样ARGB;
 use aura_graphics_engine_2::图形行为::{事件, 按键};
 use aura_graphics_engine_2::引擎;
 use aura_runtime_2 as 运行时;
@@ -332,6 +333,46 @@ impl 窗口层 {
         self.焦点 = 号;
         运行时::窗口设焦点(号);
         Some(号)
+    }
+
+    /// 分辨率/缩放变化后把各窗口几何夹进新屏幕；最大化的窗口铺满新工作区。
+    pub fn 适配屏幕(&mut self, 屏: 尺寸) {
+        if 屏.宽 == 0 || 屏.高 == 0 {
+            return;
+        }
+        // 屏幕几何变了：上一帧的结构快照与拖动会话都按旧屏幕坐标，
+        // 一并作废，让下一次 `收集脏区` 按整屏重新合成（避免旧几何差量被当成本帧损伤）。
+        self.上次有效 = false;
+        self.拖动 = None;
+        let 工作高 = 屏.高.saturating_sub(任务栏高);
+        let mut i = 0;
+        while i < self.用量 {
+            if self.项[i].最小化 {
+                i += 1;
+                continue;
+            }
+            if self.项[i].最大化 {
+                self.项[i].x = 0;
+                self.项[i].y = 0;
+                self.项[i].宽 = 屏.宽;
+                self.项[i].高 = 工作高;
+                self.同步几何(i);
+                i += 1;
+                continue;
+            }
+            let 宽 = self.项[i].宽.min(屏.宽);
+            let 高 = self.项[i].高.min(工作高.max(最小高));
+            let x = self.项[i].x.clamp(0, (屏.宽 as i32 - 宽 as i32).max(0));
+            let y = self.项[i].y.clamp(0, (工作高 as i32 - 高 as i32).max(0));
+            if x != self.项[i].x || y != self.项[i].y || 宽 != self.项[i].宽 || 高 != self.项[i].高 {
+                self.项[i].x = x;
+                self.项[i].y = y;
+                self.项[i].宽 = 宽;
+                self.项[i].高 = 高;
+                self.同步几何(i);
+            }
+            i += 1;
+        }
     }
 
     /// 启动失败时回收刚建的槽。
@@ -679,8 +720,8 @@ impl 窗口层 {
             }
 
             // 应用内容：按内容缓冲的实际布局尺寸合成。布局与当前内容盒一致时
-            // 1:1 行拷贝；不同（缩放拖动中 / 应用尚未按新尺寸重绘）时做最近邻
-            // 缩放铺满内容盒 —— 绝不能按新宽高逐行硬读旧布局像素，否则画面
+            // 1:1 行拷贝；不同（缩放拖动中 / 应用尚未按新尺寸重绘）时做高质量
+            // 重采样铺满内容盒 —— 绝不能按新宽高逐行硬读旧布局像素，否则画面
             // 会被错位解释成扭曲变形。
             let 内 = w.内容盒();
             let 已认领 = 运行时::窗口已认领(w.号);
@@ -716,7 +757,8 @@ impl 窗口层 {
                             行 += 1;
                         }
                     } else {
-                        // 缩放预览：最近邻映射，按 256 像素一段拷贝避免大栈。
+                        // 缩放预览：缩小面积覆盖、放大双线性（预乘 alpha 加权），
+                        // 按 256 像素一段拷贝避免大栈。
                         let mut 行 = 0u32;
                         while 行 < 内.高 {
                             let 缩 = 运行时::底边圆角缩进(
@@ -728,19 +770,15 @@ impl 窗口层 {
                             let 列 = 缩.min(内.宽);
                             let 宽 = 内.宽.saturating_sub(缩.saturating_mul(2));
                             if 宽 > 0 {
-                                let sy = ((行 as u64 * ch as u64) / 内.高 as u64) as u32;
-                                let 源行 = sy.min(ch - 1) as usize * cw as usize;
                                 let mut 已写 = 0u32;
                                 while 已写 < 宽 {
                                     let 段 = (宽 - 已写).min(256);
                                     let mut 缓 = [0u32; 256];
                                     let mut k = 0u32;
                                     while k < 段 {
-                                        let tx = (列 + 已写 + k) as u64;
-                                        let sx =
-                                            ((tx * cw as u64) / 内.宽 as u64) as u32;
-                                        let sx = sx.min(cw - 1) as usize;
-                                        缓[k as usize] = 像素[源行 + sx];
+                                        let tx = 列 + 已写 + k;
+                                        缓[k as usize] =
+                                            采样ARGB(像素, cw, ch, tx, 行, 内.宽, 内.高);
                                         k += 1;
                                     }
                                     画布.拷贝(

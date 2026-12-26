@@ -28,6 +28,7 @@ use core::ffi::c_void;
 
 use aura_graphics_engine_2::图形结构::{点, 矩形};
 use aura_graphics_engine_2::图形渲染::{变体选择符, 画布};
+use aura_graphics_engine_2::图形渲染::缩放::轴抽头;
 use aura_graphics_engine_2::图形样式::颜色;
 
 /// 屏幕后备缓冲的 damage 瓦片边长（像素）。32×32 的小瓦片能覆盖光标这类
@@ -36,6 +37,13 @@ use aura_graphics_engine_2::图形样式::颜色;
 const 待呈瓦边: i32 = 32;
 const 待呈字数: usize = 128;
 const 待呈位数: usize = 待呈字数 * 64;
+/// 屏幕后备缓冲的预分配上限（覆盖分辨率档表最大档 2560×1600）。
+///
+/// ring3 的 kfree 是空实现：改分辨率时如果按新尺寸重新 kmalloc，旧块永久泄漏；
+/// 再叠加 40MB 媒体缓冲会耗尽 64MB 堆窗，后备缓冲退化为 null → 直写 LFB。
+/// 没有整帧提交边界后，悬停预选框/窗口内容的局部重绘会直接改可见缓冲而闪烁。
+/// 因此启动时按档表上限一次分配，此后任何分辨率都复用同一块缓冲（只清当前字节）。
+const 后备缓冲上限: usize = 2560 * 1600 * 4;
 
 /// 纯 Rust 窗口共享区（槽表/事件队列/离屏缓冲），内核不再有窗口服务。
 #[path = "共享窗口.rs"]
@@ -49,6 +57,12 @@ extern "C" {
     /// Ring3 下由加载器重定向到本任务堆窗；窗口像素与屏幕后备缓冲都从这里分配。
     fn kmalloc(size: usize, flags: u32) -> *mut u8;
     fn fbcon_get_fb_info(w: *mut u32, h: *mut u32, p: *mut u32, v: *mut *mut u32) -> i32;
+    /// 运行期改分辨率（Bochs VBE / VMware SVGA）；返回 0 成功、负值为内核错误码。
+    fn fbcon_set_resolution(w: i32, h: i32) -> i32;
+    fn fbcon_res_count() -> i32;
+    fn fbcon_res_get(index: i32, w: *mut i32, h: *mut i32) -> i32;
+    fn fbcon_zoom_count() -> i32;
+    fn fbcon_zoom_get(index: i32, pct: *mut i32) -> i32;
     /// virtio-gpu已接管时提交扫描输出；线性帧缓冲后端返回-1，调用方忽略。
     fn aura_gpu_flush_rect(x: u32, y: u32, w: u32, h: u32) -> i32;
     fn fbcon_suspend();
@@ -221,6 +235,19 @@ static mut FB宽: u32 = 0;
 static mut FB高: u32 = 0;
 static mut FB跨距: u32 = 0;
 static mut FB基址: *mut u32 = core::ptr::null_mut();
+
+/// 帧缓冲物理像素尺寸（桌面布局用的 `FB宽/高` 是除以界面缩放后的逻辑尺寸）。
+static mut 物理宽: u32 = 0;
+static mut 物理高: u32 = 0;
+/// 分辨率每成功切换一次 +1，桌面入口据此刷新屏幕画布与偏置。
+static mut 屏幕代数计: u32 = 0;
+/// 桌面界面缩放百分比：逻辑尺寸 = 物理尺寸 × 100 / 界面缩放。
+static mut 界面缩放值: u32 = 100;
+/// 屏幕后备缓冲容量（字节）；ring3 的 kfree 是空实现，只能按容量复用避免反复泄漏。
+static mut 后备缓冲容量: usize = 0;
+/// 界面缩放时桌面离屏逻辑画布的后备内存（同样按容量复用）。
+static mut 逻辑缓冲指针: *mut u32 = core::ptr::null_mut();
+static mut 逻辑缓冲容量: usize = 0;
 
 pub fn 屏宽() -> u32 {
     unsafe { FB宽 }
@@ -410,10 +437,12 @@ pub fn 打开屏幕() -> Option<屏幕画布> {
         {
             return None;
         }
-        FB宽 = 宽;
-        FB高 = 高;
+        FB宽 = (宽 * 100 / 界面缩放值.max(1)).max(1);
+        FB高 = (高 * 100 / 界面缩放值.max(1)).max(1);
         FB跨距 = 跨距;
         FB基址 = 基址;
+        物理宽 = 宽;
+        物理高 = 高;
         // 接管屏幕：先拿到 LFB，再挂起控制台，避免日志与界面抢像素。
         fbcon_suspend();
     }
@@ -421,8 +450,8 @@ pub fn 打开屏幕() -> Option<屏幕画布> {
     // Chromium/Android 的合成器不会把半成品直接光栅到扫描输出：先画到后备缓冲，
     // 一整帧（场景 + 即时层 + 窗口 + 光标）结束后再按损坏瓦片提交。这样帧内
     // “先铺背景再画菜单/先撤光标再盖章”的中间状态永远不可见。
+    // 按档表最大分辨率一次分配，避免改分辨率时重新 kmalloc（ring3 不能释放旧块）。
     // 极端分辨率或堆不足时后备缓冲为 null，继续用直接 LFB 画（功能不丢，退回旧模式）。
-    const 缓冲余量: usize = 4 * 1024 * 1024;
     let 影子字节 = match (宽 as usize)
         .checked_mul(高 as usize)
         .and_then(|n| n.checked_mul(4))
@@ -430,25 +459,31 @@ pub fn 打开屏幕() -> Option<屏幕画布> {
         Some(字节) if 字节 != 0 => 字节,
         _ => 0usize,
     };
-    let 后备缓冲 = if 影子字节 == 0 {
-        core::ptr::null_mut()
-    } else {
-        // 一次申请“屏缓 + 余量”：ring3 的 kfree 是空实现，不能先分配再试探；
-        // 若只剩默认 8MB 堆，12MB 请求会干净失败并走单缓冲兜底，不会把堆吃光
-        // 导致桌面后续窗口/共享区初始化 OOM。正常 32MB 桌面包留下约 19MB 给
-        // 窗口像素缓冲与共享窗口区。
-        match 影子字节.checked_add(缓冲余量) {
-            Some(申请) => unsafe {
-                let p = kmalloc(申请, 1) as *mut u32;
-                if !p.is_null() {
-                    core::ptr::write_bytes(p as *mut u8, 0, 影子字节);
+    let 初始容量 = 影子字节.max(后备缓冲上限);
+    let mut 后备缓冲 = core::ptr::null_mut::<u32>();
+    let mut 后备容量 = 0usize;
+    if 影子字节 != 0 {
+        // 先按上限申请；老 32MB 桌面包放不下时退回按当前尺寸申请。
+        unsafe {
+            let p = kmalloc(初始容量, 1) as *mut u32;
+            if !p.is_null() {
+                core::ptr::write_bytes(p as *mut u8, 0, 影子字节);
+                后备缓冲 = p;
+                后备容量 = 初始容量;
+            } else {
+                let q = kmalloc(影子字节, 1) as *mut u32;
+                if !q.is_null() {
+                    core::ptr::write_bytes(q as *mut u8, 0, 影子字节);
+                    后备缓冲 = q;
+                    后备容量 = 影子字节;
                 }
-                p
-            },
-            None => core::ptr::null_mut(),
+            }
         }
-    };
+    }
     let 双缓冲 = !后备缓冲.is_null();
+    unsafe {
+        后备缓冲容量 = 后备容量;
+    }
     if 双缓冲 {
         日志(b"[GFX] screen shadow buffer ready: draw offscreen, present by damage\n\0".as_ptr(), &[]);
     } else {
@@ -474,6 +509,357 @@ pub fn 打开屏幕() -> Option<屏幕画布> {
         不排空: false,
         容器: false,
     })
+}
+
+/// 当前帧缓冲物理尺寸（不打开屏幕也可查询）。
+pub fn 当前物理尺寸() -> (u32, u32) {
+    let mut 宽 = 0u32;
+    let mut 高 = 0u32;
+    let mut 跨距 = 0u32;
+    let mut 基址: *mut u32 = core::ptr::null_mut();
+    unsafe {
+        if fbcon_get_fb_info(&mut 宽, &mut 高, &mut 跨距, &mut 基址) != 0 {
+            return (物理宽, 物理高);
+        }
+    }
+    (宽, 高)
+}
+
+pub fn 物理屏宽() -> u32 {
+    unsafe { 物理宽 }
+}
+
+pub fn 物理屏高() -> u32 {
+    unsafe { 物理高 }
+}
+
+pub fn 界面缩放() -> u32 {
+    unsafe { 界面缩放值.max(1) }
+}
+
+pub fn 屏幕代数() -> u32 {
+    unsafe { 屏幕代数计 }
+}
+
+/// 缩放预设档位总数（来自内核显示驱动单一真值源）。
+pub fn 缩放档数() -> u32 {
+    unsafe { fbcon_zoom_count().max(1) as u32 }
+}
+
+/// 第 `i` 档缩放百分比（0 起）。
+pub fn 缩放档(i: u32) -> Option<u32> {
+    let mut pct = 0i32;
+    unsafe {
+        if fbcon_zoom_get(i as i32 + 1, &mut pct) == 1 && pct >= 50 && pct <= 400 {
+            Some(pct as u32)
+        } else {
+            None
+        }
+    }
+}
+
+/// 分辨率预设档位总数（来自内核显示驱动单一真值源）。
+pub fn 分辨率档数() -> u32 {
+    unsafe { fbcon_res_count().max(1) as u32 }
+}
+
+/// 第 `i` 档分辨率（0 起）。
+pub fn 分辨率档(i: u32) -> Option<(u32, u32)> {
+    let mut w = 0i32;
+    let mut h = 0i32;
+    unsafe {
+        if fbcon_res_get(i as i32 + 1, &mut w, &mut h) == 1 && w > 0 && h > 0 {
+            Some((w as u32, h as u32))
+        } else {
+            None
+        }
+    }
+}
+
+/// 设置界面缩放百分比（50..400）。只改逻辑尺寸，不碰内核控制台缩放；
+/// 桌面入口每帧据此重建逻辑画布并把画面等比放大到物理帧缓冲。
+pub fn 设界面缩放(pct: u32) -> i32 {
+    if !(50..=400).contains(&pct) {
+        return -2;
+    }
+    unsafe {
+        界面缩放值 = pct;
+        if 物理宽 > 0 && 物理高 > 0 {
+            FB宽 = (物理宽 * 100 / pct).max(1);
+            FB高 = (物理高 * 100 / pct).max(1);
+        }
+    }
+    0
+}
+
+/// 立即切换物理分辨率。成功返回 0，之后桌面入口会在下一帧刷新屏幕画布几何。
+pub fn 设分辨率(w: u32, h: u32) -> i32 {
+    if w == 0 || h == 0 {
+        return -2;
+    }
+    let rc = unsafe { fbcon_set_resolution(w as i32, h as i32) };
+    if rc != 0 {
+        return rc;
+    }
+    // 改分辨率会唤醒控制台重绘；立刻再次挂起，避免内核日志盖住桌面。
+    unsafe { fbcon_suspend(); }
+    let (nw, nh) = 当前物理尺寸();
+    unsafe {
+        if nw > 0 && nh > 0 {
+            物理宽 = nw;
+            物理高 = nh;
+        }
+        let pct = 界面缩放值.max(1);
+        FB宽 = (物理宽 * 100 / pct).max(1);
+        FB高 = (物理高 * 100 / pct).max(1);
+        屏幕代数计 = 屏幕代数计.wrapping_add(1);
+    }
+    0
+}
+
+/// 分辨率切换后刷新物理屏幕画布（尺寸 / 跨距 / 输出基址 / 后备缓冲 / 裁剪）。
+pub fn 刷新物理画布(画布: &mut 屏幕画布) -> bool {
+    let mut 宽 = 0u32;
+    let mut 高 = 0u32;
+    let mut 跨距 = 0u32;
+    let mut 基址: *mut u32 = core::ptr::null_mut();
+    unsafe {
+        if fbcon_get_fb_info(&mut 宽, &mut 高, &mut 跨距, &mut 基址) != 0
+            || 基址.is_null()
+            || 宽 == 0
+            || 高 == 0
+            || 跨距 == 0
+        {
+            return false;
+        }
+        物理宽 = 宽;
+        物理高 = 高;
+        let pct = 界面缩放值.max(1);
+        FB宽 = (宽 * 100 / pct).max(1);
+        FB高 = (高 * 100 / pct).max(1);
+        FB跨距 = 跨距;
+        FB基址 = 基址;
+        let 输出跨距像素 = 跨距 / 4;
+        let 影子字节 = match (宽 as usize)
+            .checked_mul(高 as usize)
+            .and_then(|n| n.checked_mul(4))
+        {
+            Some(字节) if 字节 != 0 => 字节,
+            _ => 0usize,
+        };
+        let mut 后备 = 画布.后备缓冲;
+        if 影子字节 == 0 {
+            后备 = core::ptr::null_mut();
+            后备缓冲容量 = 0;
+        } else if 后备.is_null() || 后备缓冲容量 < 影子字节 {
+            // 正常启动已按 后备缓冲上限 一次分配，档表内任何分辨率都走复用分支；
+            // 只有超过档表上限（或启动时堆紧张退回过按尺寸申请）才会重新申请。
+            // ring3 无法归还旧块，申请失败就如实退回直写 LFB（写诊断日志）。
+            let 申请量 = 影子字节.max(后备缓冲上限);
+            let mut p = kmalloc(申请量, 1) as *mut u32;
+            let mut 新容量 = 申请量;
+            if p.is_null() && 申请量 != 影子字节 {
+                p = kmalloc(影子字节, 1) as *mut u32;
+                新容量 = 影子字节;
+            }
+            if p.is_null() {
+                后备 = core::ptr::null_mut();
+                后备缓冲容量 = 0;
+            } else {
+                core::ptr::write_bytes(p as *mut u8, 0, 影子字节);
+                后备 = p;
+                后备缓冲容量 = 新容量;
+            }
+        } else {
+            core::ptr::write_bytes(后备 as *mut u8, 0, 影子字节);
+        }
+        if 后备.is_null() {
+            日志(b"[GFX] resize: shadow buffer unavailable, fallback to direct LFB\n\0".as_ptr(), &[]);
+        }
+        let 双缓冲 = !后备.is_null();
+        画布.宽 = 宽;
+        画布.高 = 高;
+        画布.跨距像素 = if 双缓冲 { 宽 } else { 输出跨距像素 };
+        画布.基址 = if 双缓冲 { 后备 } else { 基址 };
+        画布.输出基址 = 基址;
+        画布.输出跨距像素 = 输出跨距像素;
+        画布.后备缓冲 = 后备;
+        画布.双缓冲 = 双缓冲;
+        画布.待呈位图 = [0u64; 待呈字数];
+        画布.待呈全 = 双缓冲;
+        画布.待呈有 = 双缓冲;
+        画布.裁剪x0 = 0;
+        画布.裁剪y0 = 0;
+        画布.裁剪x1 = 宽 as i32;
+        画布.裁剪y1 = 高 as i32;
+        画布.绘制计数 = 0;
+    }
+    true
+}
+
+/// 界面缩放 != 100 时的逻辑画布（桌面按缩小后的逻辑尺寸布局并绘制）。
+/// 缓冲按最大需求复用，避免反复切换缩放把 ring3 堆吃光。
+pub fn 准备逻辑画布(宽: u32, 高: u32) -> Option<屏幕画布> {
+    if 宽 == 0 || 高 == 0 {
+        return None;
+    }
+    let 像素 = (宽 as usize).checked_mul(高 as usize)?;
+    if 像素 == 0 {
+        return None;
+    }
+    let 字节 = 像素.checked_mul(4)?;
+    unsafe {
+        if 逻辑缓冲指针.is_null() || 逻辑缓冲容量 < 字节 {
+            let p = kmalloc(字节, 1) as *mut u32;
+            if p.is_null() {
+                return None;
+            }
+            逻辑缓冲指针 = p;
+            逻辑缓冲容量 = 字节;
+        }
+        core::ptr::write_bytes(逻辑缓冲指针 as *mut u8, 0, 字节);
+        Some(屏幕画布 {
+            宽,
+            高,
+            跨距像素: 宽,
+            基址: 逻辑缓冲指针,
+            输出基址: 逻辑缓冲指针,
+            输出跨距像素: 宽,
+            后备缓冲: core::ptr::null_mut(),
+            双缓冲: false,
+            待呈位图: [0u64; 待呈字数],
+            待呈全: false,
+            待呈有: false,
+            裁剪x0: 0,
+            裁剪y0: 0,
+            裁剪x1: 宽 as i32,
+            裁剪y1: 高 as i32,
+            绘制计数: 0,
+            不排空: false,
+            容器: false,
+        })
+    }
+}
+
+/// 把逻辑画布上的一块源区域等比放大（最近邻）写入物理画布并标记目标脏瓦片。
+/// 垂直方向相邻物理行常映射到同一逻辑行，直接复用上一行结果减少计算。
+fn 缩放区域(
+    源: &屏幕画布,
+    目: &mut 屏幕画布,
+    sx0: usize,
+    sy0: usize,
+    sx1: usize,
+    sy1: usize,
+) {
+    let 源宽 = 源.宽 as usize;
+    let 源高 = 源.高 as usize;
+    let 目宽 = 目.宽 as usize;
+    let 目高 = 目.高 as usize;
+    if 源宽 == 0 || 源高 == 0 || 目宽 == 0 || 目高 == 0 {
+        return;
+    }
+    let sx0 = sx0.min(源宽);
+    let sx1 = sx1.min(源宽);
+    let sy0 = sy0.min(源高);
+    let sy1 = sy1.min(源高);
+    if sx1 <= sx0 || sy1 <= sy0 {
+        return;
+    }
+    // 目标区间保守向两侧取整，保证源区域对应的目标像素全覆盖。
+    let dx0 = ((sx0 * 目宽) / 源宽).min(目宽);
+    let dx1 = (((sx1 * 目宽) + 源宽 - 1) / 源宽).min(目宽);
+    let dy0 = ((sy0 * 目高) / 源高).min(目高);
+    let dy1 = (((sy1 * 目高) + 源高 - 1) / 源高).min(目高);
+    if dx1 <= dx0 || dy1 <= dy0 {
+        return;
+    }
+    let 目跨距 = 目.跨距像素 as usize;
+    let 源跨距 = 源.跨距像素 as usize;
+    let mut 上sy = usize::MAX;
+    let mut py = dy0;
+    unsafe {
+        while py < dy1 {
+            let mut sy = (py * 源高) / 目高;
+            if sy >= 源高 {
+                sy = 源高 - 1;
+            }
+            let 目行 = 目.基址.add(py * 目跨距);
+            if sy == 上sy && py > dy0 {
+                let 上行 = 目.基址.add((py - 1) * 目跨距);
+                core::ptr::copy_nonoverlapping(上行.add(dx0), 目行.add(dx0), dx1 - dx0);
+            } else {
+                上sy = sy;
+                let 源行 = 源.基址.add(sy * 源跨距);
+                let mut px = dx0;
+                while px < dx1 {
+                    let mut sx = (px * 源宽) / 目宽;
+                    if sx >= 源宽 {
+                        sx = 源宽 - 1;
+                    }
+                    *目行.add(px) = *源行.add(sx);
+                    px += 1;
+                }
+            }
+            py += 1;
+        }
+    }
+    目.标待呈(dx0 as i32, dy0 as i32, dx1 as i32, dy1 as i32);
+}
+
+/// 把逻辑画布自上次呈现以来写过的脏瓦片等比放大到物理画布并标记提交。
+/// 缩放 != 100 时桌面只在有绘制/光标移动时提交（空闲帧是 O(1) no-op）。
+pub fn 缩放呈现(源: &mut 屏幕画布, 目: &mut 屏幕画布) {
+    if 源.基址.is_null()
+        || 目.基址.is_null()
+        || 源.宽 == 0
+        || 源.高 == 0
+        || 目.宽 == 0
+        || 目.高 == 0
+    {
+        源.待呈全 = false;
+        源.待呈有 = false;
+        源.待呈位图 = [0u64; 待呈字数];
+        return;
+    }
+    if !源.待呈有 && !源.待呈全 {
+        return;
+    }
+    let 网格 = 源.待呈网格();
+    if 源.待呈全 || 网格.is_none() {
+        缩放区域(源, 目, 0, 0, 源.宽 as usize, 源.高 as usize);
+    } else if let Some((列数, 行数)) = 网格 {
+        let 瓦 = 待呈瓦边 as usize;
+        let 源宽 = 源.宽 as usize;
+        let 源高 = 源.高 as usize;
+        let mut 行 = 0usize;
+        while 行 < 行数 {
+            let mut 列 = 0usize;
+            while 列 < 列数 {
+                let idx = 行 * 列数 + 列;
+                if (源.待呈位图[idx >> 6] >> (idx & 63)) & 1 == 0 {
+                    列 += 1;
+                    continue;
+                }
+                let 起列 = 列;
+                while 列 < 列数 {
+                    let j = 行 * 列数 + 列;
+                    if (源.待呈位图[j >> 6] >> (j & 63)) & 1 == 0 {
+                        break;
+                    }
+                    列 += 1;
+                }
+                let sx0 = 起列 * 瓦;
+                let sx1 = (列 * 瓦).min(源宽);
+                let sy0 = 行 * 瓦;
+                let sy1 = ((行 + 1) * 瓦).min(源高);
+                缩放区域(源, 目, sx0, sy0, sx1, sy1);
+            }
+            行 += 1;
+        }
+    }
+    源.待呈位图 = [0u64; 待呈字数];
+    源.待呈全 = false;
+    源.待呈有 = false;
 }
 
 /// 应用窗口的离屏画布：像素来自 Rust 共享区用 kmalloc 分配的缓冲，不是 LFB。
@@ -960,7 +1346,7 @@ impl 屏幕画布 {
     /// 包围盒合并，呈现时只复制真正写过的瓦片。
     #[inline]
     fn 标待呈(&mut self, x0: i32, y0: i32, x1: i32, y1: i32) {
-        if !self.双缓冲 || self.待呈全 {
+        if self.待呈全 {
             return;
         }
         let 宽 = self.宽 as i32;
@@ -1146,7 +1532,10 @@ impl 屏幕画布 {
         }
     }
 
-    /// 把 B,G,R,A 位图最近邻缩放并 alpha 混合进盒子。
+    /// 把 B,G,R,A 位图缩放到盒子并 alpha 混合。
+    ///
+    /// 缩小用面积覆盖平均（盒式低通，抗锯齿），放大用双线性插值；颜色按
+    /// 预乘 alpha 加权，透明边缘不会出现暗边/白边。同尺寸走逐像素快速路径。
     fn 盒内位图(&mut self, 源: &[u8], sw: u32, sh: u32, dx: i32, dy: i32, dw: u32, dh: u32) {
         if sw == 0 || sh == 0 || dw == 0 || dh == 0 || self.基址.is_null() {
             return;
@@ -1154,8 +1543,7 @@ impl 屏幕画布 {
         if 源.len() < (sw as usize) * (sh as usize) * 4 {
             return;
         }
-        /* 只扫描当前裁剪区内的目标像素。旧实现每个图标都缩放整张256×256，
-           即使拖拽脏区只有几十像素；与光标/窗口无关的99%工作在取像素里被剪掉。 */
+        /* 只扫描当前裁剪区内的目标像素，避免按整张源图空转。 */
         let x0 = dx.max(self.裁剪x0);
         let y0 = dy.max(self.裁剪y0);
         let x1 = dx.saturating_add(dw as i32).min(self.裁剪x1);
@@ -1164,72 +1552,79 @@ impl 屏幕画布 {
             return;
         }
         self.标待呈(x0, y0, x1, y1);
-        // 最近邻映射按目标像素中心取样：sx = floor((i + 0.5) * sw / dw)。
-        // 若按 floor(i * sw / dw) 取样，256→48 这类非整数缩放会整条跳过右/下描边
-        // （如"此电脑"图标第 236..239 列边框会被漏掉），放大到 64 反而正常。
-        let 步整x = sw / dw;
-        let 步余x = (2 * sw) % (2 * dw);
-        let 步整y = sh / dh;
-        let 步余y = (2 * sh) % (2 * dh);
-        let 起ox = (x0 - dx) as u64;
-        let 分子x = (2 * 起ox + 1) * sw as u64;
-        let sx = (分子x / (2 * dw as u64)) as u32;
-        let remx = (分子x % (2 * dw as u64)) as u32;
-        let 起oy = (y0 - dy) as u64;
-        let 分子y = (2 * 起oy + 1) * sh as u64;
-        let mut sy = (分子y / (2 * dh as u64)) as u32;
-        let mut remy = (分子y % (2 * dh as u64)) as u32;
         let 跨距 = self.跨距像素 as usize;
         let 基 = self.基址 as *mut u32;
         let 宽 = (x1 - x0) as u32;
+        let 源指针 = 源.as_ptr();
+
+        if sw == dw && sh == dh {
+            let mut py = y0;
+            while py < y1 {
+                let sy = (py - dy) as usize;
+                let 源行 = sy * sw as usize * 4;
+                let 目行 = py as usize * 跨距;
+                let mut px = x0;
+                while px < x1 {
+                    let sx = (px - dx) as usize;
+                    let si = 源行 + sx * 4;
+                    let a = unsafe { *源指针.add(si + 3) };
+                    if a != 0 {
+                        let b = unsafe { *源指针.add(si) } as u32;
+                        let g = unsafe { *源指针.add(si + 1) } as u32;
+                        let r = unsafe { *源指针.add(si + 2) } as u32;
+                        unsafe { 写入混合像素(基, 目行 + px as usize, r, g, b, a as u32); }
+                    }
+                    px += 1;
+                }
+                self.排空累计(宽);
+                py += 1;
+            }
+            return;
+        }
+
         let mut py = y0;
         while py < y1 {
-            let 源行 = sy.min(sh - 1) as usize * sw as usize * 4;
-            let 目行 = py as usize * 跨距 + x0 as usize;
-            let mut 列 = 0u32;
-            let mut 当前sx = sx;
-            let mut 当前rem = remx;
-            while 列 < 宽 {
-                let si = 源行 + 当前sx.min(sw - 1) as usize * 4;
-                let a = 源[si + 3] as u32;
-                if a != 0 {
-                    unsafe {
-                        let 目 = 基.add(目行 + 列 as usize);
-                        if a == 255 {
-                            let 色 = 0xFF00_0000u32
-                                | ((源[si + 2] as u32) << 16)
-                                | ((源[si + 1] as u32) << 8)
-                                | 源[si] as u32;
-                            *目 = 色;
-                        } else {
-                            let 旧 = *目;
-                            let ia = 255 - a;
-                            let r = 源[si + 2] as u32;
-                            let g = 源[si + 1] as u32;
-                            let b = 源[si] as u32;
-                            let nr = (r * a + ((旧 >> 16) & 0xFF) * ia) / 255;
-                            let ng = (g * a + ((旧 >> 8) & 0xFF) * ia) / 255;
-                            let nb = (b * a + (旧 & 0xFF) * ia) / 255;
-                            *目 = 0xFF00_0000u32 | (nr << 16) | (ng << 8) | nb;
+            let ty = (py - dy) as u32;
+            let 目行 = py as usize * 跨距;
+            let mut px = x0;
+            while px < x1 {
+                let tx = (px - dx) as u32;
+                let mut 权重和 = 0u64;
+                let mut 和a = 0u64;
+                let mut 和r = 0u64;
+                let mut 和g = 0u64;
+                let mut 和b = 0u64;
+                let mut 纵 = 轴抽头::新建(ty, sh, dh);
+                while let Some((sy, wy)) = 纵.下一个() {
+                    let 源行 = sy as usize * sw as usize * 4;
+                    let mut 横 = 轴抽头::新建(tx, sw, dw);
+                    while let Some((sx, wx)) = 横.下一个() {
+                        let w = wy as u64 * wx as u64;
+                        权重和 += w;
+                        let si = 源行 + sx as usize * 4;
+                        let a = unsafe { *源指针.add(si + 3) } as u64;
+                        if a != 0 {
+                            let aw = a * w;
+                            和a += aw;
+                            和b += unsafe { *源指针.add(si) } as u64 * aw;
+                            和g += unsafe { *源指针.add(si + 1) } as u64 * aw;
+                            和r += unsafe { *源指针.add(si + 2) } as u64 * aw;
                         }
                     }
                 }
-                当前sx += 步整x;
-                当前rem += 步余x;
-                if 当前rem >= 2 * dw {
-                    当前rem -= 2 * dw;
-                    当前sx += 1;
+                if 权重和 != 0 && 和a != 0 {
+                    let a = ((和a + (权重和 >> 1)) / 权重和).min(255) as u32;
+                    if a != 0 {
+                        let r = ((和r + (和a >> 1)) / 和a).min(255) as u32;
+                        let g = ((和g + (和a >> 1)) / 和a).min(255) as u32;
+                        let b = ((和b + (和a >> 1)) / 和a).min(255) as u32;
+                        unsafe { 写入混合像素(基, 目行 + px as usize, r, g, b, a); }
+                    }
                 }
-                列 += 1;
+                px += 1;
             }
-            // 图标/彩色字形按行写，每行也给 8042 一次喘息，别让大位图饿死鼠标。
+            // 按行让出一次 8042 轮询，大位图不会饿死输入。
             self.排空累计(宽);
-            sy += 步整y;
-            remy += 步余y;
-            if remy >= 2 * dh {
-                remy -= 2 * dh;
-                sy += 1;
-            }
             py += 1;
         }
     }
@@ -1541,6 +1936,22 @@ fn 旋转圆盘(角度: u16) {
             y += 1;
         }
         帧角度 = 角度;
+    }
+}
+
+/// 把一个已解预乘的 BGRA 目标像素以 source-over 写回后备缓冲。
+#[inline]
+unsafe fn 写入混合像素(基: *mut u32, 偏移: usize, r: u32, g: u32, b: u32, a: u32) {
+    let 目 = 基.add(偏移);
+    if a >= 255 {
+        *目 = 0xFF00_0000 | (r << 16) | (g << 8) | b;
+    } else {
+        let 旧 = *目;
+        let ia = 255 - a;
+        let nr = (r * a + ((旧 >> 16) & 0xFF) * ia) / 255;
+        let ng = (g * a + ((旧 >> 8) & 0xFF) * ia) / 255;
+        let nb = (b * a + (旧 & 0xFF) * ia) / 255;
+        *目 = 0xFF00_0000 | (nr << 16) | (ng << 8) | nb;
     }
 }
 
@@ -2402,25 +2813,31 @@ pub fn 删文件(路径: &[u8]) -> bool {
 }
 
 // ---------------------------------------------------------------------------
-// 用户态/媒体/图像解码器.c 的链接适配：解码器用 kmalloc/kfree，但 ring3 没有
-// 可回收 kfree。给它一块复用的媒体 arena：每次解码重置，解码完复制壁纸后再次
-// 重置，因此连续切换四张 2560×1440 PNG 不会把桌面堆吃光。
+// [用户态直调服务] PNG/BMP 解码由 /run/aura服务/图像解码服务.aua 提供：
+// 内核引导期把该服务作为“共享用户态库”映射进每个应用私有页表，应用加载期把
+// 未定义符号 aura_img_decode 直接绑定到服务函数地址 —— 这里就是普通 C 函数调用
+// （同一 CPL3、同一 CR3），不经过内核 syscall / 中转拷贝。
+// 这里保留 40MB 可复用媒体 arena 作为输入/输出缓冲（每次解码重置），
+// 解码结果生命周期不变：仅到下次调用/重置；壁纸/图标复制后保存。
+// 40MB 而非 44MB：壁纸包内单张 PNG 最大约 4.3MB，加 3840×2160 解码输出 33MB
+// 共约 37.4MB；省出的 4MB 留给 64MB 桌面包的窗口离屏缓冲/逻辑画布。
 // ---------------------------------------------------------------------------
-const 媒体缓冲上限: usize = 44 * 1024 * 1024;
+const 媒体缓冲上限: usize = 40 * 1024 * 1024;
+const 图像输出上限: usize = 3840 * 2160 * 4;   /* 约 6.5MB 输入 + 33MB 输出 <= 40MB */
 static mut 媒体基址: *mut u8 = core::ptr::null_mut();
 static mut 媒体已用: usize = 0;
 
-#[repr(C)]
-struct 媒体位图 {
-    宽: u32,
-    高: u32,
-    _跨距: i32,
-    _bpp: u8,
-    数据: *mut u32,
-}
-
+/* 共享服务库导出函数（见 Aura服务.h）；由内核装载器把符号绑到共享窗内的服务代码。 */
 extern "C" {
-    fn img_decode(数据: *const u8, 长度: usize) -> *mut 媒体位图;
+    fn aura_img_decode(
+        输入: *const u8,
+        输入长度: u32,
+        输出: *mut u8,
+        输出容量: u32,
+        宽: *mut u32,
+        高: *mut u32,
+        所需: *mut u32,
+    ) -> i64;
 }
 
 #[no_mangle]
@@ -2451,14 +2868,14 @@ pub fn 媒体内存重置() {
     }
 }
 
-/// 直接复用 用户源码/媒体/图像解码器.c（PNG/BMP，8bit RGB/RGBA）。
+/// 解码 PNG/BMP（直接调用 /run/aura服务/图像解码服务.aua 的 aura_img_decode 函数）。
 /// 返回 ARGB 像素切片的生命周期仅到下次调用/重置；壁纸/图标应复制后保存。
 pub fn 解码PNG(路径: &[u8]) -> Option<(&'static [u32], u32, u32)> {
     let 长 = 文件长度(路径) as usize;
     解码PNG范围(路径, 0, 长)
 }
 
-/// 解码 PNG 所在的文件区间（壁纸归档中的原始 PNG 字节直接交给同一解码器）。
+/// 解码 PNG 所在的文件区间（壁纸归档中的原始 PNG 字节直接交给解码服务）。
 pub fn 解码PNG范围(路径: &[u8], 偏移: u32, 长: usize) -> Option<(&'static [u32], u32, u32)> {
     媒体内存重置();
     if 长 < 33 || 长 > 8 * 1024 * 1024 {
@@ -2473,17 +2890,34 @@ pub fn 解码PNG范围(路径: &[u8], 偏移: u32, 长: usize) -> Option<(&'stat
         if 读文件范围(路径, 偏移, 切片) != 长 {
             return None;
         }
-        let 位 = img_decode(源, 长);
-        if 位.is_null() {
+        let 输出 = aura_media_alloc(图像输出上限, 1);
+        if 输出.is_null() {
             return None;
         }
-        let 图 = &*位;
-        /* 资源里有 3840×2160 壁纸；先完整解码到媒体 arena，再由壁纸池缩到持久缓冲。 */
-        if 图.宽 == 0 || 图.高 == 0 || 图.宽 > 3840 || 图.高 > 2160 || 图.数据.is_null() {
+        let mut 宽 = 0u32;
+        let mut 高 = 0u32;
+        let mut 所需 = 0u32;
+        let 调用果 = aura_img_decode(
+            源,
+            长 as u32,
+            输出,
+            图像输出上限 as u32,
+            &mut 宽,
+            &mut 高,
+            &mut 所需,
+        );
+        if 调用果 != 0 {
             return None;
         }
-        let 数 = (图.宽 as usize).checked_mul(图.高 as usize)?;
-        Some((core::slice::from_raw_parts(图.数据, 数), 图.宽, 图.高))
+        /* 资源里有 3840×2160 壁纸；解码结果在输出缓冲，由壁纸池缩到持久缓冲。 */
+        if 宽 == 0 || 高 == 0 || 宽 > 3840 || 高 > 2160 {
+            return None;
+        }
+        let 数 = (宽 as usize).checked_mul(高 as usize)?;
+        if 所需 as usize != 数.checked_mul(4)? {
+            return None;
+        }
+        Some((core::slice::from_raw_parts(输出 as *const u32, 数), 宽, 高))
     }
 }
 

@@ -2145,6 +2145,11 @@ int fbcon_set_resolution(int w, int h)
     extern bool vmware_set_resolution(uint16_t x, uint16_t y, uint16_t bpp);
     extern int  vmware_svga_present(void);
 
+    /* 切换前记录旧帧缓冲窗：ring3 应用私有页表只登记了装载时的 [fb_lo, fb_hi)，
+       分辨率变大后新画面页需要补 U=1（见 pt_extend_user_fb_window）。 */
+    uint64_t old_fb_lo = (uint64_t)(uintptr_t)fb_info.virt_addr & ~0xFFFULL;
+    uint64_t old_fb_bytes = (uint64_t)fb_info.pitch * (uint64_t)fb_info.height;
+
     if (vbe_set_resolution((uint16_t)w, (uint16_t)h, 32)) {
         fb_info.pitch = (uint32_t)w * 4;          /* DISPI: VIRT_WIDTH = XRES */
     } else if (g_vbe_fail == 1) {
@@ -2176,6 +2181,26 @@ int fbcon_set_resolution(int w, int h)
     fb_info.width  = (uint32_t)w;
     fb_info.height = (uint32_t)h;
     fb_info.bpp    = 32;
+
+    /* ring3 帧缓冲窗扩展：装载期只把旧几何的帧缓冲页置为 U=1，分辨率变大后
+       新画面页在应用私有页表里仍是 U=0/未映射，桌面写新区域会 #PF（CR2=旧窗末页）。
+       内核主页表调用时该函数不动内核表，只对当前应用私有页表补 U=1 恒等页。 */
+    {
+        uint64_t new_fb_lo = (uint64_t)(uintptr_t)fb_info.virt_addr & ~0xFFFULL;
+        uint64_t new_fb_bytes = (uint64_t)fb_info.pitch * (uint64_t)fb_info.height;
+        if (new_fb_lo == old_fb_lo && new_fb_bytes > old_fb_bytes) {
+            uint64_t old_hi = (old_fb_lo + old_fb_bytes + 0xFFFULL) & ~0xFFFULL;
+            uint64_t new_hi = (new_fb_lo + new_fb_bytes + 0xFFFULL) & ~0xFFFULL;
+            uint64_t delta = (uint64_t)(uintptr_t)fb_info.virt_addr - fb_info.phys_addr;
+            extern int pt_extend_user_fb_window(uint64_t, uint64_t, uint64_t);
+            int erc = pt_extend_user_fb_window(old_hi, new_hi, delta);
+            if (erc != 0) {
+                extern int printk_impl(const char *fmt, ...);
+                printk_impl("[FB] 改分辨率: ring3 帧缓冲窗扩展失败 [%lx,%lx) rc=%d\n",
+                            (unsigned long)old_hi, (unsigned long)new_hi, erc);
+            }
+        }
+    }
 
     fbcon_setup_grid((uint32_t)w, (uint32_t)h);   /* 行列数按新尺寸重算 */
     fbcon_clear();                                /* 清屏 + 视口复位 + 整屏重绘 */

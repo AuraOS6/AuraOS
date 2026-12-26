@@ -101,6 +101,8 @@ declare -A AURA_RENAME=(
     ["Aura终端tty.aua"]="auratty.aua"
     ["视频播放器.aua"]="videoplayer.aua"
     ["设置.aua"]="settings.aua"
+    ["图像解码服务.aua"]="svc_imgdecode.aua"
+    ["视频解码服务.aua"]="svc_viddecode.aua"
 )
 shopt -s nullglob
 # 【用途分类 · 2026-10-04】不是所有 .aua 都该进桌面 as/。
@@ -213,6 +215,19 @@ if [ "${BRIDGE_TEST:-0}" = 1 ] && [ -f "$APP_RUN_ROOT/debin/debin.aua" ]; then
         echo "  [BRIDGE_TEST] 追加 run/debin/debin.aua (完整加载链路用)"
     fi
 fi
+
+# 【系统服务】/run/aura服务/*.aua：图像/视频解码等用户态共享服务库。
+#   MINI_GUI / CONSOLE_ONLY 会清空 aura_files，故在两段之后、MODULE_LINES 之前
+#   统一追加（带去重，默认模式收集循环已包含时不重复）。
+for _svc in 图像解码服务 视频解码服务; do
+    _f="$APP_RUN_ROOT/aura服务/$_svc.aua"
+    [ -f "$_f" ] || continue
+    _have=0
+    for _g in "${aura_files[@]}"; do
+        [ "$_g" = "$_f" ] && _have=1
+    done
+    [ "$_have" = 1 ] || aura_files+=("$_f")
+done
 
 # 引导配置模块行收集（最终写成 grub.cfg 的 module2 行）
 #   MODULE_LINES 仍沿用"module_path / module_string"两行的中间格式:

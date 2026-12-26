@@ -26,6 +26,7 @@ use aura_graphics_engine_2::图形渲染::画布 as _;
 
 use aura_runtime_2 as 运行时;
 use aura_runtime_2::输入;
+use aura_runtime_2::屏幕画布;
 
 #[path = "窗口层.rs"]
 mod 窗口层;
@@ -104,7 +105,7 @@ fn 写Nul(缓冲: &mut [u8], 文本: &str) -> usize {
     长
 }
 
-fn 追加数值(出: &mut aura_graphics_engine_2::文本<512>, mut n: u32) {
+fn 追加数值<const N: usize>(出: &mut aura_graphics_engine_2::文本<N>, mut n: u32) {
     let mut 数 = [0u8; 10];
     let mut i = 0usize;
     if n == 0 {
@@ -279,6 +280,140 @@ fn 永久删除(路径: &str) -> bool {
     永久删除深(路径, 0)
 }
 
+// ============================================================================
+// 显示配置持久化（<家目录>/display.cfg：`宽 高 缩放`）
+// ============================================================================
+
+fn 配置路径(名: &[u8], 出: &mut [u8]) -> usize {
+    let 家 = 运行时::家目录();
+    let mut 长 = 0usize;
+    unsafe {
+        if !家.is_null() {
+            while 长 + 1 < 出.len() && *家.add(长) != 0 {
+                出[长] = *家.add(长);
+                长 += 1;
+            }
+        }
+    }
+    for &b in 名 {
+        if 长 < 出.len() {
+            出[长] = b;
+            长 += 1;
+        }
+    }
+    长
+}
+
+fn 解析显示配置(文: &[u8]) -> (Option<(u32, u32)>, u32) {
+    let mut 数 = [0u32; 3];
+    let mut 数数 = 0usize;
+    let mut 当前 = 0u32;
+    let mut 有 = false;
+    for &c in 文 {
+        if c.is_ascii_digit() {
+            当前 = 当前.saturating_mul(10).saturating_add((c - b'0') as u32);
+            有 = true;
+        } else if 有 {
+            if 数数 < 3 {
+                数[数数] = 当前;
+                数数 += 1;
+            }
+            当前 = 0;
+            有 = false;
+        }
+    }
+    if 有 && 数数 < 3 {
+        数[数数] = 当前;
+        数数 += 1;
+    }
+    let 分辨率 = if 数数 >= 2
+        && (640..=3840).contains(&数[0])
+        && (480..=2160).contains(&数[1])
+    {
+        Some((数[0], 数[1]))
+    } else {
+        None
+    };
+    let 缩放 = if 数数 >= 3 && (50..=400).contains(&数[2]) {
+        数[2]
+    } else {
+        100
+    };
+    (分辨率, 缩放)
+}
+
+fn 读显示配置() -> (Option<(u32, u32)>, u32) {
+    let mut 路 = [0u8; 128];
+    let 长 = 配置路径(b"/display.cfg\0", &mut 路);
+    let mut 文 = [0u8; 64];
+    let n = 运行时::读文件(&路[..长], &mut 文);
+    if n == 0 {
+        return (None, 100);
+    }
+    解析显示配置(&文[..n])
+}
+
+fn 保存显示配置() -> bool {
+    let mut 路 = [0u8; 128];
+    let 长 = 配置路径(b"/display.cfg\0", &mut 路);
+    let mut 出: aura_graphics_engine_2::文本<64> = aura_graphics_engine_2::文本::空();
+    追加数值(&mut 出, 运行时::物理屏宽());
+    出.追加_str(" ");
+    追加数值(&mut 出, 运行时::物理屏高());
+    出.追加_str(" ");
+    追加数值(&mut 出, 运行时::界面缩放());
+    出.追加_str("\n");
+    运行时::写文件(&路[..长], 出.取().as_bytes())
+}
+
+/// 逻辑画布（界面缩放 != 100%）或物理画布（缩放 100%）。
+fn 取画布<'a>(
+    逻辑: &'a mut Option<屏幕画布>,
+    物理: &'a mut 屏幕画布,
+) -> &'a mut 屏幕画布 {
+    match 逻辑 {
+        Some(c) => c,
+        None => 物理,
+    }
+}
+
+/// 跟随分辨率/缩放变化刷新画布：物理画布按新几何重建，逻辑画布按需创建。
+fn 同步显示(
+    逻辑: &mut Option<屏幕画布>,
+    物理: &mut 屏幕画布,
+    已同步代数: &mut u32,
+) {
+    let 代 = 运行时::屏幕代数();
+    if 代 != *已同步代数 {
+        *已同步代数 = 代;
+        运行时::刷新物理画布(物理);
+    }
+    let 缩放 = 运行时::界面缩放().max(1);
+    if 缩放 != 100 {
+        let lw = (运行时::物理屏宽() * 100 / 缩放).max(1);
+        let lh = (运行时::物理屏高() * 100 / 缩放).max(1);
+        let 需建 = match 逻辑 {
+            Some(c) => c.宽() != lw || c.高() != lh,
+            None => true,
+        };
+        if 需建 {
+            *逻辑 = 运行时::准备逻辑画布(lw, lh);
+        }
+    } else {
+        *逻辑 = None;
+    }
+}
+
+/// 一次呈现：缩放 != 100 时先把逻辑画布放大到物理画布再提交，否则直接提交。
+fn 呈现画面(逻辑: &mut Option<屏幕画布>, 物理: &mut 屏幕画布) {
+    if let Some(ref mut 源) = *逻辑 {
+        运行时::缩放呈现(源, 物理);
+        物理.呈现();
+    } else {
+        物理.呈现();
+    }
+}
+
 struct 内核宿主;
 
 impl 宿主接口 for 内核宿主 {
@@ -408,6 +543,108 @@ impl 宿主接口 for 内核宿主 {
 
     fn 设置亮度(&mut self, 亮度: u8) {
         运行时::设键(运行时::键亮度, 亮度 as u32);
+    }
+
+    fn 显示模式(&self) -> (u32, u32, u32) {
+        (运行时::物理屏宽(), 运行时::物理屏高(), 运行时::界面缩放())
+    }
+
+    fn 分辨率档数(&self) -> u32 {
+        运行时::分辨率档数()
+    }
+
+    fn 分辨率档(&self, i: u32) -> Option<(u32, u32)> {
+        运行时::分辨率档(i)
+    }
+
+    fn 缩放档数(&self) -> u32 {
+        运行时::缩放档数()
+    }
+
+    fn 缩放档(&self, i: u32) -> Option<u32> {
+        运行时::缩放档(i)
+    }
+
+    fn 设置分辨率(&mut self, 宽: u32, 高: u32) -> i32 {
+        let rc = 运行时::设分辨率(宽, 高);
+        if rc == 0 {
+            let _ = 保存显示配置();
+        }
+        rc
+    }
+
+    fn 设置缩放(&mut self, 百分比: u32) -> i32 {
+        let rc = 运行时::设界面缩放(百分比);
+        if rc == 0 {
+            let _ = 保存显示配置();
+        }
+        rc
+    }
+
+    /// 桌面强调色独立存 `<家目录>/aura_color.cfg`（十进制 ARGB），
+    /// 与设置 2.0 外观页的 accent 键互不干扰。
+    fn 读强调色(&mut self) -> u32 {
+        let 路径 = unsafe { &mut *core::ptr::addr_of_mut!(壁纸配置缓冲) };
+        let mut 长 = 0usize;
+        let 家 = 运行时::家目录();
+        unsafe {
+            if !家.is_null() {
+                while 长 + 1 < 路径.len() && *家.add(长) != 0 {
+                    路径[长] = *家.add(长);
+                    长 += 1;
+                }
+            }
+            for b in b"/aura_color.cfg\0" {
+                if 长 < 路径.len() {
+                    路径[长] = *b;
+                    长 += 1;
+                }
+            }
+        }
+        let mut 缓冲 = [0u8; 24];
+        let 读 = 运行时::读文件(&路径[..长], &mut 缓冲);
+        if 读 == 0 {
+            return 0;
+        }
+        let mut 值: u32 = 0;
+        let mut 有 = false;
+        let 长读 = 读.min(缓冲.len());
+        let mut i = 0usize;
+        while i < 长读 {
+            let c = 缓冲[i];
+            if c.is_ascii_digit() {
+                值 = 值.wrapping_mul(10).wrapping_add((c - b'0') as u32);
+                有 = true;
+            } else if 有 {
+                break;
+            }
+            i += 1;
+        }
+        if 有 && 值 != 0 { 值 } else { 0 }
+    }
+
+    fn 保存强调色(&mut self, 值: u32) -> bool {
+        let 路径 = unsafe { &mut *core::ptr::addr_of_mut!(壁纸配置缓冲) };
+        let mut 长 = 0usize;
+        let 家 = 运行时::家目录();
+        unsafe {
+            if !家.is_null() {
+                while 长 + 1 < 路径.len() && *家.add(长) != 0 {
+                    路径[长] = *家.add(长);
+                    长 += 1;
+                }
+            }
+            for b in b"/aura_color.cfg\0" {
+                if 长 < 路径.len() {
+                    路径[长] = *b;
+                    长 += 1;
+                }
+            }
+        }
+        let mut 出: aura_graphics_engine_2::文本<24> = aura_graphics_engine_2::文本::空();
+        追加数值(&mut 出, 值);
+        出.追加_str("\n");
+        运行时::写文件(&路径[..长], 出.取().as_bytes())
     }
 
     fn 设置壁纸(&mut self, 路径文本: &str) -> bool {
@@ -670,10 +907,22 @@ fn 送事件(
 
 #[no_mangle]
 pub extern "C" fn main(_argc: i32, _argv: *const *const u8) -> i32 {
-    let mut 画布 = match 运行时::打开屏幕() {
+    // 启动时应用上次保存的显示配置（分辨率 + 界面缩放）。
+    let (存分辨率, 存缩放) = 读显示配置();
+    let _ = 运行时::设界面缩放(存缩放);
+    if let Some((w, h)) = 存分辨率 {
+        let (cw, ch) = 运行时::当前物理尺寸();
+        if (w, h) != (cw, ch) {
+            let _ = 运行时::设分辨率(w, h);
+        }
+    }
+    let mut 物理画布 = match 运行时::打开屏幕() {
         Some(c) => c,
         None => return 1,
     };
+    let mut 逻辑画布: Option<屏幕画布> = None;
+    let mut 已同步代数 = 运行时::屏幕代数();
+    同步显示(&mut 逻辑画布, &mut 物理画布, &mut 已同步代数);
     let mut 宿主 = 内核宿主;
     let mut 桌面 = 桌面::新建(&mut 宿主);
     let mut 窗口 = 窗口层类型::新建();
@@ -686,9 +935,15 @@ pub extern "C" fn main(_argc: i32, _argv: *const *const u8) -> i32 {
     // 左键双击配对（位置 + 毫秒），桌面图标与窗口客户区共用同一份判定。
     let mut 上次按下: Option<(点, u32)> = None;
     let mut 已通知 = false;
+    let mut 上次屏 = 尺寸::新(运行时::屏宽(), 运行时::屏高());
 
     loop {
-        let 屏 = 尺寸::新(画布.宽(), 画布.高());
+        同步显示(&mut 逻辑画布, &mut 物理画布, &mut 已同步代数);
+        let 屏 = 尺寸::新(运行时::屏宽(), 运行时::屏高());
+        if 屏 != 上次屏 {
+            上次屏 = 屏;
+            窗口.适配屏幕(屏);
+        }
         let 帧 = 帧钟.到点();
         // 有窗口时把应用任务泵起来。两种宿主模式都要照顾：
         //   · 桌面是调度任务 → sched_yield 有效；
@@ -701,9 +956,20 @@ pub extern "C" fn main(_argc: i32, _argv: *const *const u8) -> i32 {
             运行时::泵调度(2);
         }
         let 结果 = 输入.每圈(帧);
+        // 界面缩放后鼠标物理坐标映射到逻辑画布坐标；100% 时比例恒为 1。
+        let 物理宽 = 运行时::物理屏宽().max(1);
+        let 物理高 = 运行时::物理屏高().max(1);
+        let 逻辑宽 = 运行时::屏宽().max(1);
+        let 逻辑高 = 运行时::屏高().max(1);
+        let 位置逻辑 = 点::新(
+            (((结果.位置.x as i64) * (逻辑宽 as i64)) / (物理宽 as i64))
+                .clamp(0, 逻辑宽 as i64 - 1) as i32,
+            (((结果.位置.y as i64) * (逻辑高 as i64)) / (物理高 as i64))
+                .clamp(0, 逻辑高 as i64 - 1) as i32,
+        );
 
         if 结果.移动 {
-            送事件(&mut 桌面, &mut 宿主, &mut 窗口, 屏, &事件::移动(结果.位置));
+            送事件(&mut 桌面, &mut 宿主, &mut 窗口, 屏, &事件::移动(位置逻辑));
             最近移动 = 运行时::微秒();
         }
         if let Some(c) = 结果.字符 {
@@ -728,7 +994,7 @@ pub extern "C" fn main(_argc: i32, _argv: *const *const u8) -> i32 {
                 &mut 窗口,
                 屏,
                 &事件::滚轮 {
-                    位置: 结果.位置,
+                    位置: 位置逻辑,
                     增量: 结果.滚轮,
                     修饰: 修饰键::无,
                 },
@@ -738,9 +1004,9 @@ pub extern "C" fn main(_argc: i32, _argv: *const *const u8) -> i32 {
         if !帧 {
             // 非帧轮次只落光标（内部已就位直接返回）；内容仍按原帧钟画。
             if 已首绘 {
-                let _ = 桌面.光标增量(&mut 画布);
+                let _ = 桌面.光标增量(取画布(&mut 逻辑画布, &mut 物理画布));
                 // 光标也是后备缓冲的一层；移动后同样要等整帧完成再提交到 LFB。
-                画布.呈现();
+                呈现画面(&mut 逻辑画布, &mut 物理画布);
             }
             continue;
         }
@@ -752,14 +1018,14 @@ pub extern "C" fn main(_argc: i32, _argv: *const *const u8) -> i32 {
                 let 双击 = matches!(
                     上次按下,
                     Some((q, t)) if 现在.wrapping_sub(t) < 400
-                        && (q.x - 结果.位置.x).abs() < 8
-                        && (q.y - 结果.位置.y).abs() < 8
+                        && (q.x - 位置逻辑.x).abs() < 8
+                        && (q.y - 位置逻辑.y).abs() < 8
                 );
                 if 位 == 1 {
                     上次按下 = if 双击 {
                         None
                     } else {
-                        Some((结果.位置, 现在))
+                        Some((位置逻辑, 现在))
                     };
                 }
                 送事件(
@@ -768,7 +1034,7 @@ pub extern "C" fn main(_argc: i32, _argv: *const *const u8) -> i32 {
                     &mut 窗口,
                     屏,
                     &事件::按下 {
-                        位置: 结果.位置,
+                        位置: 位置逻辑,
                         键: 语义,
                         双击,
                         修饰: 修饰键::无,
@@ -782,7 +1048,7 @@ pub extern "C" fn main(_argc: i32, _argv: *const *const u8) -> i32 {
                     &mut 窗口,
                     屏,
                     &事件::抬起 {
-                        位置: 结果.位置,
+                        位置: 位置逻辑,
                         键: 语义,
                         修饰: 修饰键::无,
                     },
@@ -792,6 +1058,13 @@ pub extern "C" fn main(_argc: i32, _argv: *const *const u8) -> i32 {
 
         // ---- 一帧 ----
         桌面.更新(&mut 宿主);
+        // 本次事件里可能刚改过分辨率/缩放：绘制前先把画布与窗口几何跟上。
+        同步显示(&mut 逻辑画布, &mut 物理画布, &mut 已同步代数);
+        let 新屏 = 尺寸::新(运行时::屏宽(), 运行时::屏高());
+        if 新屏 != 上次屏 {
+            上次屏 = 新屏;
+            窗口.适配屏幕(新屏);
+        }
         窗口.清理已退出();
         // 把窗口层的运行中窗口同步给桌面任务栏（内容没变时桌面自己不标脏）。
         let mut 表 = [运行窗口项::空(); 运行窗口最多];
@@ -823,21 +1096,21 @@ pub extern "C" fn main(_argc: i32, _argv: *const *const u8) -> i32 {
                 // 顺序必须是「桌面层 → 图标 → 窗口合成 → 光标盖章」。
                 // 桌面.绘制含 会把引擎脏区的包围盒设为即时层的 clip，
                 // 只有真正损伤的区域会被窗口层重放。
-                桌面.绘制含(&mut 画布, &mut |c| 窗口.合成(c));
+                桌面.绘制含(取画布(&mut 逻辑画布, &mut 物理画布), &mut |c| 窗口.合成(c));
             } else {
-                桌面.绘制(&mut 画布);
+                桌面.绘制(取画布(&mut 逻辑画布, &mut 物理画布));
             }
-            画布.呈现();
-        } else if !桌面.光标增量(&mut 画布) {
+            呈现画面(&mut 逻辑画布, &mut 物理画布);
+        } else if !桌面.光标增量(取画布(&mut 逻辑画布, &mut 物理画布)) {
             // 后端不支持备份光标时整帧重画一次，保证指针跟手。
             if 窗口.用量() > 0 {
-                桌面.绘制含(&mut 画布, &mut |c| 窗口.合成(c));
+                桌面.绘制含(取画布(&mut 逻辑画布, &mut 物理画布), &mut |c| 窗口.合成(c));
             } else {
-                桌面.绘制(&mut 画布);
+                桌面.绘制(取画布(&mut 逻辑画布, &mut 物理画布));
             }
-            画布.呈现();
+            呈现画面(&mut 逻辑画布, &mut 物理画布);
         } else {
-            画布.呈现();
+            呈现画面(&mut 逻辑画布, &mut 物理画布);
         }
         已首绘 = true;
     }

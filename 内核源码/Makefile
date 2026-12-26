@@ -125,6 +125,7 @@ C_SOURCES = $(SRC_DIR)/Aura内核/CPU初始化.c \
             $(SRC_DIR)/Aura内核/块设备层.c \
             $(SRC_DIR)/Aura内核/内核导出符号.c \
             $(SRC_DIR)/Aura内核/服务注册表.c \
+            $(SRC_DIR)/Aura内核/服务共享.c \
             $(SRC_DIR)/Aura内核/网络协议栈模块.c
 # 网络协议栈模块源码位于 $(SRC_DIR)/Aura内核/，编译进内核（内核入口.c 调用 net_stack_init()）。
 #   注意不要写成 $(APP_DIR)/服务/... —— 那会让 make 报 "No rule to make target"。

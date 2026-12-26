@@ -11,6 +11,8 @@
 pub mod 定点;
 #[path = "图形渲染/光栅.rs"]
 pub mod 光栅;
+#[path = "图形渲染/缩放.rs"]
+pub mod 缩放;
 
 use crate::图形结构::{点, 矩形, 场景树};
 use crate::图形渲染::光栅::光栅器;
@@ -580,6 +582,39 @@ fn 铺底(目标: &mut dyn 画布, 区: 矩形, 底: 底图<'_>) {
             }
             let 右 = 区.右();
             let 下 = 区.下();
+            if 跨距 != 屏宽 || 高 != 屏高 {
+                /* 源图与屏幕尺寸不同：缩小面积覆盖、放大双线性（预乘 alpha），
+                   仍以原样写入保留 alpha=0 像素，避免局部重绘残留。 */
+                match (跨距 as usize).checked_mul(高 as usize) {
+                    Some(n) if n > 0 && 源.len() >= n => {}
+                    _ => return,
+                }
+                let 起x = (区.x as i64).max(0);
+                let 起y = (区.y as i64).max(0);
+                let 止x = 右.min(屏宽 as i64);
+                let 止y = 下.min(屏高 as i64);
+                if 起x < 止x && 起y < 止y {
+                    let mut y = 起y;
+                    while y < 止y {
+                        let mut x = 起x;
+                        while x < 止x {
+                            let v = 缩放::采样ARGB(
+                                源,
+                                跨距,
+                                高,
+                                x as u32,
+                                y as u32,
+                                屏宽,
+                                屏高,
+                            );
+                            目标.填像素原样(x as i32, y as i32, 颜色::从ARGB(v));
+                            x += 1;
+                        }
+                        y += 1;
+                    }
+                }
+                return;
+            }
             let 末列 = 跨距 - 1;
             let 末行 = 高 - 1;
             let 区宽 = (右 - 区.x as i64).max(0) as usize;

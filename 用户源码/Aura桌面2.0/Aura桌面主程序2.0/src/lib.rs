@@ -26,6 +26,8 @@ pub mod 状态;
 pub mod 布局;
 #[path = "桌面.rs"]
 pub mod 桌面;
+#[path = "颜色库.rs"]
+pub mod 颜色库;
 #[path = "控制中心图标点阵.rs"]
 mod 控制中心图标点阵;
 

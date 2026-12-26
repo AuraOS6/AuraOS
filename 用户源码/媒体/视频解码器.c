@@ -355,15 +355,72 @@ static int j_decode_block(JpegDec *j, JpegComp *c, int *prev_dc, int32_t *out) {
 
 /* ==================== 主解码入口 ==================== */
 
-/* 解码 JPEG → ARGB 缓冲（调用方负责 kfree；返回 0 成功） */
-int jpeg_decode(const uint8_t *data, uint32_t size, uint32_t **out, int *out_w, int *out_h) {
-    if (!data || size < 4 || !out || !out_w || !out_h) return -1;
+/* 工作区/堆统一分配器：direct=1 时从调用方提供的工作区线性分配（无任何内核调用），
+   direct=0 时退回 kmalloc（旧接口 jpeg_decode/avi_open 用）。 */
+typedef struct {
+    uint8_t *base;
+    uint32_t cap;
+    uint32_t used;
+    int      heap;
+    void    *heap_ptrs[J_MAX_COMP + 2];
+    int      heap_n;
+} VidArena;
+
+static void va_init(VidArena *a, void *scratch, uint32_t cap, int heap) {
+    memset(a, 0, sizeof(*a));
+    a->heap = heap;
+    if (!heap) {
+        a->base = (uint8_t *)scratch;
+        a->cap = cap;
+    }
+}
+
+static void *va_alloc(VidArena *a, size_t n) {
+    if (n == 0) n = 1;
+    n = (n + 7u) & ~(size_t)7u;
+    if (a->heap) {
+        void *p = kmalloc(n, GFP_KERNEL);
+        if (p && a->heap_n < (int)(sizeof(a->heap_ptrs) / sizeof(a->heap_ptrs[0])))
+            a->heap_ptrs[a->heap_n++] = p;
+        return p;
+    }
+    if (n > (size_t)(a->cap - a->used)) return NULL;
+    void *p = a->base + a->used;
+    a->used += (uint32_t)n;
+    return p;
+}
+
+static void va_cleanup(VidArena *a) {
+    if (a->heap)
+        for (int i = 0; i < a->heap_n; i++) kfree(a->heap_ptrs[i]);
+    a->heap_n = 0;
+    a->used = 0;
+}
+
+/* 主解码体：direct=1 写调用方输出（容量不足 -28，工作区不足 -12），
+   direct=0 走 kmalloc 并回填 *out_heap（旧接口语义）。
+   out_w/out_h/out_need 在能读出尺寸的路径尽量回填。 */
+static int jpeg_decode_core(const uint8_t *data, uint32_t size,
+                            uint32_t **out_heap, int direct,
+                            void *out_direct, uint32_t out_cap,
+                            void *scratch, uint32_t scratch_cap,
+                            uint32_t *out_w, uint32_t *out_h, uint32_t *out_need) {
+    if (out_w) *out_w = 0;
+    if (out_h) *out_h = 0;
+    if (out_need) *out_need = 0;
+    if (!data || size < 4 || !out_w || !out_h) return -22;
+    if (!direct && !out_heap) return -22;
+    if (out_heap) *out_heap = 0;
+    if (direct && !out_direct) return -22;
     JpegDec j;
     memset(&j, 0, sizeof(j));
     j.data = data;
     j.size = size;
 
     /* 余弦表已改为编译期定点常量表(IDCT_COS)，无需运行时预计算 */
+    VidArena arena;
+    va_init(&arena, scratch, scratch_cap, direct ? 0 : 1);
+    int rc = -1;
 
     /* 标记扫描 */
     int expect_sof = 1;
@@ -381,6 +438,16 @@ int jpeg_decode(const uint8_t *data, uint32_t size, uint32_t **out, int *out_w, 
             case 0xC0:                       /* SOF0 baseline */
                 if (j_sof0(&j) != 0) { printk("JPEG: SOF0 失败\n"); return -1; }
                 have_sof = 1;
+                {
+                    int W = j.width, H = j.height;
+                    if (W <= 0 || H <= 0 || W > 4096 || H > 4096) return -1;
+                    uint64_t nb = (uint64_t)(uint32_t)W * (uint64_t)(uint32_t)H * 4u;
+                    if (nb > 0xFFFFFFFFULL) return -1;
+                    *out_w = (uint32_t)W;
+                    *out_h = (uint32_t)H;
+                    if (out_need) *out_need = (uint32_t)nb;
+                    if (direct && (uint64_t)out_cap < nb) return -28;
+                }
                 break;
             case 0xC4: if (j_dht(&j, j.huff_dc, j.huff_ac) != 0) { printk("JPEG: DHT 失败\n"); return -1; } break;
             case 0xDA:                       /* SOS */
@@ -401,19 +468,19 @@ done_scan:
 start_scan:
     /* ============ 熵编码数据扫描 ============ */
     {
-        /* 分配分量缓冲 */
+        /* 分配分量缓冲（direct=1 走调用方工作区，不足 -12） */
         for (int i = 0; i < j.ncomp; i++) {
             JpegComp *c = &j.comps[i];
             j.comp_w[i] = j.mcus_x * c->h * 8;
             j.comp_h[i] = j.mcus_y * c->v * 8;
-            j.comp_buf[i] = (int16_t *)kmalloc((size_t)j.comp_w[i] * j.comp_h[i] * 2, GFP_KERNEL);
+            size_t bytes = (size_t)j.comp_w[i] * (size_t)j.comp_h[i] * 2u;
+            j.comp_buf[i] = (int16_t *)va_alloc(&arena, bytes);
             if (!j.comp_buf[i]) {
-                for (int k = 0; k < i; k++) kfree(j.comp_buf[k]);
-                return -1;
+                rc = direct ? -12 : -1;
+                goto core_fail;
             }
             /* : 分量缓冲初始化为中性值 128（灰度）——熵解码中途失败或提前
-               结束时, 未写入的 8x8 块原先是 kmalloc 的堆垃圾(表现为随机大色块)。
-               分量缓冲存的是"电平偏置后"的样值(Y 直用, Cb/Cr 减 128), 故 128 为中性。 */
+               结束时, 未写入的 8x8 块原先是堆垃圾(表现为随机大色块)。 */
             for (size_t k = 0; k < (size_t)j.comp_w[i] * j.comp_h[i]; k++)
                 j.comp_buf[i][k] = 128;
         }
@@ -457,9 +524,14 @@ after_scan:
     /* ============ 组装 ARGB ============ */
     {
         int W = j.width, H = j.height;
-        if (W <= 0 || H <= 0 || W > 4096 || H > 4096) return -1;
-        uint32_t *argb = (uint32_t *)kmalloc((size_t)W * H * 4, GFP_KERNEL);
-        if (!argb) return -1;
+        if (W <= 0 || H <= 0 || W > 4096 || H > 4096) { rc = -1; goto core_fail; }
+        uint32_t *argb;
+        if (direct) {
+            argb = (uint32_t *)out_direct;
+        } else {
+            argb = (uint32_t *)kmalloc((size_t)W * H * 4, GFP_KERNEL);
+            if (!argb) { rc = -1; goto core_fail; }
+        }
         /* 找 Y/Cb/Cr（Y 通常第一个分量） */
         const int16_t *Y = j.comp_buf[0];
         const int16_t *Cb = (j.ncomp >= 3) ? j.comp_buf[1] : j.comp_buf[0];
@@ -492,12 +564,35 @@ after_scan:
                 row[x] = 0xFF000000u | ((uint32_t)r << 16) | ((uint32_t)g << 8) | (uint32_t)b;
             }
         }
-        for (int i = 0; i < j.ncomp; i++) if (j.comp_buf[i]) kfree(j.comp_buf[i]);
-        *out = argb;
-        *out_w = W;
-        *out_h = H;
+        va_cleanup(&arena);
+        if (!direct) *out_heap = argb;
+        *out_w = (uint32_t)W;
+        *out_h = (uint32_t)H;
+        if (out_need)
+            *out_need = (uint32_t)((uint64_t)(uint32_t)W * (uint64_t)(uint32_t)H * 4u);
         return 0;
     }
+core_fail:
+    va_cleanup(&arena);
+    return rc;
+}
+
+int jpeg_decode(const uint8_t *data, uint32_t size, uint32_t **out, int *out_w, int *out_h) {
+    if (!out || !out_w || !out_h) return -22;
+    uint32_t w = 0, h = 0;
+    int r = jpeg_decode_core(data, size, out, 0, 0, 0, 0, 0, &w, &h, 0);
+    *out_w = (int)w;
+    *out_h = (int)h;
+    return r;
+}
+
+int jpeg_decode_to(const uint8_t *data, uint32_t size,
+                   void *out, uint32_t out_cap,
+                   void *scratch, uint32_t scratch_cap,
+                   uint32_t *out_w, uint32_t *out_h, uint32_t *out_need) {
+    if (!out || !scratch) return -22;
+    return jpeg_decode_core(data, size, 0, 1, out, out_cap, scratch, scratch_cap,
+                            out_w, out_h, out_need);
 }
 
 /* ==================== MJPEG AVI 容器解析 ==================== */
@@ -510,9 +605,13 @@ static uint32_t a_fourcc(const uint8_t *p) {
     return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
 }
 
-/* 解析 AVI（MJPEG）：返回 0 成功 */
-int avi_open(const uint8_t *data, uint32_t size, AviInfo *avi) {
+/* 解析 AVI（MJPEG）：direct=1 时帧索引表放调用方工作区，不分配堆；
+   direct=0 走 kmalloc（旧接口 avi_open）。返回 0 成功。 */
+static int avi_parse(const uint8_t *data, uint32_t size, AviInfo *avi,
+                     void *scratch, uint32_t scratch_cap, int direct) {
     if (!data || size < 200 || !avi) return -1;
+    if (direct && (!scratch || scratch_cap < (uint32_t)(AVI_MAX_FRAMES * 8)))
+        return -12;
     memset(avi, 0, sizeof(*avi));
     avi->data = (uint8_t *)data;
     avi->size = size;
@@ -585,8 +684,13 @@ int avi_open(const uint8_t *data, uint32_t size, AviInfo *avi) {
     }
 
     /* 预扫描 movi 里 '00dc'/'00db' 帧块 */
-    uint32_t *off = (uint32_t *)kmalloc(AVI_MAX_FRAMES * 8, GFP_KERNEL);
-    if (!off) return -1;
+    uint32_t *off;
+    if (direct) {
+        off = (uint32_t *)scratch;
+    } else {
+        off = (uint32_t *)kmalloc(AVI_MAX_FRAMES * 8, GFP_KERNEL);
+        if (!off) return -1;
+    }
     uint32_t *lens = off + AVI_MAX_FRAMES;
     int nf = 0;
     uint32_t p = movi_off;
@@ -605,17 +709,40 @@ int avi_open(const uint8_t *data, uint32_t size, AviInfo *avi) {
         }
         p += 8 + len + (len & 1);
     }
-    if (nf == 0) { kfree(off); return -1; }
+    if (nf == 0) { if (!direct) kfree(off); return -1; }
     avi->frames = nf;
     avi->frame_off = off;
     avi->frame_len = lens;
     return 0;
 }
 
+int avi_open(const uint8_t *data, uint32_t size, AviInfo *avi) {
+    return avi_parse(data, size, avi, 0, 0, 0);
+}
+
+int avi_open_direct(const uint8_t *data, uint32_t size, AviInfo *avi,
+                    void *scratch, uint32_t scratch_cap) {
+    return avi_parse(data, size, avi, scratch, scratch_cap, 1);
+}
+
 /* 解码第 idx 帧 → ARGB（jpeg_decode 内部分配；返回 0 成功） */
 int avi_frame_decode(const AviInfo *avi, int idx, uint32_t **out, int *w, int *h) {
     if (!avi || idx < 0 || idx >= avi->frames) return -1;
     return jpeg_decode(avi->data + avi->frame_off[idx], avi->frame_len[idx], out, w, h);
+}
+
+/* 无堆直调解码第 idx 帧：先取出本帧偏移/长度再进解码（工作区会被解码过程复用，
+   直接解析模式下 avi->frame_off 指向工作区，不能边解码边读）。 */
+int avi_frame_decode_to(const AviInfo *avi, int idx,
+                        void *out, uint32_t out_cap,
+                        void *scratch, uint32_t scratch_cap,
+                        uint32_t *w, uint32_t *h, uint32_t *need) {
+    if (!avi || idx < 0 || idx >= avi->frames || !avi->frame_off || !avi->frame_len)
+        return -22;
+    uint32_t foff = avi->frame_off[idx];
+    uint32_t flen = avi->frame_len[idx];
+    return jpeg_decode_to(avi->data + foff, flen, out, out_cap,
+                          scratch, scratch_cap, w, h, need);
 }
 
 /* 释放 AVI 解析资源 */
