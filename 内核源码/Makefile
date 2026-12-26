@@ -100,7 +100,9 @@ C_SOURCES = $(SRC_DIR)/Aura内核/CPU初始化.c \
             $(SRC_DIR)/Aura内核/内核堆.c \
             $(SRC_DIR)/Aura内核/内存管理模块.c \
             $(SRC_DIR)/Aura内核/内核入口.c \
-$(SRC_DIR)/Aura内核/用户态引导.c \
+            $(SRC_DIR)/Aura内核/用户态引导.c \
+            $(SRC_DIR)/Aura内核/内核严格自检.c \
+            $(SRC_DIR)/Aura内核/内核交界层自检.c \
             $(SRC_DIR)/Aura内核/时钟初始化.c \
             $(SRC_DIR)/Aura内核/文件系统模块.c \
             $(SRC_DIR)/驱动文件(x86-64)/设备枚举.c \

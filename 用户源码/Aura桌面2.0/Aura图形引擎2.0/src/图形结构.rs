@@ -274,6 +274,18 @@ impl 场景树 {
         }
     }
 
+    /// 显隐切换：同步递增树版本，让绘制列表缓存立即反映新可见性。
+    pub fn 设可见(&mut self, 号: u32, 可见: bool) -> bool {
+        match self.取可变(号) {
+            Some(n) if n.可见 != 可见 => {
+                n.可见 = 可见;
+                self.触版本();
+                true
+            }
+            _ => false,
+        }
+    }
+
     pub fn 取(&self, 号: u32) -> Option<&节点> {
         let i = 号 as usize;
         if 号 == 无节点 || i >= self.用量 {

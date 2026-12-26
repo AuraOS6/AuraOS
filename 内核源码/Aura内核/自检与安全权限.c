@@ -14,7 +14,7 @@
  *   审计被恶意循环打爆。本次把"观测 + 不变量"补齐，且一律走无锁串口输出，
  *   保证在"持锁/关中断/异常"这些最坏现场里也写得出去。
  * ==========================================================================*/
-/* 注释规则：二字词语，四字成语，五字短语，极简明了，只述所为，不作解释。 */
+/* 注释规则：只述所为，不作解释。 */
 
 #include "Aura内核唯一总契约头.h"
 #include <stdint.h>
@@ -180,6 +180,7 @@ void aura_spin_unlock_irqrestore(aura_spinlock_t *lock, unsigned long flags) {
  * ==========================================================================*/
 extern uint32_t sched_current_tid(void);
 extern void     sched_run(void);
+extern void     sched_sleep_ms(uint32_t ms);
 extern uint64_t 平台_取微秒(void);
 extern int      pm_peek_self_kill(void);   /* 非破坏式探测：见 IPC与进程管理.c（不消费 kill 请求） */
 
@@ -413,7 +414,9 @@ static long fx_wait(uint64_t uaddr, int32_t val, const void *timeout,
         if (*p != val)                                { rc = 0;         break; }
         if (pm_peek_self_kill())                      { rc = -EINTR;    break; }
         if (平台_取微秒() >= deadline)      { rc = -ETIMEDOUT; break; }
-        sched_run();
+        /* 阻塞等待而非原地忙转：调度_运行 在 ring3 任务上下文会被"调度深度>0"
+           挡回，sched_run() 实际等于空转；睡 1ms 让出 CPU，由外层轮询复核。 */
+        sched_sleep_ms(1);
     }
 
     /* 退出登记：摘链 + 归还槽位（持锁，与 fx_wake 的遍历互斥） */
@@ -432,6 +435,7 @@ static long fx_wait(uint64_t uaddr, int32_t val, const void *timeout,
  * ==========================================================================*/
 static long fx_wake(uint64_t uaddr, int nr, uint32_t bitset, bool priv) {
     if (!uaddr) return -EINVAL;
+    if (uaddr & 3) return -EINVAL;          /* 必须 4 字节对齐（与 fx_wait 一致） */
     if (!sec_user_ptr_ok((const void *)(uintptr_t)uaddr, 4)) return -EFAULT;
     if (nr <= 0) return 0;
     uint32_t want = bitset ? bitset : 0xFFFFFFFFu;
@@ -468,11 +472,74 @@ static long fx_wake(uint64_t uaddr, int nr, uint32_t bitset, bool priv) {
 }
 
 /* ============================================================================
+ * FUTEX_REQUEUE / FUTEX_CMP_REQUEUE
+ * 在 uaddr 链上唤醒 nr_wake 个，再把至多 nr_requeue 个未醒等待者搬到 uaddr2。
+ * CMP 版先核对 *uaddr == cmp_val；不等返回 -EAGAIN（glibc 条件变量依赖此语义）。
+ * 被搬槽位的 uaddr 字段同步更新，归还时 fx_chain_remove 按新键摘链。
+ * ==========================================================================*/
+static long fx_requeue(uint64_t uaddr, int nr_wake, int nr_requeue, uint64_t uaddr2,
+                       int32_t cmp_val, bool is_cmp) {
+    if (!uaddr || !uaddr2) return -EINVAL;
+    if ((uaddr & 3) || (uaddr2 & 3)) return -EINVAL;
+    if (!sec_user_ptr_ok((const void *)(uintptr_t)uaddr, 4) ||
+        !sec_user_ptr_ok((const void *)(uintptr_t)uaddr2, 4)) return -EFAULT;
+    if (nr_wake < 0) nr_wake = 0;
+    if (nr_requeue < 0) nr_requeue = 0;
+
+    unsigned long flags = aura_spin_lock_irqsave(&g_fx_lock);
+    fx_table_init();
+    if (is_cmp) {
+        volatile int32_t *p = (volatile int32_t *)(uintptr_t)uaddr;
+        if (*p != cmp_val) {
+            aura_spin_unlock_irqrestore(&g_fx_lock, flags);
+            return -EAGAIN;
+        }
+    }
+    int woken = 0, moved = 0;
+    int32_t i = g_fx_bucket[fx_hash(uaddr)];
+    int steps = 0;
+    while (i >= 0 && woken < nr_wake && steps++ < FUTEX_WAITERS) {
+        if (i >= FUTEX_WAITERS) {
+            __atomic_fetch_add(&g_sec_fx_corrupt, 1, __ATOMIC_RELAXED);
+            break;
+        }
+        int32_t next = g_fx[i].next;
+        if (g_fx[i].uaddr == uaddr &&
+            __atomic_load_n(&g_fx[i].woken, __ATOMIC_ACQUIRE) == 0) {
+            __atomic_store_n(&g_fx[i].woken, 1u, __ATOMIC_RELEASE);
+            woken++;
+        }
+        i = next;
+    }
+    for (int m = 0; m < nr_requeue; m++) {
+        int32_t 选中 = -1;
+        int steps2 = 0;
+        for (int32_t j = g_fx_bucket[fx_hash(uaddr)]; j >= 0; j = g_fx[j].next) {
+            if (steps2++ >= FUTEX_WAITERS || j >= FUTEX_WAITERS) {
+                __atomic_fetch_add(&g_sec_fx_corrupt, 1, __ATOMIC_RELAXED);
+                break;
+            }
+            if (g_fx[j].uaddr == uaddr &&
+                __atomic_load_n(&g_fx[j].woken, __ATOMIC_ACQUIRE) == 0) {
+                选中 = j;
+                break;
+            }
+        }
+        if (选中 < 0) break;
+        fx_chain_remove(选中);
+        g_fx[选中].uaddr = uaddr2;
+        fx_chain_insert(选中, uaddr2);
+        moved++;
+    }
+    aura_spin_unlock_irqrestore(&g_fx_lock, flags);
+    return (long)woken + (long)moved;
+}
+
+/* ============================================================================
  * 统一入口：分发 futex 的各种操作
  * ==========================================================================*/
 long fx_futex(uint64_t uaddr, int op, int32_t val, const void *timeout,
               uint64_t uaddr2, int32_t val3) {
-    (void)uaddr2;                     /* REQUEUE 系列未实现，uaddr2 暂不使用 */
     int  cmd  = op & FUTEX_CMD_MASK;
     bool priv = (op & FUTEX_PRIVATE_FLAG) != 0;
     switch (cmd) {
@@ -487,10 +554,10 @@ long fx_futex(uint64_t uaddr, int op, int32_t val, const void *timeout,
         case FUTEX_WAKE_BITSET:
             return fx_wake(uaddr, val, (uint32_t)val3, priv);
         case FUTEX_REQUEUE:
+            /* timeout 位置传的是 nr_requeue（整型值，不是指针） */
+            return fx_requeue(uaddr, val, (int)(uintptr_t)timeout, uaddr2, 0, false);
         case FUTEX_CMP_REQUEUE:
-            /* 把 uaddr 上的等待者搬到 uaddr2 未实现 → -ENOSYS，不假装成功；
-               glibc cond 在特定竞争模式下会退化（可能丢唤醒），属已知缺口。 */
-            return -ENOSYS;
+            return fx_requeue(uaddr, val, (int)(uintptr_t)timeout, uaddr2, val3, true);
         case FUTEX_WAKE_OP:
         case FUTEX_LOCK_PI:
         case FUTEX_UNLOCK_PI:

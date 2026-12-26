@@ -834,7 +834,7 @@ static int pt_map_4k_into(uint64_t pml4_phys, uint64_t virt, uint64_t phys,
         pt = pt_page_ptr(np);
         for (int k = 0; k < 512; k++)
             pt[k] = (big + (uint64_t)k * 0x1000ULL) | flags;
-        pdt[i2] = np | PTE_PRESENT | PTE_WRITABLE | (user ? PTE_USER : 0);
+        pdt[i2] = np | pt_split_parent_flags(pdt[i2]) | (user ? PTE_USER : 0);
     } else if (pdt[i2] & PTE_PRESENT) {
         if (pdt[i2] & PTE_SHARED) {                  /* 共享内核 PT：先克隆 */
             uint64_t np = pt_clone_table(pdt[i2]);
@@ -893,7 +893,7 @@ static int pt_narrow_range(uint64_t pml4_phys, const uint64_t *keep, int keep_cn
                 uint64_t *pt = pt_page_ptr(np);
                 for (int k = 0; k < 512; k++)
                     pt[k] = (big + (uint64_t)k * 0x1000ULL) | flags;
-                pdt[di] = np | PTE_PRESENT | PTE_WRITABLE;
+                pdt[di] = np | pt_split_parent_flags(pdt[di]);
                 pt[(v >> 12) & 0x1FF] = 0;
                 continue;
             }
@@ -1172,34 +1172,36 @@ static int map_page_4k_impl(uint64_t virt, uint64_t phys, int owned, int prot) {
     int pdt_idx  = (int)((virt >> 21) & 0x1FF);
     int pt_idx   = (int)((virt >> 12) & 0x1FF);
 
+    /* 高半区映射对 ring3 不开放：父级 U 位一律不点亮。 */
+    bool high = (virt >= 0xFFFF800000000000ULL);
+    int want_u = (!high && prot != AURA_PROT_NONE) ? 1 : 0;
+
     // PML4 -> PDPT
-    /* 【新建页表项一律带 PTE_USER】
-       x86-64 的权限判定规则是【每级页表项的 U 位都必须为 1】用户态才能访问。
-       原来这里只写 PRESENT|WRITABLE，于是即使叶项置了 U，ring3 也会在
-       【遍历中途】被拒 ⇒ #PF；而 probe_user_page 当时也漏查 PML4 级，
-       连诊断都会误报成"可访问"。U=1 只放宽不收紧，对 ring0 无影响。 */
+    /* 新建页表项按 want_u 决定 U 位：
+       x86-64 的权限判定要求【每级 U 位都为 1】用户态才能访问；
+       但高半区内核/MMIO 映射与 PROT_NONE 不得点亮父级 U 位。 */
     uint64_t *pdpt;
     if (!(pml4[pml4_idx] & PTE_PRESENT)) {
         uint64_t p = pt_alloc_page(); if (!p) return -1;
-        pml4[pml4_idx] = p | PTE_PRESENT | PTE_WRITABLE | PTE_USER;
+        pml4[pml4_idx] = p | PTE_PRESENT | PTE_WRITABLE | (want_u ? PTE_USER : 0);
         pdpt = pt_page_ptr(p);
     } else {
         /* 共享项 = 指向内核表：绝不在此写入（否则改的是内核全局页表） */
         if (pml4[pml4_idx] & PTE_SHARED) return -3;
         pdpt = pt_page_ptr(pml4[pml4_idx]);
-        pml4[pml4_idx] |= PTE_USER;              /* 已存在：补上 U 位 */
+        if (want_u) pml4[pml4_idx] |= PTE_USER;
     }
     // PDPT -> PDT
     uint64_t *pdt;
     if (!(pdpt[pdpt_idx] & PTE_PRESENT)) {
         uint64_t p = pt_alloc_page(); if (!p) return -1;
-        pdpt[pdpt_idx] = p | PTE_PRESENT | PTE_WRITABLE | PTE_USER;
+        pdpt[pdpt_idx] = p | PTE_PRESENT | PTE_WRITABLE | (want_u ? PTE_USER : 0);
         pdt = pt_page_ptr(p);
     } else {
         if (pdpt[pdpt_idx] & PTE_HUGE) return -2;    /* 1GB 大页：本函数不处理 */
         if (pdpt[pdpt_idx] & PTE_SHARED) return -3;  /* 共享内核表：拒绝写 */
         pdt = pt_page_ptr(pdpt[pdpt_idx]);
-        pdpt[pdpt_idx] |= PTE_USER;
+        if (want_u) pdpt[pdpt_idx] |= PTE_USER;
     }
 
     /* ========================================================================
@@ -1233,8 +1235,9 @@ static int map_page_4k_impl(uint64_t virt, uint64_t phys, int owned, int prot) {
         pt = pt_page_ptr(np);
         for (int i = 0; i < 512; i++)
             pt[i] = (big + (uint64_t)i * 0x1000ULL) | flags;
-        /* 拆分后的 PDT 项指向新的 PT：带 U 位（每级都要 U=1，见函数开头说明） */
-        pdt[pdt_idx] = np | PTE_PRESENT | PTE_WRITABLE | PTE_USER;
+        /* 拆分后的 PDT 项指向新的 PT：父项继承原大页权限；需要用户访问时再补 U 位。 */
+        pdt[pdt_idx] = np | pt_split_parent_flags(pdt[pdt_idx]) |
+                       (want_u ? PTE_USER : 0);
         /* 拆分改变了整个 2MB 范围的映射粒度。只对 virt 做 invlpg 不够 ——
            同 2MB 内其它地址的 TLB 项仍是旧的 2MB 项。页表结构变更后的标准
            做法是重载 CR3 做全量刷新。 */
@@ -1246,10 +1249,10 @@ static int map_page_4k_impl(uint64_t virt, uint64_t phys, int owned, int prot) {
            注意 pt_page_ptr —— 直接强转物理地址会去访问低内存而不是该页表页。 */
         if (pdt[pdt_idx] & PTE_SHARED) return -3;   /* 共享内核表：拒绝写 */
         pt = pt_page_ptr(pdt[pdt_idx]);
-        pdt[pdt_idx] |= PTE_USER;
+        if (want_u) pdt[pdt_idx] |= PTE_USER;
     } else {
         uint64_t p = pt_alloc_page(); if (!p) return -1;
-        pdt[pdt_idx] = p | PTE_PRESENT | PTE_WRITABLE | PTE_USER;
+        pdt[pdt_idx] = p | PTE_PRESENT | PTE_WRITABLE | (want_u ? PTE_USER : 0);
         pt = pt_page_ptr(p);
     }
 
@@ -1398,6 +1401,8 @@ int pt_set_prot_range(uint64_t start, uint64_t end, int prot) {
         if (!(e & PTE_PRESENT)) return -1;
         uint64_t ne = e & ~(PTE_WRITABLE | PTE_USER | PTE_NX);
         ne |= pt_leaf_prot_flags(prot);
+        /* 高半区叶项一律清 U：避免 mprotect 把内核/MMIO 页重新开放给 ring3。 */
+        if (va >= 0xFFFF800000000000ULL) ne &= ~PTE_USER;
         pt[i3] = ne;
         __asm__ __volatile__ ("invlpg (%0)" :: "r"(va) : "memory");
     }

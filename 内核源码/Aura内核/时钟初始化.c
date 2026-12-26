@@ -1,4 +1,4 @@
-﻿// ============================================================================
+// ============================================================================
 /* 注释规则：二字词语，四字成语，五字短语，极简明了，只述所为，不作解释。 */
 // AuraOS时钟初始化模块
 // 功能: PIT/HPET/APIC定时器初始化
@@ -31,6 +31,9 @@
 static uint64_t tsc_freq = 0;
 // APIC 定时器分频后真实频率（Hz），启动时用 HPET 校准（µs 级 one-shot 的前提）
 static uint64_t apic_timer_hz = 0;
+/* LVT 定时器当前是否处于 one-shot 模式(软件记账)：keep_periodic 原先每拍
+   都要 rdmsr + 读 LVT MMIO 才能判断，改为按本标记短路，常态一拍零 VM-exit。 */
+static int g_lvt_oneshot = 0;
 
 // 延时函数 (粗略)
 void io_wait(void) {
@@ -272,6 +275,7 @@ static void apic_timer_calibrate(uint64_t apic_base) {
 
     *timer_div  = 0x03;          // 分频 16
     *timer_cfg  = 32;            // one-shot（停住，不触发中断）
+    g_lvt_oneshot = 1;
     *timer_init = 0xFFFFFFFFu;   // 最大初始计数
 
     // HPET 测时（与 平台_取微秒 同源：0xFED00000 主计数器）
@@ -334,6 +338,7 @@ void local_apic_timer_init(void) {
     
     // 设置定时器模式 (周期性)
     *timer_cfg = 0x20000 | 32;  // 周期性模式，向量32
+    g_lvt_oneshot = 0;
     
     // 设置初始计数 (100Hz)，用校准后的真实频率
     uint64_t hz = apic_timer_hz ? apic_timer_hz : ((tsc_freq ? tsc_freq : 2000000000ULL) / 16);
@@ -362,6 +367,7 @@ void apic_timer_oneshot(uint32_t us) {
     *timer_div  = 0x03;      // 分频 16
     *timer_init = (uint32_t)cnt;
     *timer_cfg  = 32;        // one-shot（bit17=0 非周期），向量 32
+    g_lvt_oneshot = 1;
 }
 
 /* 【UI 心跳自愈】把 LVT 定时器恢复为 100Hz 周期模式(若已被切成 one-shot)。
@@ -376,6 +382,9 @@ void apic_timer_keep_periodic(void) {
        实测后果: 定时器沉默(顶栏时钟停走/光标停闪)甚至启动卡死。
        自愈的前提是"知道正确值", 而正确值来自校准完成。 */
     if (!apic_timer_hz) return;
+    /* 软件记账为周期模式时直接返回：原实现每拍 rdmsr + 读 LVT(MMIO) 判模式，
+       在虚拟机里就是每拍两次 VM-exit。只有曾切过 one-shot 才需要读硬件自愈。 */
+    if (!g_lvt_oneshot) return;
     uint32_t eax, edx;
     __asm__ __volatile__("rdmsr" : "=a"(eax), "=d"(edx) : "c"(0x1B));
     uint64_t apic_base = (uint64_t)(eax & 0xFFFFF000);
@@ -388,6 +397,7 @@ void apic_timer_keep_periodic(void) {
         *timer_cfg  = 0x20000u | 32;             /* 周期, 向量 32 */
         *timer_init = (uint32_t)(hz / 100);      /* 100Hz */
     }
+    g_lvt_oneshot = 0;
 }
 
 /* CPU 占用优化：默认 1ms 节拍已由 PIT 提供，屏蔽本核 LAPIC 定时器，

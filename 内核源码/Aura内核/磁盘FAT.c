@@ -120,7 +120,7 @@ static int fat_lba_in_partition(uint32_t lba, uint32_t count) {
  * 自旋必然死锁）。重入（同一任务在持锁期间再次进入）直接如实失败，
  * 而不是静默破坏数据。I/O 期间恢复中断：PIO 一次几百微秒，长关中断会丢键盘。
  * ==========================================================================*/
-static volatile int g_fat_busy;
+static int g_fat_busy;
 
 static uint64_t fat_irq_save(void) {
     uint64_t f;
@@ -132,17 +132,18 @@ static void fat_irq_restore(uint64_t f) {
 }
 static int fat_lock(void) {
     uint64_t f = fat_irq_save();
-    if (g_fat_busy) {
+    /* 原子抢占：多核同时进入只有一个看到旧值 0（原“先读后写”在两核 cli
+       下会同时通过，两个写者并发改 FAT/目录项）；单核仍保持忙则拒绝重入。 */
+    if (__atomic_exchange_n(&g_fat_busy, 1, __ATOMIC_ACQ_REL) != 0) {
         fat_irq_restore(f);
         printk("磁盘: 文件系统忙，拒绝重入（可能是中断/递归路径在写盘）\n");
         return -1;
     }
-    g_fat_busy = 1;
     fat_irq_restore(f);
     return 0;
 }
 static void fat_unlock(void) {
-    g_fat_busy = 0;
+    __atomic_store_n(&g_fat_busy, 0, __ATOMIC_RELEASE);
 }
 
 static inline uint32_t cluster_to_sector(uint32_t c) {
@@ -181,6 +182,10 @@ static inline void fat_set_entry(uint32_t c, uint32_t v) {
 
 /* 挂载: 读 MBR → 分区 → BPB → FAT 缓存（FAT16/FAT32 自动识别）。返回 0 成功。 */
 int fat16_mount(void) {
+    if (g_fat.mounted) return 0;
+    /* 每次挂载从干净状态开始：上一次失败可能留下半填字段/缓存。 */
+    if (g_fat.fat) { kfree(g_fat.fat); g_fat.fat = NULL; }
+    memset(&g_fat, 0, sizeof(g_fat));
     uint8_t mbr[512];
     if (fat_disk_read(0, 1, mbr) != 0) {
         printk("磁盘: ATA 读 MBR 失败\n");
@@ -313,6 +318,9 @@ int fat16_mount(void) {
         }
         start = esp_start;
         printk("磁盘: GPT 定位 ESP 分区 @LBA %u\n", start);
+    } else if (start == 0) {
+        printk("磁盘: MBR 分区起始 LBA 为 0，拒绝挂载\n");
+        return -1;
     }
 
     uint8_t bpb[512];
@@ -388,6 +396,15 @@ int fat16_mount(void) {
  */
     {
         /* ① 64 位乘法 + 回代校验，拒绝溢出 */
+        if ((uint64_t)start + (uint64_t)total_sectors > 0x100000000ULL) {
+            printk("磁盘: 卷范围超出 32 位 LBA 空间 (start=%u total=%u) 拒绝挂载\n",
+                   start, total_sectors);
+            return -1;
+        }
+        if (!g_fat.is_fat32 && g_fat.root_entries == 0) {
+            printk("磁盘: FAT16 根目录项为 0 且非 FAT32，几何非法拒绝挂载\n");
+            return -1;
+        }
         uint64_t nfats = g_fat.num_fats ? g_fat.num_fats : 1u;  /* BPB 允许 nfats=0 表示"1 份" */
         uint64_t fat_bytes  = (uint64_t)g_fat.sectors_per_fat * 512u;      /* ② FAT 缓存字节数 */
         uint64_t fat_sects  = nfats * (uint64_t)g_fat.sectors_per_fat;     /* ③ 全部 FAT 表扇区数 */
@@ -442,7 +459,19 @@ int fat16_mount(void) {
                    (unsigned long long)clusters);
             return -1;
         }
+        if (!g_fat.is_fat32 && clusters > 65524u) {
+            printk("磁盘: FAT16 簇数 %llu 超上限(65524)，几何不自洽拒绝挂载\n",
+                   (unsigned long long)clusters);
+            return -1;
+        }
         g_fat.total_clusters = (uint32_t)clusters;  /* 已证 <= total_sectors < 2^32 */
+        if (g_fat.is_fat32 &&
+            (g_fat.root_cluster < 2 ||
+             (uint64_t)g_fat.root_cluster >= clusters + 2u)) {
+            printk("磁盘: FAT32 根目录簇 %u 越界(总簇 %llu) 拒绝挂载\n",
+                   g_fat.root_cluster, (unsigned long long)clusters);
+            return -1;
+        }
         g_fat.fat_bytes      = (uint32_t)fat_bytes;
         g_fat.root_sectors   = (uint32_t)root_sects;
         /* ④ 派生布局：全部已证在 32 位内且不自相重叠(见上方 overhead < total_sectors) */
@@ -479,6 +508,14 @@ struct fat_dir_entry {
     uint32_t size;
 } __attribute__((packed));
 
+/* 取目录项起始簇：FAT16 只用低 16 位，cluster_hi 属保留字段；
+   高位置位时若参与合成会得到越界簇号导致文件/目录误判不可用。 */
+static inline uint32_t dir_entry_cluster(const struct fat_dir_entry *e) {
+    if (g_fat.is_fat32)
+        return ((uint32_t)e->cluster_hi << 16) | (uint32_t)e->cluster_lo;
+    return (uint32_t)e->cluster_lo;
+}
+
 #define DIR_ATTR_DIR    0x10
 #define DIR_ATTR_LFN    0x0F
 #define DIR_ATTR_VOL    0x08
@@ -491,6 +528,26 @@ static inline int dir_attr_is_lfn(uint8_t attr) {
 }
 
 /* 读目录所有项（起始簇；根目录=0 → FAT16 连续扇区 / FAT32 root_cluster 簇链） */
+#define FAT_DIR_BATCH 4   /* 每次批量读 4 扇区，减少逐扇区总线/ATA 调用 */
+
+static int dir_scan_sector(const uint8_t *sec, struct fat_dir_entry *out,
+                           int max_out, int *n_out, bool *more) {
+    int n = *n_out;
+    for (int i = 0; i < 16; i++) {
+        const struct fat_dir_entry *e = (const struct fat_dir_entry *)(sec + i * 32);
+        if (e->name[0] == 0x00) {                        /* 目录结束 */
+            *n_out = n;
+            return 1;
+        }
+        if (e->name[0] != 0xE5 && !dir_attr_is_lfn(e->attr) && !(e->attr & DIR_ATTR_VOL)) {
+            if (n >= max_out) { *more = true; continue; } /* 只统计，不越界 */
+            out[n++] = *e;
+        }
+    }
+    *n_out = n;
+    return 0;
+}
+
 static int dir_read_entries(uint32_t first_cluster, struct fat_dir_entry *out, int max_out, int *count_out) {
     int n = 0;
     /* 【读写一致性】目录项数超过调用方容量时必须【报告】，不能静默截断。
@@ -500,22 +557,21 @@ static int dir_read_entries(uint32_t first_cluster, struct fat_dir_entry *out, i
        旧项指向的簇链再也没人引用（永久泄漏），而按名访问只会命中第一条。
        现在用 -2 表示"结果被容量截断"，调用方必须按失败处理。 */
     bool more = false;
+    /* 批量读缓冲：按 4 扇区一组读目录，避免每扇区一次 fat_disk_read(总线调用+ATA命令)。 */
+    uint8_t secbuf[FAT_DIR_BATCH * 512];
     if (first_cluster == 0 && !g_fat.is_fat32) {
         /* FAT16 根目录：连续 root_sectors */
-        for (uint32_t s = 0; s < g_fat.root_sectors; s++) {
-            uint8_t sec[512];
-            if (fat_disk_read(g_fat.root_start + s, 1, sec) != 0) return -1;
-            for (int i = 0; i < 16; i++) {
-                struct fat_dir_entry *e = (struct fat_dir_entry *)(sec + i * 32);
-                if (e->name[0] == 0x00) {                        /* 目录结束 */
+        for (uint32_t s = 0; s < g_fat.root_sectors; ) {
+            uint32_t batch = g_fat.root_sectors - s;
+            if (batch > FAT_DIR_BATCH) batch = FAT_DIR_BATCH;
+            if (fat_disk_read(g_fat.root_start + s, batch, secbuf) != 0) return -1;
+            for (uint32_t b = 0; b < batch; b++) {
+                if (dir_scan_sector(secbuf + b * 512, out, max_out, &n, &more)) {
                     *count_out = n;
                     return more ? -2 : 0;
                 }
-                if (e->name[0] != 0xE5 && !dir_attr_is_lfn(e->attr) && !(e->attr & DIR_ATTR_VOL)) {
-                    if (n >= max_out) { more = true; continue; } /* 只统计，不越界 */
-                    out[n++] = *e;
-                }
             }
+            s += batch;
         }
         *count_out = n;
         return more ? -2 : 0;
@@ -535,20 +591,17 @@ static int dir_read_entries(uint32_t first_cluster, struct fat_dir_entry *out, i
                    step_budget, c);
             break;
         }
-        for (uint32_t s = 0; s < g_fat.sectors_per_cluster; s++) {
-            uint8_t sec[512];
-            if (fat_disk_read(cluster_to_sector(c) + s, 1, sec) != 0) return -1;
-            for (int i = 0; i < 16; i++) {
-                struct fat_dir_entry *e = (struct fat_dir_entry *)(sec + i * 32);
-                if (e->name[0] == 0x00) {
+        for (uint32_t s = 0; s < g_fat.sectors_per_cluster; ) {
+            uint32_t batch = g_fat.sectors_per_cluster - s;
+            if (batch > FAT_DIR_BATCH) batch = FAT_DIR_BATCH;
+            if (fat_disk_read(cluster_to_sector(c) + s, batch, secbuf) != 0) return -1;
+            for (uint32_t b = 0; b < batch; b++) {
+                if (dir_scan_sector(secbuf + b * 512, out, max_out, &n, &more)) {
                     *count_out = n;
                     return more ? -2 : 0;
                 }
-                if (e->name[0] != 0xE5 && !dir_attr_is_lfn(e->attr) && !(e->attr & DIR_ATTR_VOL)) {
-                    if (n >= max_out) { more = true; continue; }
-                    out[n++] = *e;
-                }
             }
+            s += batch;
         }
         uint32_t nx = fat_get_entry(c);
         if (fat_is_eoc(nx)) break;
@@ -639,7 +692,13 @@ static int path_find(const char *path, struct fat_dir_entry *out, uint32_t *pare
             goto out;
         }
         if (!(entries[found].attr & DIR_ATTR_DIR)) goto out;   /* 中间组件必须是目录 */
-        cur = (uint32_t)entries[found].cluster_hi << 16 | entries[found].cluster_lo;
+        {
+            /* 子目录首簇为 0 不是"根目录"，而是非法/空目录项：若继续把 0 交给
+               dir_read_entries，会被 dir_first_cluster 当成根目录遍历（越权逃逸）。 */
+            uint32_t child = dir_entry_cluster(&entries[found]);
+            if (child == 0) goto out;
+            cur = child;
+        }
     }
 out:
     kfree(entries);
@@ -654,7 +713,7 @@ static int disk_read_file_locked(const char *path, void *buf, uint32_t max, uint
     if (e.attr & DIR_ATTR_DIR) return -1;
     uint32_t size = e.size;
     uint32_t left = size > max ? max : size;
-    uint32_t c = (uint32_t)e.cluster_hi << 16 | e.cluster_lo;
+    uint32_t c = dir_entry_cluster(&e);
     uint32_t off = 0;
     uint8_t *out = (uint8_t *)buf;
     /* 【原理⑦】显式步数预算，不依赖数据条件兜底（同上方目录遍历） */
@@ -665,13 +724,28 @@ static int disk_read_file_locked(const char *path, void *buf, uint32_t max, uint
             printk("磁盘: 文件簇链异常(步数>%u, c=%u) -> 中断读取\n", step_budget, c);
             break;
         }
-        for (uint32_t s = 0; s < g_fat.sectors_per_cluster && left > 0; s++) {
-            uint8_t sec[512];
-            if (fat_disk_read(cluster_to_sector(c) + s, 1, sec) != 0) return -1;
-            uint32_t chunk = left > 512 ? 512 : left;
-            memcpy(out + off, sec, chunk);
-            off += chunk;
-            left -= chunk;
+        /* 【批量读取】整扇区部分直接读进目标缓冲（一次最多 32 扇区=16KB），
+           原实现每 512B 调一次 fat_disk_read（总线查表+ATA 命令），大文件
+           加载慢一个数量级；尾部不足一扇区才用 512B 中转。 */
+        for (uint32_t s = 0; s < g_fat.sectors_per_cluster && left > 0; ) {
+            if (left >= 512u) {
+                uint32_t batch = g_fat.sectors_per_cluster - s;
+                uint32_t 可读扇区 = left / 512u;
+                if (batch > 可读扇区) batch = 可读扇区;
+                if (batch > 32u) batch = 32u;
+                if (fat_disk_read(cluster_to_sector(c) + s, batch, out + off) != 0) return -1;
+                uint32_t n = batch * 512u;
+                off += n;
+                left -= n;
+                s += batch;
+            } else {
+                uint8_t sec[512];
+                if (fat_disk_read(cluster_to_sector(c) + s, 1, sec) != 0) return -1;
+                memcpy(out + off, sec, left);
+                off += left;
+                left = 0;
+                s++;
+            }
         }
         c = fat_get_entry(c);
         if (fat_is_eoc(c)) break;
@@ -699,7 +773,10 @@ int disk_listdir(const char *path, void (*cb)(const char *name, bool is_dir, uin
         uint32_t parent;
         if (path_find(path, &e, &parent) != 0) return -1;
         if (!(e.attr & DIR_ATTR_DIR)) return -1;
-        first = (uint32_t)e.cluster_hi << 16 | e.cluster_lo;
+        first = dir_entry_cluster(&e);
+        /* 非根目录的子目录首簇必须有效；0 是根目录的内部约定值，
+           若放行会把子目录列举成根目录内容（也防止畸形目录项造成遍历逃逸）。 */
+        if (first == 0) return -1;
     }
     struct fat_dir_entry *entries = kmalloc(sizeof(*entries) * 512, GFP_KERNEL);   /* 堆分配 */
     if (!entries) return -1;
@@ -895,7 +972,11 @@ static int disk_mkdir_locked(const char *path) {
         }
         if (found < 0) break;
         if (!(entries[found].attr & DIR_ATTR_DIR)) goto out;
-        cur = (uint32_t)entries[found].cluster_hi << 16 | entries[found].cluster_lo;
+        {
+            uint32_t child = dir_entry_cluster(&entries[found]);
+            if (child == 0) goto out;          /* 非法子目录项：不得按根目录继续建 */
+            cur = child;
+        }
     }
     /* 从 i 起逐级建目录 */
     for (; i < nc; i++) {
@@ -938,7 +1019,7 @@ static int disk_write_file_locked(const char *path, const void *data, uint32_t s
         /* 已存在：记录旧链首簇，待新目录项提交成功后再释放（事务序，
            避免"先释放旧链、后续失败"导致文件内容丢失）。 */
         update_mode = true;
-        old_first = (uint32_t)old.cluster_hi << 16 | old.cluster_lo;
+        old_first = dir_entry_cluster(&old);
     } else {
         /* 父目录项数超过读容量：查找结果不完整，"没找到"不代表"不存在"。
            此时若继续新建，就会在同一目录里插入重复/重名项并泄漏旧簇链。 */
@@ -964,7 +1045,7 @@ static int disk_write_file_locked(const char *path, const void *data, uint32_t s
             uint32_t grand;
             if (path_find(parent_path, &pd, &grand) != 0) return -1;
             if (!(pd.attr & DIR_ATTR_DIR)) return -1;
-            parent = (uint32_t)pd.cluster_hi << 16 | pd.cluster_lo;
+            parent = dir_entry_cluster(&pd);
         }
     }
 
@@ -1099,9 +1180,12 @@ static int disk_remove_depth(const char *path, int depth) {
     struct fat_dir_entry e;
     uint32_t parent = 0;
     if (path_find(path, &e, &parent) != 0) return -1;
-    uint32_t first = (uint32_t)e.cluster_hi << 16 | e.cluster_lo;
+    uint32_t first = dir_entry_cluster(&e);
 
     if (e.attr & DIR_ATTR_DIR) {
+        /* 目录项首簇为 0（非法/畸形）：若按 0 去列目录会读到根目录，递归删除
+           会误删根目录内容；必须拒绝，且不能把该目录项标记删除或释放簇链。 */
+        if (first == 0) return -1;
         /* 递归删除子项。subs 堆分配，避免每层递归再吃 16KB 栈。 */
         struct fat_dir_entry *subs = kmalloc(sizeof(*subs) * 512, GFP_KERNEL);
         if (!subs) return -1;

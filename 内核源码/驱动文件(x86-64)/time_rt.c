@@ -59,7 +59,6 @@ static int bcd2bin(uint8_t b) {
 static uint8_t cmos_read(uint8_t reg);   /* 定义在本段之后，先给原型 */
 
 static int rtc_bin_mode(void) { return (cmos_read(RTC_REG_STATUS_B) & RTC_B_DM) != 0; }
-static int rtc_12h_mode(void) { return (cmos_read(RTC_REG_STATUS_B) & RTC_B_2412) == 0; }
 
 /* 按当前数据模式解码一个寄存器值；mode12 时传入的字节含 PM 位，需先屏蔽 */
 static int rtc_decode(uint8_t v, int bin_mode) {
@@ -95,8 +94,10 @@ static void rtc_read_hms(uint8_t *ph, uint8_t *pm, uint8_t *ps,
 
 static int cmos_read_local_sec(void)
 {
-    int bin_mode = rtc_bin_mode();
-    int mode12   = rtc_12h_mode();
+    /* Status B 只读一次：原实现 rtc_bin_mode/rtc_12h_mode 各读一次(4 次端口 IO)。 */
+    uint8_t sb = cmos_read(RTC_REG_STATUS_B);
+    int bin_mode = (sb & RTC_B_DM) != 0;
+    int mode12   = (sb & RTC_B_2412) == 0;
     uint8_t h = 0, m = 0, s = 0;
     for (int attempt = 0; attempt < 5; attempt++) {
         int g;
@@ -135,8 +136,19 @@ void time_init_clock(void)
    默认), 速度天然准确。性能: 3 次端口 IO ≈ 数百 ns, 每秒被调 <10 次, 几乎无感。 */
 int time_get_now(int *ph, int *pm, int *ps)
 {
-    int total = cmos_read_local_sec();
-
+    /* 【短时缓存】CMOS 读一次约 18 次端口 IO（虚拟机里每次都是 VM-exit），
+       终端状态栏 100ms 钩子与桌面每帧查询会反复调用。用全局 HPET 微秒做
+       200ms TTL 复用：秒级读数最迟滞后 200ms（人眼无感），端口 IO 次数按
+       调用频率成倍下降。HPET 跨核一致，多核调用安全。 */
+    static volatile int      s_cache_total = -1;
+    static volatile uint64_t s_cache_stamp = 0;
+    uint64_t now = 平台_取微秒();
+    int total = s_cache_total;
+    if (total < 0 || now < s_cache_stamp || now - s_cache_stamp >= 200000ULL) {
+        total = cmos_read_local_sec();
+        s_cache_total = total;
+        s_cache_stamp = now;
+    }
     *ph = total / 3600;
     *pm = (total / 60) % 60;
     *ps = total % 60;

@@ -534,16 +534,21 @@ static int aura_timer_irq_handler(int irq, void *dev_id) {
     /* CPU 占用优化: 整个 handler 只解析一次当前核号（原为每 tick 两次 cpuid+
        线性查表，平台_当前核 内部已加缓存，这里再去掉重复调用）。 */
     uint32_t tick_cpu = 平台_当前核();
+    /* 【单次取时】BSP 每拍只读一次 HPET（MMIO 读在虚拟机里是 VM-exit）：
+       动态节拍/空闲统计/界面节流/模块节拍/KMON 共用本拍时间，原实现每拍
+       分别读 3~4 次 HPET。 */
+    uint64_t 本拍微秒 = 0;
+    if (tick_cpu == 0) 本拍微秒 = 平台_取微秒();
 
     /* 【动态节拍】只要在 BSP 上，每个 tick 都按"距最近事件的时间"
        重编 PIT 周期（空闲放宽到 50ms，有事件收紧到 1ms）。这段与"是否由
        调度器驱动"无关：原来它被关在 sched_run 分支里，终端走同步宿主时
        条件为假，动态节拍根本不会生效（实测探针一行都没有）。 */
     if (tick_cpu == 0) {
-        extern uint32_t sched_next_deadline_us(void);
+        extern uint32_t 调度_下次醒时微秒_于(uint64_t 此刻);
         extern void apic_timer_oneshot(uint32_t us);
         extern void apic_timer_stop(void);
-        uint32_t d = sched_next_deadline_us();
+        uint32_t d = 调度_下次醒时微秒_于(本拍微秒);
         /* 【动态节拍】借鉴 LiteOS 的"按最近到期时间重挂时钟"，
            但实现留在 PIT 上：d 大（空闲/无定时事件）就把 PIT 周期放宽，
            d 小（有睡眠/实时截止）就收紧到 1ms；亚毫秒才动用 LAPIC one-shot。
@@ -554,16 +559,18 @@ static int aura_timer_irq_handler(int irq, void *dev_id) {
             uint32_t 目标 = d;
             if (目标 < 1000u)  目标 = 1000u;
             if (目标 > 50000u) 目标 = 50000u;
-            if (d < 1000u) 目标 = 1000u;   /* 亚毫秒事件由下面的 one-shot 负责 */
             if (目标 != 上次周期微秒) {
                 pit_set_period_us(目标);
                 上次周期微秒 = 目标;
             }
         }
-        /* 【KMON】纯内核监测：每秒一行，只在 kmon=1 时打印 */
-        if (cmdline_has(g_boot_cmdline, "kmon=1")) {
+        /* 【KMON】纯内核监测：每秒一行，只在 kmon=1 时打印。
+           命令行在启动期已固定，首次判定后缓存，避免每拍扫描整条 cmdline。 */
+        static int s_kmon_on = -1;
+        if (s_kmon_on < 0) s_kmon_on = cmdline_has(g_boot_cmdline, "kmon=1");
+        if (s_kmon_on) {
             static uint64_t 上次KMON;
-            uint64_t 现在KMON = 平台_取微秒();
+            uint64_t 现在KMON = 本拍微秒;
             if (现在KMON - 上次KMON >= 1000000ULL) {
                 上次KMON = 现在KMON;
                 extern volatile uint64_t g_cpu_idle_us;
@@ -600,7 +607,7 @@ static int aura_timer_irq_handler(int irq, void *dev_id) {
             extern int 调度_当前是空闲(void);
             extern volatile uint64_t g_cpu_idle_us;
             static uint64_t 上次tick微秒;
-            uint64_t 现在微秒 = 平台_取微秒();
+            uint64_t 现在微秒 = 本拍微秒;
             if (上次tick微秒 && 调度_当前是空闲()
                 && 现在微秒 > 上次tick微秒) {          /* 时间回跳：不计 */
                 uint64_t 间隔 = 现在微秒 - 上次tick微秒;
@@ -627,14 +634,14 @@ static int aura_timer_irq_handler(int irq, void *dev_id) {
            放到这里才能保证"模块声明的周期"真的按周期跑。
            巡检等回调只做只读统计，中断上下文可接受。 */
         {
-            extern uint32_t 模块节拍_执行(void);
+            extern uint32_t 模块节拍_执行于(uint64_t 现在);
             extern uint32_t 模块节拍_数量(void);
             /* 最细的模块节拍是500ms；不需要每个1ms硬中断都读时间/遍历表。
                每4个tick检查一次：活动任务约4ms一次，idle时50ms tick下约
                200ms一次，到期误差小于一个节拍周期。 */
             static uint32_t 模块节拍分频;
             if ((++模块节拍分频 & 3u) == 0u && 模块节拍_数量())
-                (void)模块节拍_执行();
+                (void)模块节拍_执行于(本拍微秒);
         }
         /* 【中断态审计】1 秒时通过 COM1 直写打印（避开 printk 的路由/缓冲，
            应用接管后也能看到）。 */
@@ -728,7 +735,7 @@ static int aura_timer_irq_handler(int irq, void *dev_id) {
            都抢 fb 自旋锁 + 读 HPET + 经钩子读 CMOS（端口 IO 在虚拟机里是
            VM exit）。节流后 UI 侧的每 tick 开销降到一次时间读。 */
         static uint64_t s_last_ui_tick_us = 0;
-        uint64_t ui_now = 平台_取微秒();
+        uint64_t ui_now = 本拍微秒;
         if (ui_now - s_last_ui_tick_us >= 100000ULL) {   /* 100ms */
             s_last_ui_tick_us = ui_now;
             fbcon_cursor_tick();
@@ -821,9 +828,10 @@ static int aura_timer_irq_handler(int irq, void *dev_id) {
         sched_run();
         /* 【抢占点】sched_run 会被调度深度>0的防嵌套门挡回
            （BSP 一旦切进 ring3 应用，那次调用就永远停在栈上，深度恒为 1），
-           于是不让出的应用永远抢不下来。这里补一条不经过那道门的抢占路径。 */
-        extern bool 调度_抢占点(void);
-        (void)调度_抢占点();
+           于是不让出的应用永远抢不下来。这里补一条不经过那道门的抢占路径。
+           直接复用本拍已读的 HPET 时间，免掉每 tick 一次额外 VM-exit。 */
+        extern bool 调度_抢占点_于(uint64_t 今微秒);
+        (void)调度_抢占点_于(本拍微秒);
         /* 硬实时：仅当存在比默认节拍更早的 deadline 时才挂 LAPIC one-shot。
            PIT 已提供 1ms 默认节拍；无实时任务时每 tick 自挂 1ms one-shot 会
            制造第二个同源中断（同为向量 32），把 tick 从 1000Hz 变成 2000Hz。
@@ -1928,6 +1936,24 @@ void kernel_main(void) {
        既拖慢开屏，也让"内核职责"和"用户态策略"在代码里混成一团。
        ================================================================ */
 
+    /* 内核自检入口（纯内核；跑完后继续走正常流程，配合 poweroff=1 自动关机）。
+       三套自检分别由启动参数 ktest=1 / smoke=1 / bridge=1 触发。 */
+    if (cmdline_has(g_boot_cmdline, "ktest=1")) {
+        extern int ktest_run(void);
+        int rc = ktest_run();
+        printk("[KTEST] 返回: 失败 %d 项\n", rc);
+    }
+    if (cmdline_has(g_boot_cmdline, "smoke=1")) {
+        extern int ksmoke_run(void);
+        int rc = ksmoke_run();
+        printk("[SMOKE] 返回: 失败 %d 项\n", rc);
+    }
+    if (cmdline_has(g_boot_cmdline, "bridge=1")) {
+        extern int kbridge_run(void);
+        int rc = kbridge_run();
+        printk("[BRIDGE] 返回: 失败 %d 项\n", rc);
+    }
+
     /* 通用能力: poweroff=1 —— 引导器菜单的"关机"条目走这里(ACPI 已初始化)。
        与 init= 一样只是命令行参数, 内核不认识任何用户态程序。 */
     if (cmdline_has(g_boot_cmdline, "poweroff=1")) {
@@ -2020,7 +2046,7 @@ void kernel_main(void) {
                 }
             }
 
-            static const char 自检名[] = "模块任务自检";
+            static const char 自检服务名[] = "terminal_execute_cmd";
             /* 【能力自检】以"未授权模块"身份调用需要 能力_内存 的方法，
                必须被拒绝；随后以内核核心身份调用必须成功。 */
             {
@@ -2029,8 +2055,10 @@ void kernel_main(void) {
                 extern void     模块总线_设当前模块(uint16_t);
                 extern uint16_t 模块总线_当前模块(void);
                 extern long     模块总线_调用(uint16_t, uint16_t, void *, uint32_t, void *, uint32_t);
-                struct { uint64_t 页数; } 问 = { 1 };
-                struct { uint64_t 地址; } 答 = { 0 };
+                /* 载荷必须与 模块总线.h 的方法定义一致：内存_分配请求 是 {uint32_t 阶}，
+                   不是 {uint64_t 页数}。原写法让阶=1（分配 2 页）且长度不齐。 */
+                内存_分配请求 问 = { 0 };          /* 阶=0 → 1 页 */
+                内存_分配应答 答 = { 0 };
 
                 模块总线_设当前模块(0x0903u);          /* 服务注册表：未授予内存能力 */
                 long 拒 = 模块总线_调用(0x0200u, 0x0001u, &问, sizeof(问), &答, sizeof(答));
@@ -2044,8 +2072,14 @@ void kernel_main(void) {
                        拒, 允, 授后);
             }
 
-            long 投 = 模块总线_投递(0x0903u, 0x0001u, 自检名, (uint32_t)sizeof(自检名));
-            printk("[模块任务] 投递=%s（等待任务取走）\n", 投 == 0 ? "OK" : "失败");
+            /* 【投递载荷】0x0903/0x0001 的参数是 服务表_查找请求（内含字符串指针），
+               必须按结构体投递；原先把字符串字节直接当载荷，方法会把前 8 字节
+               当作 const char* 去解引用 → 野指针。名字指针指向静态串，投递拷贝后仍有效。 */
+            {
+                服务表_查找请求 自检问 = { 自检服务名 };
+                long 投 = 模块总线_投递(0x0903u, 0x0001u, &自检问, (uint32_t)sizeof(自检问));
+                printk("[模块任务] 投递=%s（等待任务取走）\n", 投 == 0 ? "OK" : "失败");
+            }
         }
 
     }
@@ -2070,28 +2104,35 @@ void kernel_main(void) {
     printk("[形态] 主线进入调度循环\n");
     for (;;) {
         sched_run();
-        /* 【模块节拍】到期的模块周期工作在这里跑（模块注册、调度器驱动）。 */
+        /* 【模块节拍】到期的模块周期工作在这里跑（模块已注册、调度器驱动）。 */
         {
             extern uint32_t 模块节拍_执行(void);
             (void)模块节拍_执行();
         }
-        /* 【模块任务诊断】运行约 2000 轮后打印一次：
-           唤醒成功/挂起/失败 与 模块任务执行数，用来判断
-           "消息投了但任务不动"卡在唤醒还是派发。定位后即删。 */
+        /* 【丢唤醒防护】与 AP 同一思路：关中断复查本核就绪容器，有活立即回
+           sched_run；无活再用 "sti; hlt" 原子开窗休眠，避免 IPI 在 hlt 前被
+           处理导致任务等到下一个 50ms 空闲节拍才被调度。 */
         {
-            static uint32_t 诊断轮;
-            static int 已打印;
-            if (!已打印 && ++诊断轮 == 2000) {
-                extern void 调度_唤醒统计(uint32_t *, uint32_t *, uint32_t *);
-                extern uint32_t 模块任务_执行数(uint16_t);
-                uint32_t 成 = 0, 挂 = 0, 败 = 0;
-                调度_唤醒统计(&成, &挂, &败);
-                printk("[诊断] 唤醒: 成功=%u 挂起=%u 失败=%u 模块任务执行数=%u\n",
-                       成, 挂, 败, (unsigned)模块任务_执行数(0x0903u));
-                已打印 = 1;
+            extern int 调度_核有待处理(uint32_t 核号);
+            extern bool sched_ready_global(void);
+            if (sched_ready_global()) {
+                uint32_t 本核号 = 平台_当前核();
+                unsigned long f;
+                __asm__ __volatile__("pushfq; popq %0; cli" : "=r"(f) :: "memory");
+                if (调度_核有待处理(本核号)) {
+                    __asm__ __volatile__("pushq %0; popfq" :: "r"(f) : "memory");
+                    continue;
+                }
+                if (f & 0x200u) {
+                    __asm__ __volatile__("sti; hlt" ::: "memory");
+                } else {
+                    for (int i = 0; i < 64; i++) __asm__ __volatile__("pause");
+                }
+                __asm__ __volatile__("pushq %0; popfq" :: "r"(f) : "memory");
+            } else {
+                kernel_idle_cpu();
             }
         }
-        kernel_idle_cpu();
     }
 
 
@@ -2290,6 +2331,27 @@ static inline uint64_t rdtsc(void) {
     return ((uint64_t)hi << 32) | lo;
 }
 
+/* 【性能】平台_当前核 原路径每次要 rdmsr(APIC_BASE) + cpuid(或再 rdmsr 0x802)，
+   在虚拟机里都是 VM-exit，而调度/模块总线/中断每拍都要多次取核号。
+   支持 RDTSCP 的 CPU 上，登记逻辑核时把 "魔数|cpu" 写入 IA32_TSC_AUX(0xC0000103)，
+   之后取核号只需一条 rdtscp；未登记/不支持时仍回退原查表路径。 */
+static inline uint32_t rdtscp_aux(void) {
+    uint32_t lo, hi, aux;
+    __asm__ __volatile__("rdtscp" : "=a"(lo), "=d"(hi), "=c"(aux));
+    return aux;
+}
+static int rdtscp_supported(void) {
+    uint32_t eax, ebx, ecx, edx;
+    __asm__ __volatile__("cpuid" : "=a"(eax), "=b"(ebx), "=c"(ecx), "=d"(edx)
+                         : "a"(0x80000000u));
+    if (eax < 0x80000001u) return 0;
+    __asm__ __volatile__("cpuid" : "=a"(eax), "=b"(ebx), "=c"(ecx), "=d"(edx)
+                         : "a"(0x80000001u));
+    return (edx & (1u << 27)) != 0;
+}
+#define TSC_AUX_MAGIC 0x5A000000u
+static int g_rdtscp_ok = -1;   /* -1 未探测 / 0 不支持 / 1 可用 */
+
 // 使用PIT校准TSC频率
 /* 修复校准误差——原实现等待「PIT 计数读到 0」（模式2 下 0 只持续 1 tick，
    相位随机 ∈ [0,10ms)），却按固定 100ms 换算 g_tsc_freq = delta×10，
@@ -2375,10 +2437,22 @@ uint32_t 平台_登记核(void) {
     if (id < 256 && slot < 255u)
         atomic_store_explicit(&g_apic_id2cpu[id], (uint8_t)(slot + 1),
                               memory_order_release);
+    /* 写本核 TSC_AUX 标记，供 平台_当前核 快速路径直接取核号。 */
+    if (g_rdtscp_ok < 0) g_rdtscp_ok = rdtscp_supported();
+    if (g_rdtscp_ok)
+        smp_wrmsr(0xC0000103u, (uint64_t)(TSC_AUX_MAGIC | (slot & 0xFFFFFFu)));
     return slot;
 }
 
 uint32_t 平台_当前核(void) {
+    /* 快速路径: 登记时写入 TSC_AUX 的 "魔数|cpu"，rdtscp 一条指令取回，
+       免去每次 rdmsr + cpuid 两次 VM-exit。启动极早期(未登记)或 CPU 不支持
+       RDTSCP 时 aux 不含魔数，回退原查表路径。 */
+    if (g_rdtscp_ok > 0) {
+        uint32_t a = rdtscp_aux();
+        if ((a & 0xFF000000u) == TSC_AUX_MAGIC)
+            return a & 0xFFFFFFu;
+    }
     /* 原硬编码返回 0。 返回类型 uint8_t→uint32_t。
        P2b: 查映射表返回稠密逻辑核号（登记前=0 保守 BSP）。 */
     uint32_t id = cpu_apic_id();
@@ -2443,7 +2517,16 @@ static void smp_wrmsr(uint32_t msr, uint64_t v) {
    "BSP 一切正常、AP 一进 ap_entry 就 #GP"。这里统一成双模式。 */
 static int g_apic_x2 = -1;   /* -1=未判定 0=xAPIC(MMIO) 1=x2APIC(MSR)；全核一致 */
 
+static uint32_t g_apic_base_cached = 0;
+
 static uint32_t smp_apic_base(int *is_x2) {
+    /* 缓存：首次探明模式与基址后不再每次 rdmsr(0x1B)(VM-exit)。各核共用同一
+       APIC 基址；AP 刚复位时该 MSR 可能读到脏值(QEMU 实测)，直接用已校验的
+       缓存值反而更稳。 */
+    if (g_apic_x2 >= 0 && g_apic_base_cached) {
+        if (is_x2) *is_x2 = g_apic_x2;
+        return g_apic_base_cached;
+    }
     /* 只取低 32 位：AP 刚复位时该 MSR 可能读到全 1 脏值（QEMU 实测 0xfffff000
        / 高 32 位 0xfffffffe），直接 (hi<<32)|lo 会让基址飞到 0xfffffffe_fee00000；
        且 APIC 物理地址恒 <4GB。 */
@@ -2453,6 +2536,7 @@ static uint32_t smp_apic_base(int *is_x2) {
     uint32_t base = (uint32_t)ab & 0xFFFFF000UL;
     /* 脏值/未初始化一律退回 x86 标准基址，避免 #PF。 */
     if (base == 0 || base >= 0xFFFFF000UL) base = 0xFEE00000UL;
+    g_apic_base_cached = base;
     return base;
 }
 
@@ -2743,8 +2827,24 @@ void ap_entry(void) {
     for (;;) {
         sched_run();
         if (ap_hlt) {
-            if (full_irq) __asm__ __volatile__("hlt" ::: "memory");
-            else          __asm__ __volatile__("sti; hlt; cli" ::: "memory");
+            if (full_irq) {
+                /* 【丢唤醒防护】sched_run 返回后到 hlt 之间若有 IPI 到达，中断
+                   handler 在 AP 上只做 ACK 不调度；若此时存在刚入队的任务，直接
+                   hlt 会一直睡到下一次 IPI。这里关中断复查一次本核待办，有活就
+                   回到 sched_run；无活用 "sti; hlt" 连写（STI 延迟开中断一条
+                   指令，保证 hlt 期间中断可唤醒）。 */
+                extern int 调度_核有待处理(uint32_t 核号);
+                unsigned long f;
+                __asm__ __volatile__("pushfq; popq %0; cli" : "=r"(f) :: "memory");
+                if (调度_核有待处理(mycpu)) {
+                    __asm__ __volatile__("pushq %0; popfq" :: "r"(f) : "memory");
+                    continue;
+                }
+                __asm__ __volatile__("sti; hlt" ::: "memory");
+                __asm__ __volatile__("pushq %0; popfq" :: "r"(f) : "memory");
+            } else {
+                __asm__ __volatile__("sti; hlt; cli" ::: "memory");
+            }
         } else {
             for (int i = 0; i < 64; i++) __asm__ __volatile__("pause");
         }

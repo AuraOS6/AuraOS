@@ -129,6 +129,156 @@ fn 追加数值(出: &mut aura_graphics_engine_2::文本<512>, mut n: u32) {
     }
 }
 
+// ============================================================================
+// 回收站（特殊目录 /usr/root/.trash）
+// ============================================================================
+
+const 回收目录: &str = "/usr/root/.trash";
+
+/// 路径是否位于回收站内（含回收站本身）。
+fn 在回收站内(路径: &str) -> bool {
+    路径 == 回收目录
+        || 路径
+            .strip_prefix(回收目录)
+            .map(|尾| 尾.starts_with('/'))
+            .unwrap_or(false)
+}
+
+/// 回收站内目标全路径：重名时在扩展名前追加 `_1`、`_2`…，最多尝试 64 次。
+fn 回收目标(原路径: &str) -> Option<aura_graphics_engine_2::文本<512>> {
+    let 名 = match 原路径.rfind('/') {
+        Some(i) => &原路径[i + 1..],
+        None => 原路径,
+    };
+    if 名.is_empty() || 名 == "." || 名 == ".." {
+        return None;
+    }
+    let mut 已有: [[u8; 64]; 64] = [[0; 64]; 64];
+    let mut 已长 = [0usize; 64];
+    let mut 已有数 = 0usize;
+    运行时::列目录(b"/usr/root/.trash\0", &mut |目录名: &str, _是目录: bool| {
+        if 已有数 < 64 {
+            let b = 目录名.as_bytes();
+            let n = b.len().min(64);
+            已有[已有数][..n].copy_from_slice(&b[..n]);
+            已长[已有数] = n;
+            已有数 += 1;
+        }
+    });
+    let 字节 = 名.as_bytes();
+    let 点 = 字节.iter().rposition(|&b| b == b'.').filter(|&i| i > 0);
+    for 序 in 0..64u32 {
+        let mut 候名 = aura_graphics_engine_2::文本::<512>::空();
+        if let Some(p) = 点 {
+            if let Ok(干) = core::str::from_utf8(&字节[..p]) {
+                let _ = 候名.追加_str(干);
+            }
+            if 序 > 0 {
+                let _ = 候名.追加_str("_");
+                追加数值(&mut 候名, 序);
+            }
+            if let Ok(尾) = core::str::from_utf8(&字节[p..]) {
+                let _ = 候名.追加_str(尾);
+            }
+        } else {
+            let _ = 候名.追加_str(名);
+            if 序 > 0 {
+                let _ = 候名.追加_str("_");
+                追加数值(&mut 候名, 序);
+            }
+        }
+        let mut 冲突 = false;
+        let 候字节 = 候名.取().as_bytes();
+        for k in 0..已有数 {
+            if &已有[k][..已长[k]] == 候字节 {
+                冲突 = true;
+                break;
+            }
+        }
+        if !冲突 {
+            let mut 全 = aura_graphics_engine_2::文本::<512>::空();
+            let _ = 全.追加_str(回收目录);
+            let _ = 全.追加_str("/");
+            let _ = 全.追加_str(候名.取());
+            return Some(全);
+        }
+    }
+    None
+}
+
+fn 移动路径(源: &str, 目标: &str) -> bool {
+    let mut 源b = [0u8; 路径容量];
+    let 源长 = 写Nul(&mut 源b, 源);
+    let mut 目b = [0u8; 路径容量];
+    let 目长 = 写Nul(&mut 目b, 目标);
+    运行时::重命名文件(&源b[..=源长], &目b[..=目长])
+}
+
+/// rmdir：内核 AURA_NR_rmdir=84 未进导出表，直接走 syscall 分派。
+fn 删目录路径(路径: &str) -> bool {
+    let mut b = [0u8; 路径容量];
+    let _ = 写Nul(&mut b, 路径);
+    #[cfg(target_arch = "x86_64")]
+    unsafe {
+        let 果: isize;
+        core::arch::asm!(
+            "syscall",
+            inlateout("rax") 84usize => 果,
+            in("rdi") b.as_ptr(),
+            lateout("rcx") _,
+            lateout("r11") _,
+            options(nostack)
+        );
+        果 == 0
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    false
+}
+
+/// 永久删除：文件 unlink；目录先递归清空子项再 rmdir。
+fn 永久删除深(路径: &str, 深: usize) -> bool {
+    if 深 > 8 {
+        return false;
+    }
+    let mut b = [0u8; 路径容量];
+    let 长 = 写Nul(&mut b, 路径);
+    if 运行时::删文件(&b[..=长]) {
+        return true;
+    }
+    let mut 子名: [[u8; 64]; 64] = [[0; 64]; 64];
+    let mut 子长 = [0usize; 64];
+    let mut 子数 = 0usize;
+    运行时::列目录(&b[..=长], &mut |目录名: &str, _是目录: bool| {
+        if 子数 < 64 {
+            let s = 目录名.as_bytes();
+            let n = s.len().min(64);
+            子名[子数][..n].copy_from_slice(&s[..n]);
+            子长[子数] = n;
+            子数 += 1;
+        }
+    });
+    if 子数 > 0 {
+        for i in 0..子数 {
+            if let Ok(子) = core::str::from_utf8(&子名[i][..子长[i]]) {
+                let mut 路 = aura_graphics_engine_2::文本::<512>::空();
+                let _ = 路.追加_str(路径);
+                if !路径.ends_with('/') {
+                    let _ = 路.追加_str("/");
+                }
+                let _ = 路.追加_str(子);
+                if !永久删除深(路.取(), 深 + 1) {
+                    return false;
+                }
+            }
+        }
+    }
+    删目录路径(路径)
+}
+
+fn 永久删除(路径: &str) -> bool {
+    永久删除深(路径, 0)
+}
+
 struct 内核宿主;
 
 impl 宿主接口 for 内核宿主 {
@@ -201,12 +351,18 @@ impl 宿主接口 for 内核宿主 {
     }
 
     fn 删除(&mut self, 路径: &str) -> bool {
-        let 串 = unsafe { &mut *core::ptr::addr_of_mut!(路径缓冲) };
-        let 字节 = 路径.as_bytes();
-        let 长 = 字节.len().min(串.len() - 1);
-        串[..长].copy_from_slice(&字节[..长]);
-        串[长] = 0;
-        运行时::删文件(&串[..=长])
+        /* 回收站是特殊目录：回收站内再删除 = 永久移除（文件 unlink / 目录递归 rmdir）。 */
+        if 在回收站内(路径) {
+            return 永久删除(路径);
+        }
+        /* 普通删除 = 移入回收站 /usr/root/.trash（重名自动追加序号，不覆盖旧文件）。 */
+        let mut 目录 = [0u8; 路径容量];
+        let 目录长 = 写Nul(&mut 目录, 回收目录);
+        let _ = 运行时::建目录(&目录[..=目录长]);
+        match 回收目标(路径) {
+            Some(目标) => 移动路径(路径, 目标.取()),
+            None => false,
+        }
     }
 
     fn 复制文件(&mut self, 源: &str, 目标: &str) -> bool {
@@ -485,6 +641,9 @@ fn 派发动作(
             桌面.推通知("已请求关闭窗口");
         }
         动作::内置应用 { 码 } => 桌面.打开内置(宿主, 码),
+        动作::打开文件目录 { 路径 } => {
+            桌面.打开文件管理器目录(宿主, 路径.取());
+        }
     }
 }
 
@@ -496,8 +655,8 @@ fn 送事件(
     屏: 尺寸,
     e: &事件,
 ) {
-    // 开始菜单搜索框打字时键盘必须先给桌面：否则焦点窗口会把它吞掉。
-    if matches!(*e, 事件::键盘 { .. }) && 桌面.状态.搜索中 {
+    // 桌面内输入框（搜索面板/搜索框/重命名/改名弹框等）打字时键盘必须先给桌面：否则焦点窗口会把它吞掉。
+    if matches!(*e, 事件::键盘 { .. }) && 桌面.捕获键盘() {
         派发动作(桌面, 宿主, 窗口, 屏, e);
         return;
     }

@@ -288,9 +288,10 @@ pub struct 桌面状态 {
     pub 运行窗口: [运行窗口项; 运行窗口最多],
     pub 运行窗口数: usize,
     pub 悬停运行窗口: Option<usize>,
-    /// 开始菜单搜索框。
+    /// 独立搜索面板（搜索按钮打开的悬浮搜索框）。
     pub 搜索中: bool,
     pub 搜索词: 文本<名称容量>,
+    pub 搜索悬停: Option<usize>,
     /// 日历 / 通知中心浮层。
     pub 悬停时钟: bool,
     pub 悬停通知按钮: bool,
@@ -356,6 +357,7 @@ impl 桌面状态 {
             悬停运行窗口: None,
             搜索中: false,
             搜索词: 文本::空(),
+            搜索悬停: None,
             悬停时钟: false,
             悬停通知按钮: false,
             日历开: false,
@@ -400,7 +402,7 @@ impl 桌面状态 {
     /// 命中图标（按单元格，不看图标实际绘制位置 —— 拖拽中的图标仍按原槽计算）。
     pub fn 命中图标(&self, 位置: 点) -> Option<usize> {
         for i in 0..self.图标数 {
-            let 格 = 布局::图标格(i, self.屏幕.宽, self.图标尺寸);
+            let 格 = 布局::图标格(i, self.屏幕.宽, self.屏幕.高, self.图标尺寸);
             if 格.包含(位置) {
                 return Some(i);
             }

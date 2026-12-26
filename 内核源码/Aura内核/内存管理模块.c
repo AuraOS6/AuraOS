@@ -504,10 +504,13 @@ static inline void *page_to_virt(struct page *page) {
 
 static inline struct page *virt_to_page(void *addr) {
     if (!addr || !mem_map) return NULL;
-    uint64_t base = page_phys_to_virt((uintptr_t)mm_phys_base());
-    uint64_t a = (uint64_t)addr;
-    if (a < base) return NULL;
-    unsigned long pfn = (a - base) >> PAGE_SHIFT;
+    /* 先经唯一换算点转成物理地址再算 pfn。原实现用 page_phys_to_virt(mm_phys_base())
+       做基址并直接比大小，对 physmap 窗口（物理 2GB 以上）的地址会因
+       addr < base 误判成 NULL，高内存页无法回收/记账。 */
+    uintptr_t phys = page_virt_to_phys((uintptr_t)addr);
+    uintptr_t base_phys = (uintptr_t)mm_phys_base();
+    if (!phys || phys < base_phys) return NULL;
+    unsigned long pfn = (unsigned long)((phys - base_phys) >> PAGE_SHIFT);
     return pfn_to_page(pfn);
 }
 
@@ -755,6 +758,13 @@ static bool free_pages_to_buddy_status(struct page *page, unsigned int order) {
 
     unsigned long irq_flags = mm_lock_irq(zone);
     bool ok = __free_pages_to_buddy_locked(page, order);
+    if (ok) {
+        /* 成功归还即清阴影位：否则经 free_pages/put_page 释放的页会留下
+           永久"在用"标记，此后任何含该页的空闲块都会被分配器跳过。 */
+        unsigned long pfn = page_to_pfn(page);
+        for (unsigned long i = 0; i < (1UL << order); i++)
+            mm_shadow_clear(pfn + i);
+    }
     mm_unlock_irq(zone, irq_flags);   /* 解锁 = 同时恢复中断状态 */
     mm_bug_report("释放合并");        /* 临时取证: 合并目标含在用页时打印一次 */
 
@@ -782,8 +792,11 @@ struct page *alloc_pages(gfp_t gfp, unsigned int order) {
     struct zone *zone = &pgdat->node_zones[ZONE_NORMAL];
 
     /* 原水位线逻辑调用空回收 + sched_yield，并在 <min/2 时直接拒绝分配；
-       改为直接尝试，回收语义待接入。 */
+       改为直接尝试，回收语义待接入。
+       DMA 区作为低阶兜底：否则移交到 DMA 区的空闲页永远无法分配。 */
     struct page *page = alloc_pages_from_buddy(zone, order, gfp);
+    if (!page)
+        page = alloc_pages_from_buddy(&pgdat->node_zones[ZONE_DMA], order, gfp);
 
     if (page && (gfp & GFP_ZERO)) {
         /* 高半区同一块内页地址连续，一次清零即可（原逐页调用 page_to_virt）。 */
@@ -896,7 +909,8 @@ void *kmem_cache_alloc(struct kmem_cache *cache, gfp_t flags) {
     
     /* 非 slab 切分，直接 kmalloc；free 同走 kfree，配对无风险。 */
     void *obj = kmalloc(cache->size, flags);
-    if (obj && cache->ctor) {
+    if (!obj) return NULL;
+    if (cache->ctor) {
         cache->ctor(obj);
     }
     
@@ -989,12 +1003,20 @@ void *page_address(struct page *page);
 static void *mm_buddy_alloc_bytes(size_t bytes) {
     if (!node_data[0]) return NULL;                    /* 伙伴未就绪 → 如实失败 */
     unsigned long pages = (bytes + PAGE_SIZE - 1) / PAGE_SIZE;
-    if (pages == 0) return NULL;
+    if (pages == 0) pages = 1;                         /* 与位图路径一致：0 字节按 1 页 */
     unsigned int order = 0;
     while (order < MAX_ORDER && (1UL << order) < pages) order++;
     if (order >= MAX_ORDER || (1UL << order) < pages) return NULL;   /* 超限如实失败 */
     struct zone *z = &node_data[0]->node_zones[ZONE_NORMAL];
     struct page *pg = alloc_pages_from_buddy(z, order, GFP_KERNEL);
+    if (!pg) pg = alloc_pages_from_buddy(&node_data[0]->node_zones[ZONE_DMA], order, GFP_KERNEL);
+    if (pg) {
+        /* 桥接分配也登记阴影位，与 mm_alloc_pages_order 同一口径。 */
+        unsigned long pfn = page_to_pfn(pg);
+        mm_ev_add(0, pfn, order, (unsigned long)__builtin_return_address(0));
+        for (unsigned long i = 0; i < (1UL << order); i++)
+            mm_shadow_set(pfn + i);
+    }
     return pg ? page_address(pg) : NULL;
 }
 

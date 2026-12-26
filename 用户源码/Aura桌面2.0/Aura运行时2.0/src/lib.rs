@@ -233,10 +233,11 @@ pub fn 屏高() -> u32 {
 /// 绘制热路径里每这么多像素排空一次 8042。
 ///
 /// 8042 输出缓冲只有 1 字节深：一帧光栅化十几毫秒，这期间不取就会丢字节，
-/// 3 字节鼠标包错位 → 指针乱飘。加入后备缓冲/瓦片提交后单像素成本不再相同，
-/// 4096 的间隔可能跨过多个鼠标字节到达周期；降到 256 并且每次阈值都循环
-/// 排空到 0，宁可多一点端口读也不能让 1 字节深的缓冲被覆盖。
-const 排空间隔: u32 = 256;
+/// 3 字节鼠标包错位 → 指针乱飘。旧阈值 256 会让满屏填充每行(甚至每个字形)
+/// 都触发一次端口 I/O 排空（一帧上千次内核调用），本身成了卡顿源。
+/// 8192 像素只相当于几千次 u64 写（几十微秒级绘制），离 PS/2 字节到达周期
+/// 仍有百倍以上余量，既保证不丢包又把每帧排空次数降一个量级。
+const 排空间隔: u32 = 8192;
 
 /// 像素中心是否落在圆角矩形内（四角按四分之一圆裁）。
 #[inline]
@@ -560,6 +561,11 @@ pub fn 窗口标脏(号: u32) {
     共享窗口::标脏(号)
 }
 
+/// 应用按 (宽, 高) 完整绘制完一帧后提交布局尺寸与脏位。
+pub fn 窗口标脏布局(号: u32, 宽: u32, 高: u32) {
+    共享窗口::标脏布局(号, 宽, 高)
+}
+
 /* ---- 桌面侧：窗口槽的创建/几何/状态/事件/像素读取（纯 Rust 共享区） ---- */
 
 pub fn 窗口创建(号: u32, x: i32, y: i32, 宽: u32, 高: u32, 标题: &[u8]) -> bool {
@@ -822,7 +828,9 @@ pub fn 取键(键: u32) -> u32 {
     }
     unsafe {
         let 现在 = 微秒();
-        if !设置有效[i] || 现在.wrapping_sub(设置时刻) > 设置刷新微秒 {
+        // 只按时间节流：旧实现把 `!设置有效[i]` 也作为立即重载条件，文件不存在
+        // 或缺少某个键时，桌面每帧 4 次取键都会完整重读一次 settings.json。
+        if 设置时刻 == 0 || 现在.wrapping_sub(设置时刻) > 设置刷新微秒 {
             设置重载(现在);
         }
         if 设置有效[i] {
@@ -878,9 +886,16 @@ pub fn 取滚轮() -> i32 {
 }
 
 /// 取窗口离屏像素（B,G,R,A 字节序，即小端 ARGB u32）供桌面合成。
+/// 返回的 (宽, 高) 是内容缓冲实际布局尺寸（应用上次完整绘制时的尺寸），
+/// 不一定等于当前窗口几何 —— 合成器必须按布局尺寸读缓冲，布局≠几何时
+/// 自行缩放预览，绝不能按新几何逐行硬读旧布局像素。
 /// 缓冲由 Rust 共享区用 kmalloc 持有，直到窗口销毁。
 pub fn 窗口像素(号: u32) -> Option<(&'static [u8], u32, u32)> {
-    let (_, _, w, h) = 窗口几何(号);
+    let mut w = 0u32;
+    let mut h = 0u32;
+    if 共享窗口::布局尺寸(号, &mut w, &mut h) == 0 {
+        return None;
+    }
     let n = (w as usize).checked_mul(h as usize)?.checked_mul(4)?;
     let p = 共享窗口::像素(号) as *const u8;
     if p.is_null() || n == 0 {
@@ -1118,6 +1133,7 @@ impl 屏幕画布 {
        窗口应用一调，文字就按应用坐标(0,0)跑到屏幕左上角，还会越界 #PF。 */
 
     #[inline]
+    #[allow(dead_code)]
     fn 盒内点(&mut self, x: i32, y: i32, 色: u32) {
         if x < self.裁剪x0 || y < self.裁剪y0 || x >= self.裁剪x1 || y >= self.裁剪y1 {
             return;
@@ -1132,7 +1148,10 @@ impl 屏幕画布 {
 
     /// 把 B,G,R,A 位图最近邻缩放并 alpha 混合进盒子。
     fn 盒内位图(&mut self, 源: &[u8], sw: u32, sh: u32, dx: i32, dy: i32, dw: u32, dh: u32) {
-        if sw == 0 || sh == 0 || dw == 0 || dh == 0 {
+        if sw == 0 || sh == 0 || dw == 0 || dh == 0 || self.基址.is_null() {
+            return;
+        }
+        if 源.len() < (sw as usize) * (sh as usize) * 4 {
             return;
         }
         /* 只扫描当前裁剪区内的目标像素。旧实现每个图标都缩放整张256×256，
@@ -1145,32 +1164,73 @@ impl 屏幕画布 {
             return;
         }
         self.标待呈(x0, y0, x1, y1);
-        for py in y0..y1 {
-            let oy = (py - dy) as u32;
-            let sy = ((oy as u64) * sh as u64 / dh as u64) as usize;
-            for px in x0..x1 {
-                let ox = (px - dx) as u32;
-                let sx = ((ox as u64) * sw as u64 / dw as u64) as usize;
-                let i = (sy * sw as usize + sx) * 4;
-                if i + 3 >= 源.len() {
-                    continue;
+        // 最近邻映射按目标像素中心取样：sx = floor((i + 0.5) * sw / dw)。
+        // 若按 floor(i * sw / dw) 取样，256→48 这类非整数缩放会整条跳过右/下描边
+        // （如"此电脑"图标第 236..239 列边框会被漏掉），放大到 64 反而正常。
+        let 步整x = sw / dw;
+        let 步余x = (2 * sw) % (2 * dw);
+        let 步整y = sh / dh;
+        let 步余y = (2 * sh) % (2 * dh);
+        let 起ox = (x0 - dx) as u64;
+        let 分子x = (2 * 起ox + 1) * sw as u64;
+        let sx = (分子x / (2 * dw as u64)) as u32;
+        let remx = (分子x % (2 * dw as u64)) as u32;
+        let 起oy = (y0 - dy) as u64;
+        let 分子y = (2 * 起oy + 1) * sh as u64;
+        let mut sy = (分子y / (2 * dh as u64)) as u32;
+        let mut remy = (分子y % (2 * dh as u64)) as u32;
+        let 跨距 = self.跨距像素 as usize;
+        let 基 = self.基址 as *mut u32;
+        let 宽 = (x1 - x0) as u32;
+        let mut py = y0;
+        while py < y1 {
+            let 源行 = sy.min(sh - 1) as usize * sw as usize * 4;
+            let 目行 = py as usize * 跨距 + x0 as usize;
+            let mut 列 = 0u32;
+            let mut 当前sx = sx;
+            let mut 当前rem = remx;
+            while 列 < 宽 {
+                let si = 源行 + 当前sx.min(sw - 1) as usize * 4;
+                let a = 源[si + 3] as u32;
+                if a != 0 {
+                    unsafe {
+                        let 目 = 基.add(目行 + 列 as usize);
+                        if a == 255 {
+                            let 色 = 0xFF00_0000u32
+                                | ((源[si + 2] as u32) << 16)
+                                | ((源[si + 1] as u32) << 8)
+                                | 源[si] as u32;
+                            *目 = 色;
+                        } else {
+                            let 旧 = *目;
+                            let ia = 255 - a;
+                            let r = 源[si + 2] as u32;
+                            let g = 源[si + 1] as u32;
+                            let b = 源[si] as u32;
+                            let nr = (r * a + ((旧 >> 16) & 0xFF) * ia) / 255;
+                            let ng = (g * a + ((旧 >> 8) & 0xFF) * ia) / 255;
+                            let nb = (b * a + (旧 & 0xFF) * ia) / 255;
+                            *目 = 0xFF00_0000u32 | (nr << 16) | (ng << 8) | nb;
+                        }
+                    }
                 }
-                let a = 源[i + 3] as u32;
-                if a == 0 {
-                    continue;
+                当前sx += 步整x;
+                当前rem += 步余x;
+                if 当前rem >= 2 * dw {
+                    当前rem -= 2 * dw;
+                    当前sx += 1;
                 }
-                let 旧 = self.取像素(px, py);
-                let ia = 255 - a;
-                let r = 源[i + 2] as u32;
-                let g = 源[i + 1] as u32;
-                let b = 源[i] as u32;
-                let nr = (r * a + ((旧 >> 16) & 0xFF) * ia) / 255;
-                let ng = (g * a + ((旧 >> 8) & 0xFF) * ia) / 255;
-                let nb = (b * a + (旧 & 0xFF) * ia) / 255;
-                self.盒内点(px, py, 0xFF000000u32 | (nr << 16) | (ng << 8) | nb);
+                列 += 1;
             }
             // 图标/彩色字形按行写，每行也给 8042 一次喘息，别让大位图饿死鼠标。
-            self.排空累计((x1 - x0) as u32);
+            self.排空累计(宽);
+            sy += 步整y;
+            remy += 步余y;
+            if remy >= 2 * dh {
+                remy -= 2 * dh;
+                sy += 1;
+            }
+            py += 1;
         }
     }
 
@@ -1180,13 +1240,14 @@ impl 屏幕画布 {
         self.填矩形(矩形::新(x, y, 宽.max(0) as u32, 16), 颜色::从ARGB(bg));
         // 字模只从 fbcon 取【只读数据】，栅格化（写哪个缓冲、怎么裁剪）
         // 全部由 Rust 决定；fbcon 不再参与任何像素写入。
-        let mut 彩 = [0u8; 32 * 32 * 4];
         let mut 彩宽 = 0i32;
         let mut 彩高 = 0i32;
         let 彩源 = unsafe { fbcon_color_lookup(cp, &mut 彩宽, &mut 彩高) };
         if !彩源.is_null() && 彩宽 > 0 && 彩高 > 0 {
+            // 只有命中彩色字库才需要 4KB 本地缓冲（旧实现每个字都清零 4KB）。
             let n = (彩宽 as usize) * (彩高 as usize) * 4;
-            if n <= 彩.len() {
+            if n <= 32 * 32 * 4 {
+                let mut 彩 = [0u8; 32 * 32 * 4];
                 unsafe { core::ptr::copy_nonoverlapping(彩源, 彩.as_mut_ptr(), n) };
                 self.盒内位图(&彩[..n], 彩宽 as u32, 彩高 as u32, x, y, 宽 as u32, 16);
                 return;
@@ -1200,19 +1261,40 @@ impl 屏幕画布 {
         let mut 位图 = [0u8; 32];
         unsafe { core::ptr::copy_nonoverlapping(模, 位图.as_mut_ptr(), 32) };
         let 点宽 = if 列 == 2 { 16 } else { 8 };
-        for row in 0..16i32 {
+        // 每行先裁剪一次，再把连续点亮的列按“段”直写（旧实现逐像素调用 盒内点）。
+        let px0 = x.max(self.裁剪x0).max(0);
+        let px1 = (x + 点宽).min(self.裁剪x1).min(self.宽 as i32);
+        if px1 <= px0 {
+            return;
+        }
+        let 基 = self.基址 as *mut u32;
+        let 跨距 = self.跨距像素 as usize;
+        let mut row = 0i32;
+        while row < 16 {
             let py = y + row;
-            if py < self.裁剪y0 || py >= self.裁剪y1 {
-                continue;
-            }
-            let 行 = ((位图[row as usize * 2] as u16) << 8)
-                | 位图[row as usize * 2 + 1] as u16;
-            for col in 0..点宽 {
-                let px = x + col;
-                if px >= self.裁剪x0 && px < self.裁剪x1 && (行 >> (15 - col)) & 1 != 0 {
-                    self.盒内点(px, py, fg);
+            if py >= self.裁剪y0 && py < self.裁剪y1 && py >= 0 && py < self.高 as i32 {
+                let 行 = ((位图[row as usize * 2] as u16) << 8)
+                    | 位图[row as usize * 2 + 1] as u16;
+                let 目行 = unsafe { 基.add(py as usize * 跨距) };
+                let mut col = px0 - x;
+                let 末 = px1 - x;
+                while col < 末 {
+                    if (行 >> (15 - col)) & 1 != 0 {
+                        let 起 = x + col;
+                        while col < 末 && (行 >> (15 - col)) & 1 != 0 {
+                            col += 1;
+                        }
+                        let mut px = 起;
+                        while px < x + col {
+                            unsafe { *目行.add(px as usize) = fg };
+                            px += 1;
+                        }
+                    } else {
+                        col += 1;
+                    }
                 }
             }
+            row += 1;
         }
     }
 
@@ -1475,11 +1557,11 @@ impl 画布 for 屏幕画布 {
         if 色.a == 0 {
             return;                              // 透明不写屏：0x00000000 直写就是黑
         }
-        self.排空累计(1);
         // 裁剪已与屏幕求过交，这里只比 4 个 int。
         if x < self.裁剪x0 || y < self.裁剪y0 || x >= self.裁剪x1 || y >= self.裁剪y1 {
             return;
         }
+        self.排空累计(1);
         self.标待呈(x, y, x + 1, y + 1);
         unsafe {
             *self
@@ -2085,7 +2167,8 @@ fn 跑应用窗口<A: 应用>(应: &mut A, 号: u32, 初画布: 屏幕画布) ->
         let 需要 = 应.需要重绘();
         if 需要 || !应.光标增量(&mut 画布) {
             应.绘制(&mut 画布);
-            窗口标脏(号);
+            // 把本画布实际尺寸作为"已完整绘制布局"提交，桌面据此 1:1 合成。
+            窗口标脏布局(号, 画布.宽(), 画布.高());
         }
     }
 }

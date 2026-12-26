@@ -11,6 +11,7 @@ int 文件系统模块注册总线(void);
 #include <stdatomic.h>
 #include <string.h>
 #include "Aura内核唯一总契约头.h"  // 引用Aura调度引擎接口
+#include "用户态访问.h"            // copy_to_user/copy_from_user（数据面用户拷贝）
 #include "multiboot2.h"            // 引导契约：struct mb2_module（模块表的唯一定义处）
 
 // ==================== 与Aura调度引擎的集成 ====================
@@ -329,6 +330,10 @@ static void iso_reg_add(const char *path, const void *data, uint32_t len) {
     g_iso_count++;
 }
 
+/* VFS 元数据锁(定义在后): 借用表与链表同属元数据, 需互斥访问。 */
+static inline void vfs_meta_enter(void);
+static inline void vfs_meta_leave(void);
+
 struct vfs_borrow {
     int              used;
     const uint8_t   *base;
@@ -364,17 +369,29 @@ static struct vfs_borrow *borrow_slot(void) {
     return b;
 }
 
-/* 取得(或新建)一块外部缓冲的引用; 供 inode 与内核消费者(fbcon)共同持有。 */
+/* 取得(或新建)一块外部缓冲的引用; 供 inode 与内核消费者(fbcon)共同持有。
+   查重、占槽、引用计数调整全部在 VFS 元数据锁内完成：原实现无锁，
+   多核同时 acquire 会各建一槽（同一缓冲两份计数），release 归零与槽位复用
+   也会与新的 acquire 互相踩踏。 */
 void *vfs_data_acquire(const void *base, uint32_t size) {
     if (!base || !size) return NULL;
+    vfs_meta_enter();
     for (int i = 0; i < g_borrow_n; i++) {
         struct vfs_borrow *b = g_borrows[i];
         if (b && b->used && b->base == (const uint8_t *)base && b->size == size) {
             atomic_fetch_add(&b->ref, 1);
+            vfs_meta_leave();
             return b;
         }
     }
     struct vfs_borrow *b = borrow_slot();
+    if (b) {
+        b->used = 1;
+        b->base = (const uint8_t *)base;
+        b->size = size;
+        atomic_init(&b->ref, 1);
+    }
+    vfs_meta_leave();
     if (!b) {
         /* 启动日志里这里会连续刷三行"分配失败"（三份字库
            各一次），读日志的人会当成真故障。实际是阶段2 的 display_font_init
@@ -391,22 +408,23 @@ void *vfs_data_acquire(const void *base, uint32_t size) {
         }
         return NULL;
     }
-    b->used = 1;
-    b->base = (const uint8_t *)base;
-    b->size = size;
-    atomic_init(&b->ref, 1);
     return b;
 }
 
 /* 归还一份引用; 归零后槽位可复用(缓冲本身不在此释放)。 */
 void vfs_data_release(void *tok) {
     struct vfs_borrow *b = (struct vfs_borrow *)tok;
-    if (!b || !b->used) return;
-    if (atomic_fetch_sub(&b->ref, 1) == 1) {
-        b->used = 0;
-        b->base = NULL;
-        b->size = 0;
+    if (!b) return;
+    vfs_meta_enter();
+    if (b->used) {
+        int old = atomic_fetch_sub(&b->ref, 1);
+        if (old <= 1) {
+            b->used = 0;
+            b->base = NULL;
+            b->size = 0;
+        }
     }
+    vfs_meta_leave();
 }
 
 // ==================== Inode (struct inode) ====================
@@ -440,6 +458,7 @@ struct inode {
     void                *i_data;
     size_t              i_data_cap;
     uint8_t             i_data_own;
+    uint8_t             i_protected;   /* 系统路径条目：仅 FULL 可信任务可写/删/改权/改链 */
     struct vfs_borrow   *i_borrow;
     /* 符号链接目标独立存放, 不再与文件内容共用 i_data。 */
     char                *i_link;
@@ -545,6 +564,25 @@ static long long epoch_from_civil(int y, int mo, int d, int h, int mi, int s) {
 }
 
 static struct timespec current_time(void) {
+    /* VFS 热路径缓存：创建文件/目录/改名每次都要盖章，原实现每次读 CMOS
+       (多轮 UIP 忙等 + 端口 IO，虚拟机里全是 VM-exit)，装载 ISO 数百文件时
+       尤其耗时。按本地单调快钟每秒最多刷新一次；秒级时间戳语义不变。
+       快钟不可用(未校准返回 0)时不缓存，保持原实时读取。 */
+    extern uint64_t 平台_取微秒_快速(void);
+    static _Atomic long long s_cache_sec;
+    static _Atomic uint64_t s_cache_us;
+    static _Atomic int s_cache_ok;
+    uint64_t 今 = 平台_取微秒_快速();
+    if (今 != 0) {
+        uint64_t 上次 = __atomic_load_n(&s_cache_us, __ATOMIC_RELAXED);
+        int 有 = __atomic_load_n(&s_cache_ok, __ATOMIC_RELAXED);
+        if (有 && 今 >= 上次 && 今 - 上次 < 1000000ULL) {
+            struct timespec ts;
+            ts.tv_sec = (time64_t)__atomic_load_n(&s_cache_sec, __ATOMIC_RELAXED);
+            ts.tv_nsec = 0;
+            return ts;
+        }
+    }
     struct timespec ts;
     int y = 0, mo = 0, d = 0, h = 0, mi = 0, s = 0;
     ts.tv_nsec = 0;
@@ -553,6 +591,11 @@ static struct timespec current_time(void) {
         ts.tv_sec = epoch_from_civil(y, mo, d, h, mi, s);
     } else {
         ts.tv_sec = 0;          /* RTC 尚未就绪: 不伪造时间 */
+    }
+    if (今 != 0) {
+        __atomic_store_n(&s_cache_sec, (long long)ts.tv_sec, __ATOMIC_RELAXED);
+        __atomic_store_n(&s_cache_us, 今, __ATOMIC_RELAXED);
+        __atomic_store_n(&s_cache_ok, 1, __ATOMIC_RELAXED);
     }
     return ts;
 }
@@ -648,7 +691,12 @@ void vfs_meta_abort(void) {
 struct inode *iget(struct super_block *sb, ino_t ino) {
     unsigned int hash = hash_ino(ino);
     struct inode *inode;
+    struct inode *dup;
     
+    /* 查重与入链必须在同一把元数据锁内：原实现查重无锁，两核同时 iget
+       同一 ino 会各建一个 inode 并都 list_add，同号 inode 重复挂在哈希桶里，
+       后续 iput 摘链/释放互相踩踏。 */
+    vfs_meta_enter();
     /* 与 d_lookup 同款防线：inode 链被踩坏时遇到非法节点即中止，避免 #GP。 */
     list_for_each_entry(inode, &inode_hashtable[hash], i_hash) {
         if (!VFS_PTR_OK(inode)) {
@@ -658,9 +706,11 @@ struct inode *iget(struct super_block *sb, ino_t ino) {
         }
         if (inode->i_ino == ino && inode->i_sb == sb) {
             atomic_fetch_add(&inode->i_count, 1);
+            vfs_meta_leave();
             return inode;
         }
     }
+    vfs_meta_leave();
     
     inode = alloc_inode(sb);
     if (!inode) return NULL;
@@ -669,6 +719,20 @@ struct inode *iget(struct super_block *sb, ino_t ino) {
     inode->i_atime = inode->i_mtime = inode->i_ctime = current_time();
     
     vfs_meta_enter();
+    /* alloc_inode 期间另一核可能已插入同号 inode：再查一遍，命中则复用。 */
+    list_for_each_entry(dup, &inode_hashtable[hash], i_hash) {
+        if (!VFS_PTR_OK(dup)) {
+            printk("[VFS-损坏] inode 哈希表[%u]含非法节点 %p —— 遍历中止\n",
+                   hash, (void *)dup);
+            break;
+        }
+        if (dup->i_ino == ino && dup->i_sb == sb) {
+            atomic_fetch_add(&dup->i_count, 1);
+            vfs_meta_leave();
+            destroy_inode(inode);
+            return dup;
+        }
+    }
     list_add(&inode->i_hash, &inode_hashtable[hash]);
     vfs_meta_leave();
 
@@ -698,6 +762,8 @@ static struct dentry *alloc_dentry(struct dentry *parent, const struct qstr *nam
     atomic_init(&dentry->d_count, 1);
     INIT_LIST_HEAD(&dentry->d_subdirs);
     INIT_LIST_HEAD(&dentry->d_alias);
+    INIT_LIST_HEAD(&dentry->d_child);
+    INIT_LIST_HEAD(&dentry->d_hash);
     
     return dentry;
 }
@@ -708,12 +774,18 @@ static void *g_vfs_last_freed_addr   = NULL;
 static void *g_vfs_last_freed_caller = NULL;
 
 struct dentry *d_lookup(struct dentry *parent, const struct qstr *name) {
+    if (!name || !name->name) return NULL;
+    /* 整个查表在元数据锁内完成（锁可重入，create_dentry 内调用安全）：
+       与 create_dentry 的 list_add、dput 的 list_del/kfree 互斥，
+       否则并发删除时遍历可能读到已摘链/已释放的 dentry。 */
+    vfs_meta_enter();
     /* parent/d_inode 可能为空（根、devfs 根）；非法指针解引用会 #GP，故先校验。 */
     if (parent) {
         if (!VFS_PTR_OK(parent)) {
             printk("[VFS-损坏] d_lookup parent 非法=%p name=\"%s\" caller=%p (最近释放=\"%s\"@%p)\n",
                    (void *)parent, name ? name->name : "?",
                    __builtin_return_address(0), g_vfs_last_freed_name, g_vfs_last_freed_addr);
+            vfs_meta_leave();
             return NULL;
         }
         struct inode *pi = parent->d_inode;
@@ -723,6 +795,7 @@ struct dentry *d_lookup(struct dentry *parent, const struct qstr *name) {
                    (void *)parent, parent->d_name.name ? parent->d_name.name : "?",
                    (void *)pi, __builtin_return_address(0),
                    g_vfs_last_freed_name, g_vfs_last_freed_addr, g_vfs_last_freed_caller);
+            vfs_meta_leave();
             return NULL;
         }
     }
@@ -759,11 +832,13 @@ struct dentry *d_lookup(struct dentry *parent, const struct qstr *name) {
                 continue;
             }
             atomic_fetch_add(&dentry->d_count, 1);
+            vfs_meta_leave();
             return dentry;
         }
         pos = pos->next;
     }
     
+    vfs_meta_leave();
     return NULL;
 }
 
@@ -868,6 +943,8 @@ static struct dentry *create_dentry(struct super_block *sb, struct dentry *paren
     }
 
     inode->i_mode = mode;
+    if (parent && parent->d_inode && parent->d_inode->i_protected)
+        inode->i_protected = 1;            /* 受保护目录下的新条目继承保护 */
     inode->i_uid = 0;
     inode->i_gid = 0;
     inode->i_nlink = S_ISDIR(mode) ? 2 : 1;
@@ -1109,13 +1186,15 @@ static struct dentry *lookup_path_ex_b(struct dentry *base, const char *path,
     }
 
     kfree(path_copy);
-    if (!dentry && base == root_dentry && !g_vfs_reviving) {
-        g_vfs_reviving = 1;
-        if (vfs_iso_revive(path) == 0) {
-            dentry = lookup_path_ex_b(base, path, follow_last, budget);   /* 返回持有 +1 */
-            owned = (dentry != NULL);
+    if (!dentry && base == root_dentry && !__atomic_load_n(&g_vfs_reviving, __ATOMIC_ACQUIRE)) {
+        if (__atomic_exchange_n(&g_vfs_reviving, 1, __ATOMIC_ACQ_REL) == 0) {
+            int rr = vfs_iso_revive(path);
+            __atomic_store_n(&g_vfs_reviving, 0, __ATOMIC_RELEASE);
+            if (rr == 0) {
+                dentry = lookup_path_ex_b(base, path, follow_last, budget);   /* 返回持有 +1 */
+                owned = (dentry != NULL);
+            }
         }
-        g_vfs_reviving = 0;
     }
     /* P1-18: 删除"按末段名跨目录兜底"。原 vfs_find_leaf 在全树搜同名叶子，会使
        unlink("/a/f") 命中 /b/f —— 路径解析失败必须如实返回 NULL(ENOENT)。
@@ -1140,12 +1219,60 @@ struct dentry *lookup_path(struct dentry *base, const char *path) {
 
 /* 运行时动态 inode 号分配（终端"创建目录"命令新建的目录） */
 static ino_t g_next_dyn_ino = 500;
+/* 原子递增：多核同时创建条目时，非原子的 ++ 会让两个不同目录项拿到同一个
+   ino，iget 于是把它们绑到同一个 inode。失败不回退（只留号段空洞，不重号）。 */
+static inline ino_t vfs_alloc_ino(void) {
+    return (ino_t)__atomic_fetch_add(&g_next_dyn_ino, (ino_t)1, __ATOMIC_RELAXED);
+}
+
+/* 系统受保护路径：run/ as/ cm/ 系统/ 下的应用在启动时按路径获得 FULL，
+   若第三方任务可写入/删除/改权，就能投放或被替换系统应用并在下次启动时提权。
+   故这些路径（及目录本身与其全部子项）只允许 FULL 可信任务修改。 */
+static bool vfs_path_is_system(const char *path) {
+    if (!path) return false;
+    while (*path == '/') path++;
+    if (!*path) return false;
+    {
+        static const char *const pfx[] = { "cm/", "as/", "run/", "系统/" };
+        for (unsigned i = 0; i < sizeof(pfx) / sizeof(pfx[0]); i++) {
+            const char *p = pfx[i];
+            unsigned k = 0;
+            while (p[k] && path[k] == p[k]) k++;
+            if (!p[k]) return true;
+        }
+    }
+    {
+        static const char *const dirs[] = { "cm", "as", "run", "系统" };
+        for (unsigned i = 0; i < sizeof(dirs) / sizeof(dirs[0]); i++) {
+            const char *p = dirs[i];
+            unsigned k = 0;
+            while (p[k] && path[k] == p[k]) k++;
+            if (!p[k] && (path[k] == '\0' || path[k] == '/')) return true;
+        }
+    }
+    return false;
+}
+static bool vfs_task_trusted(void) {
+    TaskTCB *cur = sched_current_task();
+    if (!cur) return true;                 /* 引导/内核主线：可信 */
+    return sec_cap_check(cur, AURA_CAP_FULL) == 0;
+}
+static int vfs_path_write_guard(const char *path) {
+    if (vfs_path_is_system(path) && !vfs_task_trusted()) {
+        TaskTCB *cur = sched_current_task();
+        sec_cap_audit(sched_current_tid(), AURA_CAP_FULL,
+                      cur ? sec_task_caps(cur) : 0);
+        return -13;                        /* EACCES */
+    }
+    return 0;
+}
 
 /* 创建目录（终端"创建目录"命令的真实实现）
    路径为无盘符绝对路径（如 /us/管理员账户/111）。
    返回: 0 成功 / -1 失败 / -2 目录已存在 */
 int sys_mkdir(const char *path) {
     if (!path || !*path) return -1;
+    { int g = vfs_path_write_guard(path); if (g < 0) return g; }
 
     char *copy = strdup(path);
     if (!copy) return -1;
@@ -1170,18 +1297,26 @@ int sys_mkdir(const char *path) {
         parent = dget(root_dentry);        /* 纯名字 → 根下 */
     }
     if (!parent) { kfree(copy); return -1; }
+    if (!parent->d_inode) { dput(parent); kfree(copy); return -1; }
+    if (!S_ISDIR(parent->d_inode->i_mode)) {
+        dput(parent); kfree(copy); return -20;      /* ENOTDIR */
+    }
+    if (parent->d_inode->i_protected && !vfs_task_trusted()) {
+        dput(parent); kfree(copy); return -13;
+    }
 
-    ino_t ino = g_next_dyn_ino++;
+    ino_t ino = vfs_alloc_ino();
     struct dentry *d = create_dentry(parent->d_sb, parent, name, ino, S_IFDIR | 0755);
-    if (!d) { g_next_dyn_ino--; dput(parent); kfree(copy); return -1; }
+    if (!d) { dput(parent); kfree(copy); return -1; }
     if (d->d_inode && d->d_inode->i_ino != ino) {
-        g_next_dyn_ino--;                  /* create_dentry 命中已有目录，未新建 */
+        /* create_dentry 命中已有目录，未新建 */
         dput(d);                           /* 【稳定性】命中路径返回的是 d_lookup 的 +1,
                                               漏它还回去 → 该目录永久无法回收 */
         dput(parent);
         kfree(copy);
         return -2;
     }
+    if (d->d_inode && vfs_path_is_system(path)) d->d_inode->i_protected = 1;
     /* 归还 parent 的 +1（根也 dget 过），否则子目录 count 只增不减，卸载时无法归零。 */
     dput(parent);
     kfree(copy);
@@ -1193,6 +1328,7 @@ int sys_mkdir(const char *path) {
    返回: 0 新建成功 / -1 失败 / -2 已存在 */
 int sys_create_file(const char *path) {
     if (!path || !*path) return -1;
+    { int g = vfs_path_write_guard(path); if (g < 0) return g; }
 
     char *copy = strdup(path);
     if (!copy) return -1;
@@ -1216,17 +1352,25 @@ int sys_create_file(const char *path) {
         parent = dget(root_dentry);
     }
     if (!parent) { kfree(copy); return -1; }
+    if (!parent->d_inode) { dput(parent); kfree(copy); return -1; }
+    if (!S_ISDIR(parent->d_inode->i_mode)) {
+        dput(parent); kfree(copy); return -20;      /* ENOTDIR */
+    }
+    if (parent->d_inode->i_protected && !vfs_task_trusted()) {
+        dput(parent); kfree(copy); return -13;
+    }
 
-    ino_t ino = g_next_dyn_ino++;
+    ino_t ino = vfs_alloc_ino();
     struct dentry *d = create_dentry(parent->d_sb, parent, name, ino, S_IFREG | 0644);
-    if (!d) { g_next_dyn_ino--; dput(parent); kfree(copy); return -1; }
+    if (!d) { dput(parent); kfree(copy); return -1; }
     if (d->d_inode && d->d_inode->i_ino != ino) {
-        g_next_dyn_ino--;                  /* 已存在 */
+        /* 已存在 */
         dput(d);                           /* 同上: 归还 d_lookup 的 +1, 否则每次 touch 泄一份 */
         dput(parent);
         kfree(copy);
         return -2;
     }
+    if (d->d_inode && vfs_path_is_system(path)) d->d_inode->i_protected = 1;
     dput(parent);
     kfree(copy);
     return 0;
@@ -1352,12 +1496,12 @@ static void vfs_proj_cb(const char *name, bool is_dir, uint32_t size, void *arg)
     size_t bl = strlen(c->base);
     snprintf(child, sizeof(child), "%s%s%s", c->base,
              (bl > 0 && c->base[bl - 1] == '/') ? "" : "/", name);
-    ino_t ino = g_next_dyn_ino++;
+    ino_t ino;
     if (is_dir) {
         if (c->depth >= VFS_PROJ_DEPTH) return;
+        ino = vfs_alloc_ino();
         struct dentry *d = create_dentry(c->parent->d_sb, c->parent, name, ino, S_IFDIR | 0755);
         if (!d || !d->d_inode || d->d_inode->i_ino != ino) {
-            g_next_dyn_ino--;
             if (d) dput(d);                  /* 命中已有同名项: 归还 d_lookup 的引用, 不记账 */
             return;
         }
@@ -1381,9 +1525,9 @@ static void vfs_proj_cb(const char *name, bool is_dir, uint32_t size, void *arg)
             if (disk_read_file(child, buf, size, &got) != 0) { kfree(buf); return; }
             size = got;
         }
+        ino = vfs_alloc_ino();
         struct dentry *d = create_dentry(c->parent->d_sb, c->parent, name, ino, S_IFREG | 0644);
         if (!d || !d->d_inode || d->d_inode->i_ino != ino) {
-            g_next_dyn_ino--;
             if (d) dput(d);
             if (buf) kfree(buf);
             return;
@@ -1619,10 +1763,12 @@ static void free_dentry_tree(struct dentry *d) {
 int sys_rmdir(const char *path) {
     if (!path || !*path) return -1;
     if (path_last_is_dot(path)) return -1;      /* "."/".." 不是可删除的目录项 */
+    { int g = vfs_path_write_guard(path); if (g < 0) return g; }
     /* 删除目录项本身：末段是符号链接时不能跟随(否则删的是链接目标) */
     struct dentry *d = lookup_path_ex(root_dentry, path, 0);
     if (!d) return -1;
     if (!d->d_inode || !S_ISDIR(d->d_inode->i_mode)) { dput(d); return -1; }
+    if (d->d_inode->i_protected && !vfs_task_trusted()) { dput(d); return -13; }
     if (d == root_dentry || d->d_parent == NULL || d->d_parent == d) {
         dput(d); return -1;   /* 保护根目录 */
     }
@@ -1637,10 +1783,12 @@ int sys_rmdir(const char *path) {
 int sys_unlink(const char *path) {
     if (!path || !*path) return -1;
     if (path_last_is_dot(path)) return -1;      /* "."/".." 不是可删除的目录项 */
+    { int g = vfs_path_write_guard(path); if (g < 0) return g; }
     /* rm 一个符号链接应当删链接本身，而不是链接指向的文件 */
     struct dentry *d = lookup_path_ex(root_dentry, path, 0);
     if (!d) return -1;
     if (!d->d_inode || S_ISDIR(d->d_inode->i_mode)) { dput(d); return -1; }
+    if (d->d_inode->i_protected && !vfs_task_trusted()) { dput(d); return -13; }
     if (d == root_dentry || d->d_parent == NULL || d->d_parent == d) {
         dput(d); return -1;
     }
@@ -1652,18 +1800,21 @@ int sys_unlink(const char *path) {
 /* ============================================================================
  * sys_rename — 重命名 / 移动
  * ----------------------------------------------------------------------------
- * 复用既有 VFS 原语：建新目录项并复制 i_size/i_data/i_link（内容随 inode 走），
- * 再摘旧目录项。支持覆盖目标与跨目录移动；失败返回负 errno，成功 0。
- * 目录移进自己的子树(mv a a/b)返回 -22(EINVAL)，否则整棵子树会脱落并永久泄漏。
+ * 搬移 dentry 本身（改名 + 换父目录），inode、数据与子树原样保留，
+ * 打开中的 fd 继续指向同一 inode。支持覆盖普通文件与空目录；
+ * 类型不匹配/非空目录/搬入自身子树一律拒绝并返回负 errno。
  * ==========================================================================*/
 int sys_rename(const char *oldpath, const char *newpath) {
     if (!oldpath || !*oldpath || !newpath || !*newpath) return -22;   /* EINVAL */
     if (path_last_is_dot(oldpath) || path_last_is_dot(newpath)) return -22;
+    { int g = vfs_path_write_guard(oldpath); if (g < 0) return g; }
+    { int g = vfs_path_write_guard(newpath); if (g < 0) return g; }
 
     /* 重命名/移动作用于目录项本身，末段是符号链接时不跟随 */
     struct dentry *old = lookup_path_ex(root_dentry, oldpath, 0);
     if (!old || !old->d_inode) { if (old) dput(old); return -2; }     /* ENOENT */
     if (old == root_dentry) { dput(old); return -16; }                /* EBUSY：不搬根 */
+    if (old->d_inode->i_protected && !vfs_task_trusted()) { dput(old); return -13; }
 
     char *copy = strdup(newpath);
     if (!copy) { dput(old); return -12; }                             /* ENOMEM */
@@ -1681,6 +1832,12 @@ int sys_rename(const char *oldpath, const char *newpath) {
         nparent = dget(root_dentry);
     }
     if (!nparent) { kfree(copy); dput(old); return -2; }
+    if (nparent->d_inode && !S_ISDIR(nparent->d_inode->i_mode)) {
+        dput(nparent); kfree(copy); dput(old); return -20;             /* ENOTDIR */
+    }
+    if (nparent->d_inode && nparent->d_inode->i_protected && !vfs_task_trusted()) {
+        dput(nparent); kfree(copy); dput(old); return -13;
+    }
 
     /* 目标不能落在源自己的子树里（如 mv a a/b）：沿新父目录上溯，命中 old 即拒绝。 */
     for (struct dentry *p = nparent; p; p = p->d_parent) {
@@ -1692,7 +1849,7 @@ int sys_rename(const char *oldpath, const char *newpath) {
         }
     }
 
-    /* 目标已存在则先摘除（简化：不做"目录只能覆盖空目录"的严格校验）。 */
+    /* 目标已存在则先摘除。 */
     struct qstr nq = { name, (uint32_t)strlen(name), hash_string(name) };
     struct dentry *exist = d_lookup(nparent, &nq);
     if (exist) {
@@ -1702,16 +1859,48 @@ int sys_rename(const char *oldpath, const char *newpath) {
             kfree(copy); dput(old);
             return 0;
         }
+        if (exist->d_inode && exist->d_inode->i_protected && !vfs_task_trusted()) {
+            dput(exist); dput(nparent); kfree(copy); dput(old); return -13;
+        }
+        /* 目标是源的祖先（如 mv a/b a）：释放目标会连带把源摘掉并造成悬垂。 */
+        for (struct dentry *p = old; p; p = p->d_parent) {
+            if (p == exist) {
+                dput(exist); dput(nparent); kfree(copy); dput(old);
+                return -22;
+            }
+        }
+        /* 类型不匹配或不含空目录不得被静默递归删除：原实现会直接释放整棵目标子树。 */
+        if (exist->d_inode && old->d_inode) {
+            int old_dir = S_ISDIR(old->d_inode->i_mode);
+            int exist_dir = S_ISDIR(exist->d_inode->i_mode);
+            if (old_dir && !exist_dir) {
+                dput(exist); dput(nparent); kfree(copy); dput(old);
+                return -20;                                          /* ENOTDIR */
+            }
+            if (!old_dir && exist_dir) {
+                dput(exist); dput(nparent); kfree(copy); dput(old);
+                return -21;                                          /* EISDIR */
+            }
+            if (old_dir && exist_dir) {
+                vfs_meta_enter();
+                int nonempty = (exist->d_subdirs.next != &exist->d_subdirs);
+                vfs_meta_leave();
+                if (nonempty) {
+                    dput(exist); dput(nparent); kfree(copy); dput(old);
+                    return -39;                                      /* ENOTEMPTY */
+                }
+            }
+        }
         /* free_dentry_tree 已消耗 d_lookup 的 +1，不要再 dput(exist)。 */
         free_dentry_tree(exist);
     }
 
-    /* P0-17: 目录的改名/移动 = 搬移 dentry 本身（改名 + 换父目录），inode 与整棵
-       子树原样保留。原实现给目录新建 inode 后 free_dentry_tree(old)，会把全部子目录/
-       文件连同数据一起释放，而新目录却是空的 —— 内容永久丢失。子项的 d_parent 仍指向
-       old（old 不释放），故子树完整；已 open 的 fd 也因 inode 不变而继续有效。
-       普通文件无子树，仍走下方"新建 inode + 拷贝数据"路径。 */
-    if (S_ISDIR(old->d_inode->i_mode)) {
+    /* 目录项整体搬移（目录/普通文件/符号链接统一）：改名 + 换父目录，inode 与
+       整棵子树原样保留。原实现给目录搬 dentry，却给普通文件新建 inode + 拷贝
+       数据 —— 已打开的 fd 仍指向旧 inode，改名后的写入落到脱离目录树的孤岛；
+       大文件还要整块复制，失败时新 dentry 残留成空文件。统一搬 dentry 后
+       内容、权限、软链目标与打开中的 fd 均随目录项连续有效。 */
+    {
         char *nn = strdup(name);
         if (!nn) {
             dput(nparent);
@@ -1736,77 +1925,24 @@ int sys_rename(const char *oldpath, const char *newpath) {
         list_add(&old->d_hash, &dentry_hashtable[hash_dentry(npino, nn)]);
         vfs_meta_leave();
         old->d_inode->i_ctime = current_time();
+        old->d_inode->i_protected =
+            (vfs_path_is_system(newpath) ||
+             (nparent->d_inode && nparent->d_inode->i_protected)) ? 1 : 0;
         dput(old);                          /* 归还 lookup 的 +1；树上那份保留，子树不动 */
         dput(nparent);
         kfree(copy);
         return 0;
     }
-
-    ino_t ino = g_next_dyn_ino++;
-    struct dentry *nd = create_dentry(nparent->d_sb, nparent, name, ino,
-                                      old->d_inode->i_mode);
-    if (!nd) {
-        g_next_dyn_ino--;
-        dput(nparent);
-        kfree(copy); dput(old);
-        return -12;
-    }
-    if (nd->d_inode && nd->d_inode->i_ino != ino) {
-        /* create_dentry 发现同名已存在（理论上前面已摘除，这里兜底） */
-        g_next_dyn_ino--;
-        dput(nparent);
-        kfree(copy); dput(old);
-        return -17;                                                  /* EEXIST */
-    }
-    /* 新 inode 自有一份数据副本: 旧 inode 释放时带走自己那份, 不留悬垂指针。 */
-    if (nd->d_inode && old->d_inode) {
-        uint64_t sz  = old->d_inode->i_size;
-        if (sz > 0 && old->d_inode->i_data) {
-            void *nb = kmalloc((size_t)sz, GFP_KERNEL);
-            if (!nb) {
-                g_next_dyn_ino--;
-                dput(nparent);
-                kfree(copy); dput(old);
-                return -12;                                          /* ENOMEM */
-            }
-            memcpy(nb, old->d_inode->i_data, (size_t)sz);
-            nd->d_inode->i_data = nb;
-            nd->d_inode->i_data_cap = (size_t)sz;
-            nd->d_inode->i_data_own = VFS_DATA_OWNED;   /* 副本自有, 与源 inode 无关 */
-        }
-        nd->d_inode->i_size = sz;
-        nd->d_inode->i_fop = old->d_inode->i_fop;
-        if (S_ISLNK(old->d_inode->i_mode) && old->d_inode->i_link) {
-            size_t ll = strlen(old->d_inode->i_link) + 1;
-            char *lb = kmalloc(ll, GFP_KERNEL);
-            if (!lb) {
-                kfree(nd->d_inode->i_data);
-                nd->d_inode->i_data = NULL;
-                nd->d_inode->i_data_cap = 0;
-                g_next_dyn_ino--;
-                dput(nparent);
-                kfree(copy); dput(old);
-                return -12;
-            }
-            memcpy(lb, old->d_inode->i_link, ll);
-            nd->d_inode->i_link = lb;
-            nd->d_inode->i_link_cap = (uint32_t)ll;
-        }
-    }
-
-    /* 摘除旧目录项（free_dentry_tree 已消耗它的引用，不要再 dput(old)） */
-    free_dentry_tree(old);
-    dput(nparent);
-    kfree(copy);
-    return 0;
 }
 
 /* 修改权限位，保留类型位。
    返回: 0 成功 / -1 失败（路径不存在） */
 int sys_chmod(const char *path, unsigned int mode) {
     if (!path || !*path) return -1;
+    { int g = vfs_path_write_guard(path); if (g < 0) return g; }
     struct dentry *d = lookup_path(root_dentry, path);
     if (!d || !d->d_inode) { if (d) dput(d); return -1; }
+    if (d->d_inode->i_protected && !vfs_task_trusted()) { dput(d); return -13; }
     d->d_inode->i_mode = (umode_t)((d->d_inode->i_mode & S_IFMT) | (mode & 07777));
     dput(d);
     return 0;
@@ -1855,12 +1991,15 @@ int sys_readlink(const char *path, char *buf, int cap) {
    lookup_path 解析到该 dentry 时自动跟随。返回 0 成功 / -1 失败 */
 int sys_symlink(const char *target, const char *linkpath) {
     if (!target || !*target || !linkpath || !*linkpath) return -1;
+    { int g = vfs_path_write_guard(linkpath); if (g < 0) return g; }
     int r = sys_create_file(linkpath);
+    if (r == -13) return -13;
     if (r < 0 && r != -2) return -1;
     /* 不跟随末段：linkpath 已是符号链接时改写它自己，而不是顺着它改目标文件。 */
     struct dentry *d = lookup_path_ex(root_dentry, linkpath, 0);
     if (!d || !d->d_inode) { if (d) dput(d); return -1; }
     struct inode *in = d->d_inode;
+    if (in->i_protected && !vfs_task_trusted()) { dput(d); return -13; }
     /* 先校验既有对象类型。sys_create_file 对已存在的路径返回 -2 后代码直接
        沿用该 inode；若那是目录，下面把 i_mode 改成 S_IFLNK 会让它的子项仍挂在
        d_subdirs 里、d_parent 仍指向它，但类型已是链接 —— 整棵子树既列不出也删不掉
@@ -1926,7 +2065,13 @@ static ssize_t aura_read(struct file *file, char *buf, size_t count, loff_t *pos
     if (off < 0 || off >= size) return 0;
     size_t n = count;
     if ((loff_t)n > size - off) n = (size_t)(size - off);
-    memcpy(buf, (const char *)inode->i_data + off, n);
+    /* 数据面拷贝：低半区地址按用户指针走带缺页修复的 copy_to_user，
+       高半区（内核映射/physmap/内核调用方）沿用直接拷贝。 */
+    if ((uintptr_t)buf >= 0xFFFF800000000000ULL) {
+        memcpy(buf, (const char *)inode->i_data + off, n);
+    } else {
+        if (copy_to_user(buf, (const char *)inode->i_data + off, n) != 0) return -14;
+    }
     *pos = off + (loff_t)n;
     return (ssize_t)n;
 }
@@ -1985,7 +2130,12 @@ static ssize_t aura_write(struct file *file, const char *buf, size_t count, loff
     if (off > inode->i_size)
         memset((char *)inode->i_data + inode->i_size, 0, (size_t)(off - inode->i_size));
 
-    memcpy((char *)inode->i_data + off, buf, count);
+    /* 低半区地址按用户指针走带缺页修复的 copy_from_user（失败不改文件长度）。 */
+    if ((uintptr_t)buf >= 0xFFFF800000000000ULL) {
+        memcpy((char *)inode->i_data + off, buf, count);
+    } else {
+        if (copy_from_user((char *)inode->i_data + off, buf, count) != 0) return -14;
+    }
     if (need > inode->i_size) inode->i_size = need;
     *pos = need;
     return (ssize_t)count;
@@ -2024,6 +2174,7 @@ static const struct file_operations aura_dir_fops = {
 void aura_filesystem_init(void) {
     int i;
     
+    if (root_dentry) return;                 /* 已初始化：避免重复挂载覆盖全局根并泄漏 */
     // 初始化哈希表
     for (i = 0; i < INODE_HASH_SIZE; i++) {
         INIT_LIST_HEAD(&inode_hashtable[i]);
@@ -2122,6 +2273,8 @@ static struct dentry *vfs_ensure_parent(const char *relpath, char *leaf, int lea
         struct dentry *d;
         int existed;
         if (!sl) break;
+        if (!parent || !parent->d_inode || !S_ISDIR(parent->d_inode->i_mode))
+            return NULL;                           /* 父组件不是目录 */
         *sl = '\0';
         if (!seg[0]) return NULL;                  /* "a//b" 这类空段: 拒绝 */
         d_q.name = seg;
@@ -2129,8 +2282,17 @@ static struct dentry *vfs_ensure_parent(const char *relpath, char *leaf, int lea
         d_q.hash = hash_string(seg);
         d = d_lookup(parent, &d_q);
         existed = (d != NULL);
-        if (!d) d = create_dentry(root_sb, parent, seg, g_next_dyn_ino++, S_IFDIR | 0755);
+        if (!d) {
+            ino_t ino = vfs_alloc_ino();
+            d = create_dentry(root_sb, parent, seg, ino, S_IFDIR | 0755);
+            if (!d) return NULL;
+            /* create_dentry 并发命中已有项时返回的是 d_lookup 的 +1，也要归还。 */
+            if (!d->d_inode || d->d_inode->i_ino != ino) existed = 1;
+        }
         if (!d) return NULL;
+        if (d->d_inode && (vfs_path_is_system(seg) ||
+            (parent->d_inode && parent->d_inode->i_protected)))
+            d->d_inode->i_protected = 1;
         if (existed) dput(d);                      /* 归还 d_lookup 的 +1, 树那份仍在 */
         parent = d;
         seg = sl + 1;
@@ -2151,20 +2313,31 @@ static int vfs_register_entry(const char *relpath, const void *data, uint32_t le
     int existed = 0;
 
     if (!parent) return 0;
+    if (!parent->d_inode || !S_ISDIR(parent->d_inode->i_mode)) return 0;
     {
         struct qstr q = { leaf, (uint32_t)strlen(leaf), hash_string(leaf) };
         d = d_lookup(parent, &q);
         existed = (d != NULL);
     }
     if (!d) {
-        d = create_dentry(root_sb, parent, leaf, g_next_dyn_ino++,
+        ino_t ino = vfs_alloc_ino();
+        d = create_dentry(root_sb, parent, leaf, ino,
                           is_dir ? (S_IFDIR | 0755) : (S_IFREG | 0644));
+        if (d && (!d->d_inode || d->d_inode->i_ino != ino)) existed = 1;
     }
     if (!d || !d->d_inode) { if (d) dput(d); return 0; }
+    if (vfs_path_is_system(relpath) ||
+        (parent->d_inode && parent->d_inode->i_protected))
+        d->d_inode->i_protected = 1;
 
-    if (!is_dir) {
+    if (is_dir) {
+        if (existed && !S_ISDIR(d->d_inode->i_mode)) { dput(d); return 0; }
+    } else {
         struct inode *in = d->d_inode;
-        void *dst = (void *)(uintptr_t)data;
+        /* 目录项不能按文件数据覆盖：会把目录 inode 改成普通文件而子项仍在，
+           子树从此失去目录语义。 */
+        if (S_ISDIR(in->i_mode)) { if (existed) dput(d); return 0; }
+        void *dst = (data && len > 0) ? (void *)(uintptr_t)data : NULL;
         struct vfs_borrow *tok = NULL;
         if (data_own == VFS_DATA_OWNED && data && len > 0) {
             void *cp = kmalloc((size_t)len, GFP_KERNEL);
@@ -2187,11 +2360,15 @@ static int vfs_register_entry(const char *relpath, const void *data, uint32_t le
             }
         }
         /* 覆盖已有条目时先按旧状态归还旧数据。 */
-        if (existed && in->i_data) {
-            if (in->i_data_own == VFS_DATA_OWNED) kfree(in->i_data);
-            else if (in->i_data_own == VFS_DATA_SHARED && in->i_borrow)
-                vfs_data_release(in->i_borrow);
+        if (existed) {
+            if (in->i_data) {
+                if (in->i_data_own == VFS_DATA_OWNED) kfree(in->i_data);
+                else if (in->i_data_own == VFS_DATA_SHARED && in->i_borrow)
+                    vfs_data_release(in->i_borrow);
+            }
+            if (in->i_link) { kfree(in->i_link); in->i_link = NULL; in->i_link_cap = 0; }
         }
+        in->i_mode = (umode_t)(S_IFREG | (in->i_mode & 07777));
         in->i_data = dst;
         in->i_data_cap = len;
         in->i_size = len;
@@ -2213,7 +2390,7 @@ static int vfs_iso_revive(const char *path) {
     while (*p == '/') p++;
     for (int i = 0; i < g_iso_count; i++) {
         if (strcmp(g_iso_files[i].path, p) != 0) continue;
-        if (!g_iso_files[i].data || g_iso_files[i].len == 0) return 0;
+        if (!g_iso_files[i].data) return 0;
         return vfs_register_entry(g_iso_files[i].path, g_iso_files[i].data,
                                   g_iso_files[i].len, 0, VFS_DATA_SHARED) ? 0 : -1;
     }
@@ -2229,7 +2406,7 @@ static struct dentry *vfs_iso_materialize(const char *path) {
     const struct vfs_iso_file *e = NULL;
     for (int i = 0; i < g_iso_count; i++)
         if (strcmp(g_iso_files[i].path, p) == 0) { e = &g_iso_files[i]; break; }
-    if (!e || !e->data || e->len == 0) return NULL;
+    if (!e || !e->data) return NULL;
 
     char leaf[192];
     struct dentry *parent = root_dentry;
@@ -2238,17 +2415,22 @@ static struct dentry *vfs_iso_materialize(const char *path) {
     struct dentry *d = d_lookup(parent, &q);
     int created = 0;
     if (!d) {
-        d = create_dentry(root_sb, parent, leaf, g_next_dyn_ino++, S_IFREG | 0644);
-        created = 1;
+        ino_t ino = vfs_alloc_ino();
+        d = create_dentry(root_sb, parent, leaf, ino, S_IFREG | 0644);
+        if (d && d->d_inode && d->d_inode->i_ino == ino) created = 1;
     }
     if (!d || !d->d_inode) { if (d) dput(d); return NULL; }
     struct inode *in = d->d_inode;
+    if (vfs_path_is_system(e->path) ||
+        (parent->d_inode && parent->d_inode->i_protected))
+        in->i_protected = 1;
     if (in->i_data && in->i_data_own == VFS_DATA_OWNED) kfree(in->i_data);
     else if (in->i_data_own == VFS_DATA_SHARED && in->i_borrow)
         vfs_data_release(in->i_borrow);
     {
-        void *tok = vfs_data_acquire(e->data, e->len);
-        in->i_data = (void *)e->data;
+        void *tok = e->len ? vfs_data_acquire(e->data, e->len) : NULL;
+        in->i_mode = (umode_t)(S_IFREG | (in->i_mode & 07777));
+        in->i_data = e->len ? (void *)e->data : NULL;
         in->i_data_cap = e->len;
         in->i_size = e->len;
         in->i_data_own = VFS_DATA_SHARED;
@@ -2424,7 +2606,7 @@ static struct file_operations devfs_file_ops = {
 
 // 创建设备文件
 int devfs_create_device(const char *name, int major, int minor, int type) {
-    if (!devfs_root) return -1;
+    if (!devfs_root || !name || !*name) return -1;
     
     struct inode *inode = kcalloc(1, sizeof(struct inode), GFP_KERNEL);
     if (!inode) return -1;
@@ -2435,6 +2617,8 @@ int devfs_create_device(const char *name, int major, int minor, int type) {
     inode->i_mode = (type == 0 ? S_IFCHR : S_IFBLK) | 0666;
     inode->i_rdev = (major << 8) | minor;
     inode->i_nlink = 1;
+    inode->i_sb = &devfs_sb;
+    inode->i_data_own = VFS_DATA_OWNED;
     atomic_init(&inode->i_count, 1);
     INIT_LIST_HEAD(&inode->i_hash);    /* iput 的 list_del 需要自链 */
     /* i_dentry 必须 INIT：list_add 会读 head->next，NULL 写入会破坏低内存。 */
@@ -2467,12 +2651,15 @@ int devfs_create_device(const char *name, int major, int minor, int type) {
     INIT_LIST_HEAD(&dentry->d_subdirs);
     INIT_LIST_HEAD(&dentry->d_alias);
     INIT_LIST_HEAD(&dentry->d_child);
+    /* 与 d_lookup/create_dentry/dput 的链表操作同锁互斥。 */
+    vfs_meta_enter();
     list_add(&dentry->d_alias, &inode->i_dentry);
     list_add_tail(&dentry->d_child, &devfs_root->d_subdirs);
     /* 父子 ino 必须与 d_lookup 的算法一致：devfs 根已有 inode，子项不能按 pino=0 入桶。 */
     list_add(&dentry->d_hash,
              &dentry_hashtable[hash_dentry(
                  devfs_root->d_inode ? (uint32_t)devfs_root->d_inode->i_ino : 0, name)]);
+    vfs_meta_leave();
     
     return 0;
 }
@@ -2513,8 +2700,15 @@ int devfs_init(void) {
             ri->i_size = BLOCK_SIZE;
             ri->i_sb = &devfs_sb;
             ri->i_op = &devfs_inode_ops;
+            ri->i_data_own = VFS_DATA_OWNED;
+            atomic_init(&ri->i_count, 1);
+            INIT_LIST_HEAD(&ri->i_hash);
+            INIT_LIST_HEAD(&ri->i_sb_list);
+            INIT_LIST_HEAD(&ri->i_lru);
             INIT_LIST_HEAD(&ri->i_dentry);
+            vfs_meta_enter();
             list_add(&devfs_root->d_alias, &ri->i_dentry);
+            vfs_meta_leave();
             devfs_root->d_inode = ri;
         }
     }
@@ -2533,6 +2727,7 @@ int devfs_init(void) {
     /* 挂到主 VFS 根：父指针/d_child/d_hash 三个链表都要改，
        否则 ls 能遍历看到、lookup 却按哈希找不到。 */
     if (root_dentry && root_dentry->d_inode && devfs_root->d_inode) {
+        vfs_meta_enter();
         INIT_LIST_HEAD(&devfs_root->d_child);
         INIT_LIST_HEAD(&devfs_root->d_hash);
         devfs_root->d_parent = root_dentry;
@@ -2540,6 +2735,7 @@ int devfs_init(void) {
         list_add(&devfs_root->d_hash,
                  &dentry_hashtable[hash_dentry(root_dentry->d_inode->i_ino,
                                                devfs_root->d_name.name)]);
+        vfs_meta_leave();
         printk("devfs: 已挂载到 /%s\n", devfs_root->d_name.name);
     }
 
@@ -2729,6 +2925,7 @@ int sys_open(const char *path, int flags, int mode) {
         /* O_CREAT 落地：复用 sys_create_file（已含父目录解析与建 dentry/inode），
            再查一次拿 +1 引用。 */
         int cr = sys_create_file(path);
+        if (cr == -13 || cr == -20) return cr;        /* 权限/非目录父组件如实上报 */
         if (cr == 0 || cr == -2) dentry = lookup_path(root_dentry, path);
         if (!dentry) return -2;                       /* ENOENT：父目录不存在 */
         if (cr == -2 && (flags & O_EXCL)) {   /* 已存在 + 独占创建 */
@@ -2738,12 +2935,25 @@ int sys_open(const char *path, int flags, int mode) {
     }
     if (!dentry || !dentry->d_inode) { if (dentry) dput(dentry); return -2; }
 
+    /* 系统应用/目录只读保护：写打开(含截断/追加/创建)仅允许 FULL 可信任务。
+       与路径前缀和 inode 标记双重判定，防止经符号链接或 ".." 绕过。 */
+    if ((flags & (O_WRONLY | O_RDWR | O_TRUNC | O_APPEND | O_CREAT)) &&
+        (dentry->d_inode->i_protected || vfs_path_is_system(path)) &&
+        !vfs_task_trusted()) {
+        TaskTCB *cur = sched_current_task();
+        sec_cap_audit(sched_current_tid(), AURA_CAP_FULL,
+                      cur ? sec_task_caps(cur) : 0);
+        dput(dentry);
+        return -13;                           /* EACCES */
+    }
+
     /* O_DIRECTORY / 目录写打开: 与 Linux 一致的拒绝方式 */
     if ((flags & O_DIRECTORY) && !S_ISDIR(dentry->d_inode->i_mode)) {
         dput(dentry); return -20;             /* ENOTDIR */
     }
     if (S_ISDIR(dentry->d_inode->i_mode) &&
-        ((flags & O_RDWR) || (flags & O_WRONLY))) {
+        ((flags & O_RDWR) || (flags & O_WRONLY) || (flags & O_TRUNC) ||
+         (flags & O_APPEND))) {
         dput(dentry); return -21;             /* EISDIR */
     }
 
@@ -2771,8 +2981,8 @@ int sys_open(const char *path, int flags, int mode) {
     t->files[fd].f_mode = mode;
     atomic_store(&t->files[fd].f_count, 1);   /* 引用计数从 1 起（close 归零才释放） */
     /* 必须真正实现 O_TRUNC / O_APPEND，否则 `>` 与 `>>` 等价，
-       表现为静默数据丢失。 */
-    if (flags & O_TRUNC) dentry->d_inode->i_size = 0;
+       表现为静默数据丢失。截断放到 open() 成功之后：原实现在 open 前
+       清 i_size，打开失败时文件内容已被不可逆截断。 */
 
     if (dentry->d_inode->i_fop && dentry->d_inode->i_fop->open) {
         int rc = dentry->d_inode->i_fop->open(dentry->d_inode, &t->files[fd]);
@@ -2788,6 +2998,7 @@ int sys_open(const char *path, int flags, int mode) {
             return rc;
         }
     }
+    if (flags & O_TRUNC) dentry->d_inode->i_size = 0;
 
     /* O_APPEND 的起始位置必须在 open() 之后设置：open 会把 f_pos 归 0，
        提前设置会让追加变回覆盖写。 */
@@ -2883,7 +3094,10 @@ int sys_fsync(int fd) {
     if (!S_ISREG(ino->i_mode)) return -95;       /* 目录/设备不做文件回写 */
     struct dentry *d = file->f_path.dentry;
     if (!d) return -9;
-    if ((uint64_t)ino->i_size > 0xFFFFFFFFULL) return -27;   /* EFBIG */
+    if (ino->i_size < 0 || (uint64_t)ino->i_size > 0xFFFFFFFFULL) return -27;   /* EFBIG */
+    /* 逻辑长度不得超过实际缓冲，否则 disk_write_file 会越界读内核堆。 */
+    if ((uint64_t)ino->i_size > (uint64_t)ino->i_data_cap) return -5;           /* EIO */
+    if (ino->i_size > 0 && !ino->i_data) return -5;
     extern int disk_write_file(const char *path, const void *data, uint32_t size);
     for (int i = 0; i < VFS_MOUNT_MAX; i++) {
         struct vfs_mount_rec *rec = &g_vmounts[i];
@@ -2935,6 +3149,7 @@ ssize_t sys_write(int fd, const void *buf, size_t count) {
     if (!t) return -9;
     struct file *file = &t->files[fd];
     if (!file->f_inode) return -9;
+    if (file->f_inode->i_protected && !vfs_task_trusted()) return -13;
 
     if (file->f_inode->i_fop && file->f_inode->i_fop->write) {
         ssize_t r = file->f_inode->i_fop->write(file, buf, count, &file->f_pos);

@@ -19,8 +19,8 @@
 
 extern int fbcon_get_fb_info(uint32_t *w, uint32_t *h, uint32_t *pitch, uint32_t **virt);
 extern int 驱动_自注册(const char *, int (*)(void), uint32_t, uint32_t, int);
-extern void printk_impl(const char *, ...);
-extern void *kmalloc(size_t, int);
+extern int printk_impl(const char *, ...);
+extern void *kmalloc(size_t, uint64_t);
 extern void kfree(void *);
 extern int pci_device_total(void);
 extern struct pci_device *pci_device_at(int);

@@ -543,15 +543,16 @@ static inline void mutex_init(struct mutex *m) {
 
 static inline void mutex_lock(struct mutex *m) {
     uint32_t tid = sched_current_tid();
-    while (atomic_exchange(&m->locked, 1)) {
-        sched_yield();
+    /* test-and-test-and-set：先观察再 RMW，避免争用时空转原子写弹缓存 */
+    while (atomic_exchange_explicit(&m->locked, 1, memory_order_acquire)) {
+        while (atomic_load_explicit(&m->locked, memory_order_relaxed)) sched_yield();
     }
     m->owner_tid = tid;
 }
 
 static inline void mutex_unlock(struct mutex *m) {
     m->owner_tid = 0;
-    atomic_store(&m->locked, 0);
+    atomic_store_explicit(&m->locked, 0, memory_order_release);
 }
 
 // 信号量
@@ -566,14 +567,19 @@ static inline void sema_init(struct semaphore *s, int count) {
 }
 
 static inline void down(struct semaphore *s) {
-    while (atomic_fetch_sub(&s->count, 1) <= 0) {
-        atomic_fetch_add(&s->count, 1);
+    /* CAS 扣减：原实现先 fetch_sub 再回加，失败路径会短暂把计数写成负数，
+       与其他等待者/up 交错时状态不直观；CAS 只在确实有额度时扣减。 */
+    for (;;) {
+        int 现 = atomic_load_explicit(&s->count, memory_order_relaxed);
+        if (现 > 0 && atomic_compare_exchange_weak_explicit(&s->count, &现, 现 - 1,
+                memory_order_acquire, memory_order_relaxed))
+            return;
         sched_yield();
     }
 }
 
 static inline void up(struct semaphore *s) {
-    atomic_fetch_add(&s->count, 1);
+    atomic_fetch_add_explicit(&s->count, 1, memory_order_release);
 }
 
 // ==================== 时间相关 ====================

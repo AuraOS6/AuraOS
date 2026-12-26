@@ -183,7 +183,7 @@ struct pci_device {
     uint8_t  revision, prog_if, subclass, class_code;
     uint8_t  cache_line_size, latency_timer, header_type, bist;
     uint32_t bar[6];
-    uint8_t  bus, slot, func;
+    uint8_t  bus, slot, func, irq;
 };
 extern int pci_get_device_count(void);
 extern struct pci_device *pci_get_device(int index);
@@ -312,6 +312,7 @@ static void fbcon_update_metrics(void);   /* 缩放 → 字符格/边框几何�
 static void fbcon_force_cursor_show_unlocked(void);  /* 整屏重绘后补光标 */
 int fbcon_is_initialized(void);
 extern uint64_t 平台_取微秒(void);   /* 真实时间源，用于光标闪烁 */
+extern uint64_t 平台_取微秒_快速(void);   /* 同核 TSC 快速时基（光标 tick 仅 BSP 调用） */
 extern int terminal_execute_cmd(const char *line);  /* 顶栏菜单点击执行命令 */
 extern void mouse_set_callback(void (*callback)(int16_t dx, int16_t dy, uint8_t buttons));
 extern void mouse_get_position(int16_t *x, int16_t *y);
@@ -320,7 +321,7 @@ extern uint32_t sched_ready_count(void);
 extern uint32_t sched_cpu_count(void);
 extern uint64_t mem_get_total_bytes(void); /* 顶栏右栏 内存占用率 */
 extern uint64_t mem_get_free_bytes(void);
-extern int snprintf(char *buf, uint64_t sz, const char *fmt, ...);
+extern int snprintf(char *buf, size_t sz, const char *fmt, ...);
 
 /* Aura终端tty外壳装饰解耦——不再硬编码链接 终端模块/Aura终端tty外壳.c(已迁用户态 .aua)。
    改为可空函数指针钩子, 由用户态终端模块在加载时经 fbcon_register_shell_hooks 注册。
@@ -1509,7 +1510,7 @@ static inline void fb_sb_note_cell(uint32_t color)
    一次分配"颜色表 + 列计数表"; 失败时不启用, 重绘保持行级颜色(原行为)。 */
 int fbcon_scrollback_color_init(void)
 {
-    extern void *kmalloc(unsigned long size, unsigned int flags);
+    extern void *kmalloc(size_t size, uint64_t flags);
     unsigned long cells = (unsigned long)SB_MAX * SB_COLS;
     unsigned long bytes = cells * sizeof(uint32_t) + (unsigned long)SB_MAX * sizeof(int);
     uint8_t *p;
@@ -1836,7 +1837,9 @@ void fbcon_cursor_tick(void)
     if (!fb_info.initialized || g_fbcon_suspended)
         return;
     fb_lock_irqsave(&flags);
-    now = 平台_取微秒();
+    /* 光标 tick 只在 BSP 时钟中断里调用：用本核 TSC 快速时基替代 HPET MMIO 读，
+       避免每 100ms 一次 VM-exit。首调会重建基准，相对计时语义不变。 */
+    now = 平台_取微秒_快速();
     /* 用真实时间周期翻转，避免依赖中断计数器频率。
        首次启动时 last_toggle_us 为 0，以第一次调用时间为基准。 */
     if (g_cursor_last_toggle_us == 0)
@@ -1864,7 +1867,17 @@ void fbcon_cursor_tick(void)
     /* 顶栏右栏状态刷新：每 tick 调用，内部以 RTC 秒值/占用率变化去重，
        只有真正变化才重绘对应段(不整栏重绘)。不依赖外部计时器，
        只要时钟中断持续触发(100Hz)，秒就会随 RTC 跳动而自动刷新。 */
-    fbcon_refresh_status();
+    /* 顶栏右栏状态刷新：原每 100ms 调一次用户态钩子（读 RTC/占用率）。
+       状态栏按秒变化，250ms 采样已足够；且 time_get_now 内部也有 200ms 缓存。
+       光标翻转判定仍按每次调用(100ms)检查，不受影响。 */
+    {
+        static uint64_t s_last_status_us = 0;
+        if (s_last_status_us == 0 || now < s_last_status_us ||
+            now - s_last_status_us >= 250000ULL) {
+            s_last_status_us = now;
+            fbcon_refresh_status();
+        }
+    }
     fb_unlock_irqrestore(flags);
 
     /* 执行顶栏菜单点击触发的命令(锁外, 避免重入死锁)。
@@ -2740,16 +2753,23 @@ bool gpu_set_pixel(uint32_t x, uint32_t y, uint32_t color) {
 }
 
 bool gpu_fill_rect(uint32_t x, uint32_t y, uint32_t w, uint32_t h, uint32_t color) {
-    if (!fb_info.initialized || fb_info.bpp != 32) return false;
+    if (!fb_info.initialized || !fb_info.pitch || fb_info.bpp != 32) return false;
     if (w == 0 || h == 0) return true;
     /* 64 位算末端，避免 x+w / y+h 在 uint32 上回绕成 0 导致"整段不画" */
     uint64_t xe = (uint64_t)x + w;
     uint64_t ye = (uint64_t)y + h;
+    if (x >= fb_info.width || y >= fb_info.height) return true;
     if (xe > fb_info.width)  xe = fb_info.width;
     if (ye > fb_info.height) ye = fb_info.height;
-    for (uint32_t py = y; py < (uint32_t)ye; py++)
-        for (uint32_t px = x; px < (uint32_t)xe; px++)
-            (void)gpu_set_pixel(px, py, color);
+    /* 【整行直写】原实现逐像素调 gpu_set_pixel（每像素一次函数调用+边界检查+
+       乘法算行地址）：整屏清屏 1920x1080 就是 200 万次调用开销。改为逐行定位
+       行首后顺序写，与 gpu_set_pixel 写入的像素语义完全一致。 */
+    uint8_t *base = (uint8_t *)fb_info.virt_addr;
+    uint32_t x1 = (uint32_t)xe;
+    for (uint32_t py = y; py < (uint32_t)ye; py++) {
+        uint32_t *row = (uint32_t *)(base + (uint64_t)py * fb_info.pitch);
+        for (uint32_t px = x; px < x1; px++) row[px] = color;
+    }
     return true;
 }
 

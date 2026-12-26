@@ -151,8 +151,8 @@ struct irq_desc {
     uint32_t            trigger;        // 触发类型（IRQ_TYPE_*，0=未指定）
     uint32_t            depth;          // 禁用深度
     uint32_t            wake_depth;     // 唤醒深度
-    uint32_t            irq_count;      // 中断计数
-    uint32_t            irqs_unhandled; // 未处理计数
+    atomic_uint         irq_count;      // 中断计数
+    atomic_uint         irqs_unhandled; // 未处理计数
     spinlock_t          lock;           // 锁
     atomic_flag         threads_active; // 线程活跃标志
     
@@ -202,18 +202,62 @@ struct irq_cpu_state {
 } __attribute__((aligned(64)));  /* sizeof 取整到 64 ⇒ 一核一缓存行 */
 static struct irq_cpu_state g_irq_cpu[IRQ_CPU_SLOTS];
 
-/* 本核槽索引。rdmsr 只在 enter/exit 各调一次，不是热路径。 */
-static inline unsigned int irq_cpu_slot(void) {
+extern uint32_t 平台_当前核(void);
+
+/* 【中断热路径缓存】原实现每次中断都读 IA32_APIC_BASE(rdmsr 在虚拟机里是
+   VM-exit)：aura_lapic_eoi 一次、irq_cpu_slot 再一次，1000Hz 下每秒 2000+
+   次退出。APIC 使能后模式(xAPIC/x2APIC)与基址不再变化，首次读到使能态即缓存；
+   未使能(bit11=0)时不缓存，保持原回退语义。 */
+static volatile int      g_apic_cache_ok = 0;
+static volatile int      g_apic_cache_x2 = 0;
+static volatile uint32_t g_apic_cache_base = 0;
+static inline int irq_apic_cached(int *x2, uint32_t *base) {
+    if (g_apic_cache_ok) {
+        *x2 = g_apic_cache_x2;
+        *base = g_apic_cache_base;
+        return 1;
+    }
     uint32_t lo, hi;
-    __asm__ __volatile__("rdmsr" : "=a"(lo), "=d"(hi) : "c"(0x1Bu));  /* IA32_APIC_BASE */
-    /* 【稳定性】判据必须是"APIC 全局使能位(bit11)已置且基址非零":
-       原来只判 lo==0, 在"APIC 已使能但未映射/走 x2APIC"的真机上判据不成立,
-       会去读 0xFEE0_0020 → 未映射页错误, 且此函数在中断路径里, 直接三重故障。
-       与 irq_lapic_eoi 使用同一判据。 */
-    if ((lo & 0x800u) == 0 || (lo & 0xFFFFF000u) == 0) return 0;
-    volatile uint32_t *id_reg = (volatile uint32_t *)(uintptr_t)((lo & 0xFFFFF000u) + 0x20u);
-    uint32_t id = (*id_reg >> 24) & 0xFFu;
-    return id < IRQ_CPU_SLOTS ? id : 0;
+    __asm__ __volatile__("rdmsr" : "=a"(lo), "=d"(hi) : "c"(0x1Bu));
+    if ((lo & 0x800u) == 0) return 0;      /* APIC 未使能：不缓存 */
+    int is_x2 = (lo & 0x400u) != 0;
+    uint32_t b = lo & 0xFFFFF000u;
+    if (!is_x2 && b == 0) return 0;
+    g_apic_cache_x2 = is_x2;
+    g_apic_cache_base = b;
+    g_apic_cache_ok = 1;
+    *x2 = is_x2;
+    *base = b;
+    return 1;
+}
+
+/* 本核槽索引。缓存每逻辑核结果后热路径只剩一次 TSC_AUX 读取 + 数组查表，
+   不再每次中断 rdmsr / 读 LAPIC MMIO。 */
+#define IRQ_SLOT_CPU_MAX 64
+static uint8_t          g_irq_slot_by_cpu[IRQ_SLOT_CPU_MAX];
+static volatile uint8_t g_irq_slot_ready[IRQ_SLOT_CPU_MAX];
+static inline unsigned int irq_cpu_slot(void) {
+    uint32_t cpu = 平台_当前核();
+    if (cpu < IRQ_SLOT_CPU_MAX && g_irq_slot_ready[cpu])
+        return g_irq_slot_by_cpu[cpu];
+    int x2 = 0;
+    uint32_t base = 0;
+    if (!irq_apic_cached(&x2, &base)) return 0;
+    uint32_t id;
+    if (x2) {                          /* x2APIC 使能: MMIO 窗口不响应, 读 MSR 0x802 */
+        uint32_t idlo = 0, idhi = 0;
+        __asm__ __volatile__("rdmsr" : "=a"(idlo), "=d"(idhi) : "c"(0x802u));
+        id = idlo;
+    } else {
+        volatile uint32_t *id_reg = (volatile uint32_t *)(uintptr_t)(base + 0x20u);
+        id = (*id_reg >> 24) & 0xFFu;
+    }
+    unsigned int slot = id < IRQ_CPU_SLOTS ? id : 0u;
+    if (cpu < IRQ_SLOT_CPU_MAX) {
+        g_irq_slot_by_cpu[cpu] = (uint8_t)slot;
+        g_irq_slot_ready[cpu] = 1;
+    }
+    return slot;
 }
 
 // Tasklet
@@ -221,9 +265,9 @@ static struct tasklet_struct *tasklet_vec = NULL;
 static struct tasklet_struct *tasklet_hi_vec = NULL;
 static spinlock_t tasklet_lock;
 
-// [适配Aura调度引擎] 中断等待表
+// [适配Aura调度引擎] 中断等待表（tid 原子读写，防等待/唤醒跨核竞争）
 static struct {
-    uint32_t tid;
+    atomic_uint tid;
     atomic_bool waiting;
     atomic_bool completed;
 } irq_wait_table[NR_IRQS];
@@ -272,14 +316,21 @@ static void default_irq_unmask(struct irq_data *data) {
 static void pic_send_eoi(unsigned int irq);      /* 前向声明 */
 
 /* 早应答：进入 handler 前发 LAPIC EOI。长跳会抛弃 ISR 栈帧，尾部 EOI 不执行；
-   结束时不得重复 EOI，否则会清掉嵌套中断的 in-service 位。 */
-static void irq_lapic_eoi(void) {
-    uint32_t lo, hi;
-    __asm__ __volatile__("rdmsr" : "=a"(lo), "=d"(hi) : "c"(0x1Bu));  /* IA32_APIC_BASE */
-    if (!(lo & 0x800u)) return;  /* bit11=APIC 全局使能；未使能时基址不可信，禁止写 */
-    volatile uint32_t *lapic_eoi = (volatile uint32_t *)(uintptr_t)((lo & 0xFFFFF000u) + 0xB0u);
+   结束时不得重复 EOI，否则会清掉嵌套中断的 in-service 位。
+   xAPIC 写 MMIO 窗口 0xB0；x2APIC 写 MSR 0x80B（MMIO 不响应）。 */
+void aura_lapic_eoi(void) {
+    int x2 = 0;
+    uint32_t base = 0;
+    if (!irq_apic_cached(&x2, &base)) return;   /* APIC 未使能/基址不可信: 禁止写 */
+    if (x2) {
+        uint32_t zero = 0;
+        __asm__ __volatile__("wrmsr" : : "a"(zero), "d"(zero), "c"(0x80Bu));
+        return;
+    }
+    volatile uint32_t *lapic_eoi = (volatile uint32_t *)(uintptr_t)(base + 0xB0u);
     *lapic_eoi = 0;
 }
+static void irq_lapic_eoi(void) { aura_lapic_eoi(); }
 static void default_irq_eoi(struct irq_data *data) { (void)data; }  /* 已由入口统一早应答 */
 static void pic_irq_ack(struct irq_data *data) {
     /* 仅应答 IRQ0-15；对 LAPIC 向量写 8259 会误清 in-service 位。 */
@@ -313,6 +364,8 @@ static void init_irq_desc(struct irq_desc *desc, int irq) {
     desc->depth = 1;  // 默认禁用
     spin_lock_init(&desc->lock);
     atomic_init(&desc->handled_count, 0);
+    atomic_init(&desc->irq_count, 0);
+    atomic_init(&desc->irqs_unhandled, 0);
     atomic_init(&desc->bh_pending, false);
     desc->bh_tid = 0;
 }
@@ -519,7 +572,7 @@ int wait_for_irq(unsigned int irq, uint32_t timeout_ms) {
        若先置 waiting 再清 completed, 中断恰落在这两行之间(另一核置 completed=true),
        会被下一行清掉 → 已到达的事件被当成未到达, 白等整超时并返回 -ETIMEDOUT。 */
     atomic_store(&irq_wait_table[irq].completed, false);
-    irq_wait_table[irq].tid = tid;
+    atomic_store(&irq_wait_table[irq].tid, tid);
     atomic_store(&irq_wait_table[irq].waiting, true);
     
     /* 必须持 desc->lock 遍历：free_irq 在锁内摘链 kfree，无锁遍历会 UAF。 */
@@ -537,15 +590,23 @@ int wait_for_irq(unsigned int irq, uint32_t timeout_ms) {
     
     // 按真实毫秒睡眠；勿用 tick 数（旧实现会放大 10 倍）
     /* 登记与入睡之间可能已到达：先复查 completed，避免白等整超时。 */
-    if (!atomic_load(&irq_wait_table[irq].completed))
-        sched_sleep_ms(timeout_ms ? timeout_ms : 1);
+    /* 分 1ms 切片轮询：中断若落在"复查之后、真正睡下之前"，sched_wake 会因任务
+       仍在运行被打空，单次长睡会白等整段超时。切片把窗口压到 1ms，
+       同时保留总超时语义（按毫秒切片计数，不依赖时间源是否就绪）。 */
+    if (!atomic_load(&irq_wait_table[irq].completed)) {
+        uint32_t 总切片 = timeout_ms ? timeout_ms : 1;
+        for (uint32_t 切片数 = 0; 切片数 < 总切片; 切片数++) {
+            if (atomic_load(&irq_wait_table[irq].completed)) break;
+            sched_sleep_ms(1);
+        }
+    }
     
     // 读取完成标志
     bool completed = atomic_load(&irq_wait_table[irq].completed);
     
     // 清理等待
     atomic_store(&irq_wait_table[irq].waiting, false);
-    irq_wait_table[irq].tid = 0;
+    atomic_store(&irq_wait_table[irq].tid, 0);
 
     /* 超时也清 action->wait_tid；持锁与 free_irq 互斥。 */
     {
@@ -565,8 +626,9 @@ static void irq_wake_task(unsigned int irq) {
     if (irq >= NR_IRQS) return;
     
     if (atomic_load(&irq_wait_table[irq].waiting)) {
+        uint32_t tid = atomic_load(&irq_wait_table[irq].tid);
         atomic_store(&irq_wait_table[irq].completed, true);
-        sched_wake(irq_wait_table[irq].tid);
+        if (tid) sched_wake(tid);
     }
 }
 
@@ -625,7 +687,12 @@ static void handle_irq_event(struct irq_desc *desc) {
 void irq_abandon_ctx(void) {
     struct irq_cpu_state *st = &g_irq_cpu[irq_cpu_slot()];
     int v = atomic_exchange(&st->serving, 0);
-    if (v == 0) return;                        /* 不在中断上下文: 无需收口 */
+    if (v == 0) {
+        /* 长跳抛弃的可能是嵌套中断帧，嵌套计数一并归零，防 in_irq 永久为真 */
+        if (atomic_load(&st->nested) != 0)
+            atomic_store(&st->nested, 0);
+        return;
+    }
     struct irq_desc *desc = irq_to_desc((unsigned int)(v - 1));
     if (desc) {
         atomic_fetch_and(&desc->status, ~(uint32_t)IRQ_STATUS_RUNNING);
@@ -635,10 +702,11 @@ void irq_abandon_ctx(void) {
             desc->irq_data.chip && desc->irq_data.chip->irq_unmask)
             desc->irq_data.chip->irq_unmask(&desc->irq_data);
     }
-    atomic_fetch_sub(&st->nested, 1);
+    /* 嵌套中断帧全被抛弃：直接归零，不再减一（否则残留计数使 in_irq 恒真） */
+    atomic_store(&st->nested, 0);
 }
 
-// 顶层中断处理入口
+/* 顶层中断处理入口 */
 void handle_irq(unsigned int irq) {
     struct irq_desc *desc = irq_to_desc(irq);
     
@@ -648,36 +716,43 @@ void handle_irq(unsigned int irq) {
     /* 槽只取一次（rdmsr 读 LAPIC ID 不便宜）。 */
     struct irq_cpu_state *st = &g_irq_cpu[irq_cpu_slot()];
     struct irq_chip *chip = desc->irq_data.chip;
+    int level = (desc->trigger & IRQ_TYPE_LEVEL_MASK) != 0;
 
     /* 【稳定性】正处于 disable 状态的向量仍会到达(电平线尤其如此): 原实现照样
        执行 handler, 等于 disable_irq 语义失效; 且空桩 chip 不撤线, EOI 后线仍有效
-       → 反复重投形成中断风暴。这里只应答+EOI, 不跑 handler。 */
-    if (desc->status & IRQ_STATUS_DISABLED) {
-        desc->irqs_unhandled++;
+       → 反复重投形成中断风暴。这里只应答+EOI, 不跑 handler；电平线先补 mask。 */
+    if (atomic_load(&desc->status) & IRQ_STATUS_DISABLED) {
+        atomic_fetch_add(&desc->irqs_unhandled, 1);
+        if (level && chip && chip->irq_mask)
+            chip->irq_mask(&desc->irq_data);
         if (chip && chip->irq_ack)
             chip->irq_ack(&desc->irq_data);
         irq_lapic_eoi();
         return;
     }
 
-    /* 无 handler 也必须 ack/EOI，否则该向量永久静默。 */
+    /* 无 handler 也必须 ack/EOI，否则该向量永久静默；电平线先 mask 防重投风暴。 */
     if (!desc->action) {
-        desc->irqs_unhandled++;
+        atomic_fetch_add(&desc->irqs_unhandled, 1);
+        if (level && chip && chip->irq_mask)
+            chip->irq_mask(&desc->irq_data);
         if (chip && chip->irq_ack)
             chip->irq_ack(&desc->irq_data);
         irq_lapic_eoi();
         return;
     }
 
-    /* 重入挡板：电平线在本核 handler 执行期间再次投递时丢弃本次。
-       源线仍有效时，handler 返回后（unmask/EOI 之后）会正常重投，不丢事件。 */
-    if (desc->status & IRQ_STATUS_RUNNING) {
-        desc->irqs_unhandled++;
+    /* 重入挡板改用原子取位，消除"检查-置位"跨核竞态：
+       同线已在处理时丢弃本次，避免两个核并发跑同一 handler 链。 */
+    uint32_t oldst = atomic_fetch_or(&desc->status, IRQ_STATUS_RUNNING);
+    if (oldst & IRQ_STATUS_RUNNING) {
+        atomic_fetch_add(&desc->irqs_unhandled, 1);
         if (chip && chip->irq_ack)
             chip->irq_ack(&desc->irq_data);
         irq_lapic_eoi();
         return;
     }
+    atomic_fetch_add(&desc->irq_count, 1);
     
     // 只计本核嵌套
     atomic_fetch_add(&st->nested, 1);
@@ -690,7 +765,6 @@ void handle_irq(unsigned int irq) {
     
     /* 早应答须在 handler 前：长跳抛弃栈帧，尾部 EOI 不执行。
        电平触发必须先 mask 再 EOI，否则 handler 执行期间线仍有效，会立即重投。 */
-    int level = (desc->trigger & IRQ_TYPE_LEVEL_MASK) != 0;
     if (level) {
         if (chip && chip->irq_mask_ack) {
             chip->irq_mask_ack(&desc->irq_data);
@@ -704,9 +778,6 @@ void handle_irq(unsigned int irq) {
     irq_lapic_eoi();
     
     // 执行 handler
-    /* 用原子位操作：本路径不持 desc->lock，普通读改写会覆盖 disable_irq
-       在锁内置的 DISABLED 位（表现为"已禁用仍派发"或计数永久偏移）。 */
-    atomic_fetch_or(&desc->status, IRQ_STATUS_RUNNING);
     handle_irq_event(desc);
     atomic_fetch_and(&desc->status, ~(uint32_t)IRQ_STATUS_RUNNING);
     
@@ -715,6 +786,44 @@ void handle_irq(unsigned int irq) {
         chip->irq_unmask(&desc->irq_data);
     
     // 撤登记、退嵌套；结束不重复 EOI（serving 写回进入前的值，见上）
+    atomic_store(&st->serving, prev_serving);
+    atomic_fetch_sub(&st->nested, 1);
+}
+
+/* 键鼠等无 irqaction 的保留向量入口：仍纳入统一状态机。
+   1) disable_irq(33/44) 可生效；2) nested/serving 计数正确（in_interrupt 可信）；
+   3) RUNNING 原子挡板防并发；4) irq_count/handled_count 可查询；5) 唤醒 wait_for_irq。 */
+void irq_dispatch_legacy(unsigned int irq, void (*fn)(void)) {
+    struct irq_desc *desc = irq_to_desc(irq);
+    if (!desc) {
+        if (fn) fn();
+        aura_lapic_eoi();
+        return;
+    }
+    struct irq_cpu_state *st = &g_irq_cpu[irq_cpu_slot()];
+    if (atomic_load(&desc->status) & IRQ_STATUS_DISABLED) {
+        atomic_fetch_add(&desc->irqs_unhandled, 1);
+        irq_lapic_eoi();
+        return;
+    }
+    if (!fn) {
+        irq_lapic_eoi();
+        return;
+    }
+    uint32_t oldst = atomic_fetch_or(&desc->status, IRQ_STATUS_RUNNING);
+    if (oldst & IRQ_STATUS_RUNNING) {
+        atomic_fetch_add(&desc->irqs_unhandled, 1);
+        irq_lapic_eoi();
+        return;
+    }
+    atomic_fetch_add(&desc->irq_count, 1);
+    atomic_fetch_add(&st->nested, 1);
+    int prev_serving = atomic_exchange(&st->serving, (int)irq + 1);
+    irq_lapic_eoi();
+    fn();
+    atomic_fetch_add(&desc->handled_count, 1);
+    irq_wake_task(irq);
+    atomic_fetch_and(&desc->status, ~(uint32_t)IRQ_STATUS_RUNNING);
     atomic_store(&st->serving, prev_serving);
     atomic_fetch_sub(&st->nested, 1);
 }
@@ -740,6 +849,9 @@ void raise_softirq(unsigned int nr) {
 /* 执行一轮待处理软中断。返回本轮实际执行的动作数。 */
 static unsigned int softirq_drain_once(void)
 {
+    /* 无挂起时免一次原子交换（tick 每拍都调用，避免无谓写共享缓存行）。 */
+    if (atomic_load_explicit(&softirq_pending, memory_order_relaxed) == 0)
+        return 0;
     uint32_t pending = atomic_exchange(&softirq_pending, 0);
     if (!pending) return 0;
     unsigned int ran = 0;
@@ -838,7 +950,7 @@ static void tasklet_action(struct softirq_action *a) {
            "已调度" 判定被吞，count>0 的重排也必然失败。 */
         clear_bit(TASKLET_STATE_SCHED, &t->state);
         if (atomic_load(&t->count) == 0) {
-            t->func(t->data);
+            if (t->func) t->func(t->data);
         } else {
             // count>0：留待 enable 后重排
             tasklet_schedule(t);
@@ -869,7 +981,7 @@ static void tasklet_hi_action(struct softirq_action *a) {
         /* 同 tasklet_action：先清位，否则本分支的重排被 state 位挡住。 */
         clear_bit(TASKLET_STATE_SCHED, &t->state);
         if (atomic_load(&t->count) == 0) {
-            t->func(t->data);
+            if (t->func) t->func(t->data);
         } else {
             tasklet_hi_schedule(t);  /* 保持高优先级队列，不回落到普通 vec */
         }
@@ -997,7 +1109,7 @@ void irq_init(void) {
     
     // 等待表
     for (i = 0; i < NR_IRQS; i++) {
-        irq_wait_table[i].tid = 0;
+        atomic_init(&irq_wait_table[i].tid, 0);
         atomic_init(&irq_wait_table[i].waiting, false);
         atomic_init(&irq_wait_table[i].completed, false);
     }

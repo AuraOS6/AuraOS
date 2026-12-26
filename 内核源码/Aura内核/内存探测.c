@@ -954,6 +954,8 @@ static struct {
 } g_highmem[HIGHMEM_MAX_REGIONS];
 static int g_highmem_region_count = 0;
 static uint64_t g_highmem_total_pages = 0;
+/* 高位池并发保护：分配/释放均在自旋锁 + 关中断内完成。 */
+static aura_spinlock_t g_hm_lock;
 
 /* 高位内存映射初始化：扫描 >4GB USABLE region，映射到高半区虚拟地址。 */
 void highmem_init(void) {
@@ -1032,13 +1034,15 @@ void highmem_init(void) {
 void *highmem_alloc_pages(unsigned int order) {
     /* 1ULL << order 在 order>=64 时是未定义行为（x86 上实际
        只取低 6 位 → 变成 1<<0，只锁一页却返回一个"按 order 大小"的块）。
-       这里显式拒绝越界 order。 */
-    if (order >= 64) return NULL;
+       这里显式拒绝越界 order；上限与 highmem_free_pages 一致（32）。 */
+    if (order >= 32) return NULL;
     uint64_t need = 1ULL << order;
-    for (int r = 0; r < g_highmem_region_count; r++) {
+    unsigned long flags = aura_spin_lock_irqsave(&g_hm_lock);
+    void *ret = NULL;
+    for (int r = 0; r < g_highmem_region_count && !ret; r++) {
         uint8_t *bm = g_highmem[r].bitmap;
         uint64_t n = g_highmem[r].pages;
-        if (!bm || n == 0) continue;
+        if (!bm || n == 0 || need > n) continue;
         uint64_t run = 0;
         /* 【修复】原循环写到 i<=n：i==n 恒被记为"空闲"，尾部连续空闲数
            多算 1 —— 尾部恰有 need-1 个空闲页时 run==need 成立，块尾越过
@@ -1047,16 +1051,20 @@ void *highmem_alloc_pages(unsigned int order) {
             bool busy = (bm[i / 8] & (1 << (i % 8)));
             if (!busy) { run++; }
             else { run = 0; }
-            if (run == need) {
-                uint64_t start = i + 1 - run;
+            if (run >= need) {
+                uint64_t start = i + 1 - need;
+                /* order>0 块首按 2^order 页对齐：释放端据此拒绝错位/半块释放 */
+                if (start & (need - 1)) continue;
                 for (uint64_t k = start; k < start + need; k++)
                     bm[k / 8] |= (uint8_t)(1 << (k % 8));
                 g_highmem[r].used_pages += need;
-                return (void *)(g_highmem[r].virt_base + start * PAGE_SIZE);
+                ret = (void *)(g_highmem[r].virt_base + start * PAGE_SIZE);
+                break;
             }
         }
     }
-    return NULL;
+    aura_spin_unlock_irqrestore(&g_hm_lock, flags);
+    return ret;
 }
 
 /* 高位分配：任意字节数（向上取整到页），返回高半区虚拟地址。 */
@@ -1068,8 +1076,8 @@ void *highmem_alloc(size_t bytes) {
     size_t pages = (bytes + PAGE_SIZE - 1) / PAGE_SIZE;
     if (pages == 0) pages = 1;
     /* 找满足 pages 的最小 2^order（保守用恰好覆盖的 2 的幂） */
-    while (order < 64 && (1ULL << order) < pages) order++;
-    if (order >= 64) return NULL;
+    while (order < 32 && (1ULL << order) < pages) order++;
+    if (order >= 32) return NULL;
     return highmem_alloc_pages(order);
 }
 
@@ -1094,26 +1102,33 @@ void *highmem_alloc(size_t bytes) {
  * ==========================================================================*/
 void highmem_free_pages(void *ptr, unsigned int order) {
     if (!ptr) return;
-    if (order >= 32) return;                       /* 防御：移位越界 */
+    if (order >= 32) return;                       /* 与分配端上限一致，移位不越界 */
     uint64_t v = (uint64_t)ptr;
     uint64_t need = 1ULL << order;
+    unsigned long flags = aura_spin_lock_irqsave(&g_hm_lock);
     for (int r = 0; r < g_highmem_region_count; r++) {
         uint64_t vb = g_highmem[r].virt_base;
         if (v >= vb && v < vb + g_highmem[r].pages * PAGE_SIZE) {
+            if ((v - vb) & (PAGE_SIZE - 1)) break;          /* 非页对齐：拒绝 */
             uint64_t idx = (v - vb) / PAGE_SIZE;
             uint8_t *bm = g_highmem[r].bitmap;
-            if (!bm) return;
-            /* 清 need 位（并夹到本 region 末尾，防越界写位图） */
-            for (uint64_t k = 0; k < need && (idx + k) < g_highmem[r].pages; k++) {
+            /* 块必须完整落在本 region 且按 2^order 对齐（与分配端一致），
+               并逐位确认全部已置位 —— 拒绝越界、错位、部分释放与重复释放。 */
+            if (!bm || (idx & (need - 1)) || idx + need > g_highmem[r].pages) break;
+            bool all_set = true;
+            for (uint64_t k = 0; k < need; k++)
+                if (!(bm[(idx + k) / 8] & (1u << ((idx + k) % 8)))) { all_set = false; break; }
+            if (!all_set) break;
+            for (uint64_t k = 0; k < need; k++) {
                 uint64_t i2 = idx + k;
-                if (bm[i2 / 8] & (1u << (i2 % 8))) {
-                    bm[i2 / 8] &= (uint8_t)~(1u << (i2 % 8));
-                    if (g_highmem[r].used_pages) g_highmem[r].used_pages--;
-                }
+                bm[i2 / 8] &= (uint8_t)~(1u << (i2 % 8));
             }
-            return;
+            if (g_highmem[r].used_pages >= need) g_highmem[r].used_pages -= need;
+            else g_highmem[r].used_pages = 0;
+            break;
         }
     }
+    aura_spin_unlock_irqrestore(&g_hm_lock, flags);
 }
 
 /* order=0 的便捷入口（等价于 highmem_free_pages(ptr, 0)） */
@@ -1129,6 +1144,7 @@ uint64_t highmem_free_bytes(void) {
     uint64_t used = 0;
     for (int r = 0; r < g_highmem_region_count; r++)
         used += g_highmem[r].used_pages;
+    if (used > g_highmem_total_pages) used = g_highmem_total_pages;   /* 防空闲字节下溢 */
     return (g_highmem_total_pages - used) * PAGE_SIZE;
 }
 int highmem_region_count(void) {

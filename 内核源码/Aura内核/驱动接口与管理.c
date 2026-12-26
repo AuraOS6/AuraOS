@@ -106,16 +106,6 @@ int sysfs_create_groups(struct kobject *kobj, const struct attribute_group **gro
 typedef int irqreturn_t;
 #endif
 
-// IRQ_WAKE_THREAD (唤醒中断线程)
-#ifndef IRQ_WAKE_THREAD
-#define IRQ_WAKE_THREAD    (1 << 1)
-#endif
-
-// IRQTF_STOP (中断线程停止标志)
-#ifndef IRQTF_STOP
-#define IRQTF_STOP         0x00000020
-#endif
-
 // no_llseek (空llseek实现)
 #ifndef no_llseek
 #define no_llseek NULL
@@ -205,11 +195,6 @@ static inline void atomic_dec(atomic_t *v) { atomic_fetch_sub(v, 1); }
          pos = n, n = list_entry(n->member.next, typeof(*n), member))
 #endif
 
-// irq_to_desc (中断号转描述符)
-#ifndef irq_to_desc
-static inline struct irq_desc *irq_to_desc(unsigned int irq) { return NULL; }
-#endif
-
 // pci_set_master (设置PCI主设备模式)
 #ifndef pci_set_master
 static inline void pci_set_master(struct pci_dev *dev) { (void)dev; }
@@ -270,12 +255,6 @@ enum probe_type {
 #ifndef IO_SPACE_LIMIT
 #define IO_SPACE_LIMIT  0xffff
 #endif
-
-// irq_common_data (中断公共数据)
-struct irq_common_data {
-    unsigned int __percpu *kstat_irqs;
-    void *parent_data;
-};
 
 // task_struct (任务结构，最小化)
 struct task_struct {
@@ -980,8 +959,6 @@ struct pci_sriov;
 struct pci_ats;
 struct pci_pasid;
 struct dma_device;
-struct irq_domain;
-struct irq_affinity_notify;
 struct callback_head {
     void (*func)(struct callback_head *head);
     struct callback_head *next;
@@ -1112,7 +1089,6 @@ struct netdev_phys_item_id;
 struct sock;
 struct kobj_ns_type_operations;
 enum tc_setup_type { TC_SETUP_NONE };
-typedef void (*irq_flow_handler_t)(unsigned int irq, struct irq_desc *desc);
 
 // kuid_t / kgid_t
 typedef uint32_t kuid_t;
@@ -1653,7 +1629,6 @@ struct device_driver;
 struct device_type;
 struct bus_type;
 struct class;
-struct irq_desc;
 struct dma_chan;
 struct usb_device;
 struct 平台_设备;
@@ -1733,102 +1708,6 @@ struct property {
     int             length;
     void            *value;
     struct property *next;
-};
-
-// ==================== 中断描述符 ====================
-
-struct irq_data {
-    u32             mask;
-    unsigned int    irq;
-    unsigned long   hwirq;
-    struct irq_common_data  *common;
-    struct irq_chip *chip;
-    struct irq_domain *domain;
-    void            *chip_data;
-};
-
-struct irq_desc {
-    struct irq_common_data  irq_common_data;
-    struct irq_data         irq_data;
-    unsigned int __percpu   *kstat_irqs;
-    irq_flow_handler_t      handle_irq;
-    struct irqaction        *action;
-    unsigned int            status_use_accessors;
-    unsigned int            core_internal_state__do_not_mess_with_it;
-    unsigned int            depth;
-    unsigned int            wake_depth;
-    unsigned int            tot_count;
-    unsigned int            irq_count;
-    unsigned long           last_unhandled;
-    unsigned int            irqs_unhandled;
-    atomic_t                threads_handled;
-    int                     threads_handled_last;
-    raw_spinlock_t          lock;
-    struct cpumask          *percpu_enabled;
-    const struct cpumask    *percpu_affinity;
-    const struct cpumask    *affinity_hint;
-    struct irq_affinity_notify *affinity_notify;
-    struct callback_head    rcu;
-    struct kobject          kobj;
-    struct mutex            request_mutex;
-    int                     parent_irq;
-    struct module           *owner;
-    const char              *name;
-};
-
-struct irq_chip {
-    const char      *name;
-    unsigned int    (*irq_startup)(struct irq_data *data);
-    void            (*irq_shutdown)(struct irq_data *data);
-    void            (*irq_enable)(struct irq_data *data);
-    void            (*irq_disable)(struct irq_data *data);
-    void            (*irq_ack)(struct irq_data *data);
-    void            (*irq_mask)(struct irq_data *data);
-    void            (*irq_mask_ack)(struct irq_data *data);
-    void            (*irq_unmask)(struct irq_data *data);
-    void            (*irq_eoi)(struct irq_data *data);
-    int             (*irq_set_affinity)(struct irq_data *data, 
-                                        const struct cpumask *dest, bool force);
-    int             (*irq_retrigger)(struct irq_data *data);
-    int             (*irq_set_type)(struct irq_data *data, unsigned int flow_type);
-    int             (*irq_set_wake)(struct irq_data *data, unsigned int on);
-    void            (*irq_bus_lock)(struct irq_data *data);
-    void            (*irq_bus_sync_unlock)(struct irq_data *data);
-    void            (*irq_cpu_online)(struct irq_data *data);
-    void            (*irq_cpu_offline)(struct irq_data *data);
-    void            (*irq_suspend)(struct irq_data *data);
-    void            (*irq_resume)(struct irq_data *data);
-    void            (*irq_pm_shutdown)(struct irq_data *data);
-    int             (*irq_calc_mask)(struct irq_data *data);
-    void            (*irq_print_chip)(struct irq_data *data, struct seq_file *p);
-    int             (*irq_request_resources)(struct irq_data *data);
-    void            (*irq_release_resources)(struct irq_data *data);
-    void            (*irq_compose_msi_msg)(struct irq_data *data, struct msi_msg *msg);
-    void            (*irq_write_msi_msg)(struct irq_data *data, struct msi_msg *msg);
-    int             (*irq_get_irqchip_state)(struct irq_data *data, 
-                        enum irqchip_irq_state which, bool *state);
-    int             (*irq_set_irqchip_state)(struct irq_data *data,
-                        enum irqchip_irq_state which, bool state);
-    int             (*irq_set_vcpu_affinity)(struct irq_data *data, void *vcpu_info);
-    void            (*ipi_send_single)(struct irq_data *data, unsigned int cpu);
-    void            (*ipi_send_mask)(struct irq_data *data, const struct cpumask *dest);
-    unsigned long   flags;
-};
-
-struct irqaction {
-    irq_handler_t       handler;
-    void                *dev_id;
-    void __percpu       *percpu_dev_id;
-    struct irqaction    *next;
-    irq_handler_t       thread_fn;
-    struct task_struct  *thread;
-    struct irqaction    *secondary;
-    unsigned int        irq;
-    unsigned int        flags;
-    unsigned long       thread_flags;
-    unsigned long       thread_mask;
-    const char          *name;
-    struct proc_dir_entry   *dir;
 };
 
 // ==================== DMA通道 ====================
@@ -2928,7 +2807,8 @@ void netif_wake_queue(struct net_device *dev);
 void netif_receive_skb(struct sk_buff *skb);
 int netif_rx(struct sk_buff *skb);
 
-// 中断API
+/* 中断子系统（描述符/芯片/action/流程处理）唯一实现在 中断控制与架构.c；
+ * 本文件只作为驱动层调用 request_irq/free_irq/enable_irq/disable_irq。 */
 int request_irq(unsigned int irq, irq_handler_t handler, unsigned long flags,
                 const char *name, void *dev);
 void free_irq(unsigned int irq, void *dev);
@@ -3323,11 +3203,17 @@ static inline int irq_wait(unsigned int irq, uint32_t timeout_ms) {
     aura_spin_unlock_irqrestore(&irq_wait_lock, flags);
     
     if (!completed) {
-        // 入参是毫秒，走 sched_sleep_ms；原实现按 tick 直接交给 sched_sleep
-        sched_sleep_ms(timeout_ms);
-        flags = aura_spin_lock_irqsave(&irq_wait_lock);
-        completed = irq_wait_completed[irq];
-        aura_spin_unlock_irqrestore(&irq_wait_lock, flags);
+        /* 分 1ms 切片轮询完成位：中断若恰好落在"复查之后、真正睡下之前"，
+           sched_wake 会打空，单次长睡会白等整段超时；切片可把这段窗口压到 1ms。
+           中断到达后 sched_wake 仍会立即唤醒睡眠中的等待者，正常路径无额外延迟。 */
+        uint32_t 切片数 = 0;
+        while (!completed && 切片数 < timeout_ms) {
+            sched_sleep_ms(1);
+            切片数++;
+            flags = aura_spin_lock_irqsave(&irq_wait_lock);
+            completed = irq_wait_completed[irq];
+            aura_spin_unlock_irqrestore(&irq_wait_lock, flags);
+        }
     }
     
     /* 收尾：无论中断还是超时都由等待方摘槽并清标志。留着槽会让下次中断去唤醒
@@ -4590,56 +4476,6 @@ int dma_set_coherent_mask(struct device *dev, u64 mask) {
     
     dev->coherent_dma_mask = mask;
     printk("dma: 设置一致性DMA掩码 0x%llx\n", mask);
-    return 0;
-}
-
-// ============================================================================
-// 设备中断线程化
-// ============================================================================
-
-// 中断线程处理函数
-static void irq_thread_fn(void *data) {
-    struct irqaction *action = data;
-    
-    while (1) {
-        // 简化：无条件变量，未真正等待
-        
-        if (action->thread_fn) {
-            irqreturn_t ret = action->thread_fn(action->irq, action->dev_id);
-            
-            if (ret == IRQ_WAKE_THREAD) {
-                }
-        }
-        
-        if (action->thread_flags & IRQTF_STOP) {
-            break;
-        }
-    }
-}
-
-// 设置中断线程化
-int irq_set_threaded(int irq, irq_handler_t thread_fn) {
-    struct irq_desc *desc = irq_to_desc(irq);
-    if (!desc) return -EINVAL;
-    
-    struct irqaction *action = desc->action;
-    if (!action) return -EINVAL;
-    
-    action->thread_fn = thread_fn;
-    
-    // 简化：未创建内核线程
-    
-    printk("irq: 设置中断 %d 线程化\n", irq);
-    return 0;
-}
-
-// 启用中断线程
-int irq_thread_enable(int irq) {
-    struct irq_desc *desc = irq_to_desc(irq);
-    if (!desc || !desc->action || !desc->action->thread) return -EINVAL;
-    
-    
-    printk("irq: 启用中断 %d 线程\n", irq);
     return 0;
 }
 

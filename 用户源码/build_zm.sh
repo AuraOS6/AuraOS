@@ -54,7 +54,7 @@ pack() {
 
 pack libaura_taskman_2_entry.a \
     Aura任务管理器2.0.elf "Aura任务管理器/Aura任务管理器" \
-    "name=Aura任务管理器;display=Aura任务管理器;icon=0;color=0xFFE95420;version=2.0" \
+    "name=Aura任务管理器;display=任务管理器;icon=0;color=0xFFE95420;version=2.0" \
     "icons/任务管理器.bgra"
 
 pack libaura_settings_2_entry.a \

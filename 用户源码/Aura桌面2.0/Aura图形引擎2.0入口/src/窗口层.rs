@@ -541,10 +541,14 @@ impl 窗口层 {
                         w.x = (原.0 + dx).max(0).min(屏.宽 as i32 - w.宽 as i32);
                         w.y = (原.1 + dy).max(0).min(屏.高 as i32 - 任务栏高 as i32 - w.高 as i32);
                     }
-                    // 实时同步几何：内核 `分配像素` 现在复用已分配容量，
-                    // 纯移动零分配、缩放只在跨容量台阶时扩容一次。应用每圈读到
-                    // 新的宽高后立即 `调整()` 重排内容，框与内容一起跟手。
-                    self.同步几何(i);
+                    // 纯移动：共享槽同步 x/y（不改宽高，零分配、无布局变化）。
+                    // 缩放：拖动过程中只更新本层窗口框，不把每帧中间几何写进共享槽；
+                    // 合成按共享缓冲的实际布局尺寸做最近邻缩放预览，松手（抬起）时
+                    // 再 `同步几何` 提交最终尺寸让应用一次性重排重绘，避免旧布局
+                    // 缓冲被按新宽高逐行硬读造成扭曲变形，也免掉应用每帧重建。
+                    if !缩放 {
+                        self.同步几何(i);
+                    }
                     return false;
                 }
                 if let Some(i) = self.命中(p) {
@@ -674,38 +678,86 @@ impl 窗口层 {
                 Self::画键图案(画布, 键盒, 序);
             }
 
-            // 应用内容：内核共享的离屏缓冲，按 1:1 块拷贝。
+            // 应用内容：按内容缓冲的实际布局尺寸合成。布局与当前内容盒一致时
+            // 1:1 行拷贝；不同（缩放拖动中 / 应用尚未按新尺寸重绘）时做最近邻
+            // 缩放铺满内容盒 —— 绝不能按新宽高逐行硬读旧布局像素，否则画面
+            // 会被错位解释成扭曲变形。
             let 内 = w.内容盒();
             let 已认领 = 运行时::窗口已认领(w.号);
             if let Some((字节, cw, ch)) = 运行时::窗口像素(w.号) {
                 let n = (cw as usize) * (ch as usize);
-                if n > 0 && 字节.len() >= n * 4 {
+                if cw > 0 && ch > 0 && 内.宽 > 0 && 内.高 > 0 && 字节.len() >= n * 4 {
                     let 像素 = unsafe {
                         core::slice::from_raw_parts(字节.as_ptr() as *const u32, n)
                     };
-                    // 按行拷贝并按窗口下圆角收缩左右，避免应用内容的方角盖掉外框。
-                    let mut 行 = 0u32;
-                    let 行数 = 内.高.min(ch);
-                    while 行 < 行数 {
-                        let 缩 = 运行时::底边圆角缩进(
-                            w.宽,
-                            w.高,
-                            窗圆角,
-                            标题高 as i32 + 行 as i32,
-                        );
-                        let 列 = 缩.min(cw);
-                        let 宽 = cw.saturating_sub(缩.saturating_mul(2));
-                        if 宽 > 0 {
-                            let 起 = 行 as usize * cw as usize + 列 as usize;
-                            if 起 + 宽 as usize <= 像素.len() {
-                                画布.拷贝(
-                                    矩形::新(内.x + 列 as i32, 内.y + 行 as i32, 宽, 1),
-                                    &像素[起..],
-                                    cw,
-                                );
+                    if cw == 内.宽 && ch == 内.高 {
+                        // 按行拷贝并按窗口下圆角收缩左右，避免应用内容的方角盖掉外框。
+                        let mut 行 = 0u32;
+                        let 行数 = 内.高.min(ch);
+                        while 行 < 行数 {
+                            let 缩 = 运行时::底边圆角缩进(
+                                w.宽,
+                                w.高,
+                                窗圆角,
+                                标题高 as i32 + 行 as i32,
+                            );
+                            let 列 = 缩.min(cw);
+                            let 宽 = cw.saturating_sub(缩.saturating_mul(2));
+                            if 宽 > 0 {
+                                let 起 = 行 as usize * cw as usize + 列 as usize;
+                                if 起 + 宽 as usize <= 像素.len() {
+                                    画布.拷贝(
+                                        矩形::新(内.x + 列 as i32, 内.y + 行 as i32, 宽, 1),
+                                        &像素[起..],
+                                        cw,
+                                    );
+                                }
                             }
+                            行 += 1;
                         }
-                        行 += 1;
+                    } else {
+                        // 缩放预览：最近邻映射，按 256 像素一段拷贝避免大栈。
+                        let mut 行 = 0u32;
+                        while 行 < 内.高 {
+                            let 缩 = 运行时::底边圆角缩进(
+                                w.宽,
+                                w.高,
+                                窗圆角,
+                                标题高 as i32 + 行 as i32,
+                            );
+                            let 列 = 缩.min(内.宽);
+                            let 宽 = 内.宽.saturating_sub(缩.saturating_mul(2));
+                            if 宽 > 0 {
+                                let sy = ((行 as u64 * ch as u64) / 内.高 as u64) as u32;
+                                let 源行 = sy.min(ch - 1) as usize * cw as usize;
+                                let mut 已写 = 0u32;
+                                while 已写 < 宽 {
+                                    let 段 = (宽 - 已写).min(256);
+                                    let mut 缓 = [0u32; 256];
+                                    let mut k = 0u32;
+                                    while k < 段 {
+                                        let tx = (列 + 已写 + k) as u64;
+                                        let sx =
+                                            ((tx * cw as u64) / 内.宽 as u64) as u32;
+                                        let sx = sx.min(cw - 1) as usize;
+                                        缓[k as usize] = 像素[源行 + sx];
+                                        k += 1;
+                                    }
+                                    画布.拷贝(
+                                        矩形::新(
+                                            内.x + (列 + 已写) as i32,
+                                            内.y + 行 as i32,
+                                            段,
+                                            1,
+                                        ),
+                                        &缓[..段 as usize],
+                                        段,
+                                    );
+                                    已写 += 段;
+                                }
+                            }
+                            行 += 1;
+                        }
                     }
                 }
             }

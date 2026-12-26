@@ -15,6 +15,7 @@
 #include <stdint.h>
 
 extern uint64_t 平台_取微秒(void);   /* 模块节拍用 */
+extern uint64_t 平台_取微秒_快速(void);   /* 主线高频节流用（TSC，同核单调） */
 
 void 模块任务_唤醒(uint16_t 模块号);
 static void (*模块任务_声明入口(uint16_t 模块号))(void *);
@@ -329,11 +330,10 @@ uint32_t 模块节拍_执行次数(uint16_t 模块号)
 
 /* 由调度主线循环调用：把到期的模块节拍跑掉。带"重入保护"：
    若上一轮同一模块的执行耗时超过周期（说明它没跑完/被卡住），跳过本次。 */
-uint32_t 模块节拍_执行(void)
+uint32_t 模块节拍_执行于(uint64_t 现在)
 {
     if (!g_节拍数) return 0;
     if (__atomic_exchange_n(&g_节拍执行中, 1, __ATOMIC_ACQ_REL)) return 0;
-    uint64_t 现在 = 平台_取微秒();
     uint32_t 跑了 = 0;
     for (uint32_t i = 0; i < g_节拍数; i++) {
         模块节拍项 *项 = &g_节拍[i];
@@ -352,4 +352,27 @@ uint32_t 模块节拍_执行(void)
     }
     __atomic_store_n(&g_节拍执行中, 0, __ATOMIC_RELEASE);
     return 跑了;
+}
+
+uint32_t 模块节拍_执行(void)
+{
+    if (!g_节拍数) return 0;
+    /* 【主线高频调用节流】内核入口主循环每轮都调本函数，原实现每轮都读一次
+       HPET（VM-exit）。这里用本地快速时基（TSC，主循环固定跑在 BSP）判断
+       "距上次检查是否已超过最小周期的 1/4"，未到直接返回；时基不可用时
+       快速函数内部自行回退 HPET，语义不变。 */
+    static uint64_t s_last_fast = 0;
+    static uint32_t s_min_period = 0;
+    if (s_min_period == 0) {
+        s_min_period = g_节拍[0].周期微秒;
+        for (uint32_t i = 1; i < g_节拍数; i++)
+            if (g_节拍[i].周期微秒 < s_min_period) s_min_period = g_节拍[i].周期微秒;
+    }
+    uint64_t fast_now = 平台_取微秒_快速();
+    uint64_t gate = s_min_period / 4;
+    if (gate < 1000u) gate = 1000u;
+    if (s_last_fast && fast_now >= s_last_fast && fast_now - s_last_fast < gate)
+        return 0;
+    s_last_fast = fast_now;
+    return 模块节拍_执行于(平台_取微秒());
 }

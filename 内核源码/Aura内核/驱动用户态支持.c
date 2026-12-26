@@ -94,7 +94,7 @@ struct pci_device_布局 {          /* 与内核 pci_device 字段顺序一致�
     uint8_t  revision, prog_if, subclass, class_code;
     uint8_t  cache_line_size, latency_timer, header_type, bist;
     uint32_t bar[6];
-    uint8_t  bus, slot, func;
+    uint8_t  bus, slot, func, irq;
 };
 extern int pci_device_total(void);
 extern struct pci_device_布局 *pci_device_at(int);
@@ -120,7 +120,7 @@ int 驱动_枚举设备(uint8_t 类代码, uint8_t 子类, 驱动设备信息 *�
             o->寄存器基址[b] = (uint64_t)(v & ~0xFULL);
             o->寄存器长度[b] = 0;     /* 长度需读 BAR 的"全 1 回读"，留待后续 */
         }
-        o->中断号 = 0;
+        o->中断号 = d->irq;
     }
     return 找到;
 }

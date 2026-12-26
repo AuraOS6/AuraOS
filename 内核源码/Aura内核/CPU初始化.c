@@ -96,6 +96,10 @@ static uint8_t ap_irq_stack[MAX_CPU_TSS][AP_IRQ_STACK_SIZE] __attribute__((align
 #define PF_IST_STACK_SIZE 16384
 static uint8_t g_pf_ist_bsp[PF_IST_STACK_SIZE] __attribute__((aligned(16)));
 static uint8_t g_pf_ist_ap[MAX_CPU_TSS][PF_IST_STACK_SIZE / 2] __attribute__((aligned(16)));
+/* 每核 #DF(IST1) 栈：原所有 AP 共用启动引导.S 的单个 16KB IST1，两核同时 #DF
+   会互相踩栈。BSP 仍用静态预留的 ist1_stack_top，AP 各配 4KB 独立栈。 */
+#define DF_IST_AP_STACK_SIZE 4096
+static uint8_t g_df_ist_ap[MAX_CPU_TSS][DF_IST_AP_STACK_SIZE] __attribute__((aligned(16)));
 
 /* 供 tss_init/tss_ap_init 填 TSS.ist2（栈向下增长，填栈顶） */
 static uint64_t pf_ist_top_bsp(void) {
@@ -346,8 +350,7 @@ int tss_ap_init(uint32_t cpu0, uint64_t rsp0) {
     struct tss *t = &tss_ap[cpu0];
     memset(t, 0, sizeof(*t));
     t->rsp0 = rsp0;
-    extern char ist1_stack_top[];
-    t->ist1 = (uint64_t)ist1_stack_top;   /* #DF 仍走全局专用栈（异常即停机） */
+    t->ist1 = (uint64_t)(uintptr_t)(g_df_ist_ap[cpu0] + DF_IST_AP_STACK_SIZE); /* #DF 本核独立栈 */
     t->ist2 = pf_ist_top_ap(cpu0);        /* #PF 每核独立栈（R9） */
     t->iomap_base = sizeof(struct tss);
     tss_load((uint16_t)(0x38 + cpu0 * 16));

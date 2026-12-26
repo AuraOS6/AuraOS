@@ -741,8 +741,12 @@ int g_boot_verbose = 0;
    关中断保证同一 CPU 上 ISR 内的 printk 不会重入本锁造成自死锁;
    自旋锁保证多核互斥。flags 存调用方栈(不能放锁内, 否则多核抢锁会互相覆盖)。 */
 static atomic_flag g_print_lock = ATOMIC_FLAG_INIT;
+/* 停机态标志：panic/未处理异常一旦置位，打印路径只关中断不再互斥，
+   防空指针等故障恰好发生在持打印锁期间 → panic 内自旋死锁、现场全丢。 */
+int g_kernel_panicking = 0;
 static inline void print_lock_irqsave(unsigned long *flags) {
     __asm__ __volatile__("pushfq\n\tpopq %0\n\tcli" : "=r"(*flags) : : "memory");
+    if (g_kernel_panicking) return;
     while (atomic_flag_test_and_set_explicit(&g_print_lock, memory_order_acquire)) {
         __asm__ __volatile__("pause");
     }
@@ -1082,27 +1086,30 @@ void halt(void) {
     }
 }
 
-/* ========== PCI 桩函数 ========== */
-
-struct resource { void *start; void *end; unsigned long flags; };
-struct 平台_设备 { const char *name; void *dev; };
-
-struct resource *平台_取资源(void *dev, unsigned int type, unsigned int num) {
+/* ========== PCI 桩函数 ==========
+   签名必须与 驱动接口与管理.c 的声明一致（参数用 struct pci_dev* / struct 平台_设备*）。
+   原先用 void* 定义、并在本文件另立一份 struct resource / struct 平台_设备 副本，
+   跨 TU 原型不一致（靠 -Wno-incompatible-pointer-types 掩盖）。此处只用前向声明，
+   不再复制结构体布局；行为保持保守默认（成功/NULL/0）。 */
+struct pci_dev;
+struct resource;
+struct 平台_设备;
+struct resource *平台_取资源(struct 平台_设备 *dev, unsigned int type, unsigned int num) {
     (void)dev; (void)type; (void)num;
     return NULL;
 }
 
-int 平台_取中断号(void *dev, unsigned int num) {
+int 平台_取中断号(struct 平台_设备 *dev, unsigned int num) {
     (void)dev; (void)num;
     return 0;
 }
 
-void pci_release_regions(void *pdev) { (void)pdev; }
-int pci_enable_device(void *pdev) { (void)pdev; return 0; }
-int pci_request_regions(void *pdev, const char *res_name) { (void)pdev; (void)res_name; return 0; }
-int pci_set_dma_mask(void *pdev, unsigned long long mask) { (void)pdev; (void)mask; return 0; }
-int pci_set_consistent_dma_mask(void *pdev, unsigned long long mask) { (void)pdev; (void)mask; return 0; }
-void pci_disable_device(void *pdev) { (void)pdev; }
+void pci_release_regions(struct pci_dev *pdev) { (void)pdev; }
+int pci_enable_device(struct pci_dev *pdev) { (void)pdev; return 0; }
+int pci_request_regions(struct pci_dev *pdev, const char *res_name) { (void)pdev; (void)res_name; return 0; }
+int pci_set_dma_mask(struct pci_dev *pdev, unsigned long long mask) { (void)pdev; (void)mask; return 0; }
+int pci_set_consistent_dma_mask(struct pci_dev *pdev, unsigned long long mask) { (void)pdev; (void)mask; return 0; }
+void pci_disable_device(struct pci_dev *pdev) { (void)pdev; }
 /* 【本文件不提供驱动注册的桩】
  *   pci_register_driver / pci_unregister_driver / 平台_驱动注册 / 平台_驱动注销
  *   四个接口由 驱动文件/驱动接口与管理.c 提供真实实现（注册进总线 + 遍历已枚举
@@ -1297,6 +1304,7 @@ int isr14_dump(uint64_t cr2, uint64_t rip, uint64_t rsp);
 __attribute__((naked)) void isr_14(void) {
     __asm__ __volatile__ (
         "cli\n"
+        "cld\n"
         "movq %cr2, %rdi\n"        /* 参数1: CR2 故障线性地址 */
         "movq 8(%rsp), %rsi\n"     /* 参数2: 异常 RIP(错误码之上) */
         "movq %rsp, %rdx\n"        /* 参数3: 当前 RSP(帧基址) */
@@ -1319,6 +1327,7 @@ __attribute__((naked)) void isr_14(void) {
 __attribute__((noreturn))
 void kernel_panic(const char *why, uint64_t cr2, uint64_t rip, uint64_t rsp) {
     uint64_t cr3 = 0;
+    g_kernel_panicking = 1;
     __asm__ __volatile__("movq %%cr3, %0" : "=r"(cr3));
 
     printk_impl("\n============ KERNEL PANIC ============\n");
@@ -1409,6 +1418,7 @@ void isr8_dump(void);
 __attribute__((naked)) void isr_8(void) {
     __asm__ __volatile__ (
         "cli\n"
+        "cld\n"
         "call isr8_dump\n"
         "1:\n"
         "hlt\n"
@@ -1529,10 +1539,11 @@ static inline void exc_mark(uint8_t v) {
     __asm__ __volatile__("movw $0x3F8, %%dx\n\toutb %%al, %%dx"
                          : : "a"(v) : "dx");                         /* COM1 */
 }
-/* 发送 LAPIC EOI（与 irq_0 同口径：0xFEE00000 + 0xB0） */
+/* 发送 LAPIC EOI：统一走 中断控制与架构.c 的 aura_lapic_eoi（xAPIC 写 MMIO、
+   x2APIC 写 MSR 0x80B，并校验 APIC 使能位），不再硬编码 0xFEE00000。 */
 static inline void exc_lapic_eoi(void) {
-    volatile uint32_t *eoi = (volatile uint32_t *)0xFEE00000UL;
-    *(volatile uint32_t *)((uintptr_t)eoi + 0xB0) = 0;
+    extern void aura_lapic_eoi(void);
+    aura_lapic_eoi();
 }
 
 /* 异常入口不需要 FPU 现场（本路径只报告后隔离/停机，不 iretq 返回）。
@@ -1540,6 +1551,7 @@ static inline void exc_lapic_eoi(void) {
                                   | [328] 错误码 | [336] RIP | [344] CS | [352] RFLAGS */
 #define EXC_PROLOGUE \
         "cli\n\t" \
+        "cld\n\t" \
         "pushq %rax\n\t" "pushq %rcx\n\t" "pushq %rdx\n\t" \
         "pushq %rsi\n\t" "pushq %rdi\n\t" "pushq %r8\n\t"  \
         "pushq %r9\n\t"  "pushq %r10\n\t" "pushq %r11\n\t" \
@@ -1556,36 +1568,37 @@ __attribute__((naked, used)) void exc_noerr(void) {
         "movb $'N', %al\n\t" "outb %al, $0xE9\n\t"
         "pushq $0\n\t"
         EXC_PROLOGUE
-        "movl $0, %edi\n\t"
-        "movq 80(%r12), %rsi\n\t"
-        "leaq -256(%r12), %rdx\n\t"
-        "xorl %ecx, %ecx\n\t"
+        "movq 72(%r12), %rdi\n\t"   /* 错误码（无码占位 0） */
+        "movq 80(%r12), %rsi\n\t"   /* 异常 RIP */
+        "movq %r12, %rdx\n\t"       /* 寄存器帧基址（含 CS/RFLAGS/RSP） */
         "call exc_default_stop\n\t"
         "1:\n\thlt\n\tjmp 1b\n\t"
     );
 }
-/* 带错误码异常：[328] = 错误码, [336] = RIP */
+/* 带错误码异常：[72] = 错误码, [80] = RIP, [88] = CS, [96] = RFLAGS,
+   [104] = RSP（CPL3）或下一栈槽（CPL0）, [112] = SS（CPL3） */
 __attribute__((naked, used)) void exc_err(void) {
     __asm__ __volatile__ (
         "movb $'E', %al\n\t" "outb %al, $0xE9\n\t"
         EXC_PROLOGUE
-        "movl $1, %edi\n\t"
+        "movq 72(%r12), %rdi\n\t"
         "movq 80(%r12), %rsi\n\t"
-        "leaq -256(%r12), %rdx\n\t"
-        "xorl %ecx, %ecx\n\t"
+        "movq %r12, %rdx\n\t"
         "call exc_default_stop\n\t"
         "1:\n\thlt\n\tjmp 1b\n\t"
     );
 }
-/* 无返回：报告后停机保留现场（不再 iretq 回故障点，避免异常风暴） */
-void exc_default_stop(uint64_t vec, uint64_t rip, uint64_t rsp, uint64_t cr2) {
+/* 无返回：报告后停机保留现场（不再 iretq 回故障点，避免异常风暴）。
+   参数: err=错误码, rip=异常 RIP, frame=r12 指向的寄存器帧基址。
+   按帧内 CS.RPL 区分 CPL3（有 RSP/SS）与 CPL0（无 RSP/SS），正确取被中断 RSP。 */
+void exc_default_stop(uint64_t err, uint64_t rip, uint64_t frame) {
     extern int aura_app_running(void);
     extern int g_app_crashed;
     extern void aura_prog_exit(void);
     /* 注意: printk_impl 就是本文件定义的函数(返回 int), 此处不得再声明为 void
        —— 同名不同返回类型属冲突声明(实测编译报 conflicting types)。 */
     exc_mark('Z');
-    /* 应用上下文（.aua 在 ring0 跑）—— 与 #UD/#GP/#PF 同一隔离机制：
+    /* 应用上下文（.aua 在 ring3/ring0 跑）—— 与 #UD/#GP/#PF 同一隔离机制：
        终止当前应用并长跳回加载器，系统继续运行。 */
     if (aura_app_running()) {
         printk_impl("[EXC] 应用上下文异常(RIP=%016lx) -> 已隔离, 系统继续\n",
@@ -1593,12 +1606,19 @@ void exc_default_stop(uint64_t vec, uint64_t rip, uint64_t rsp, uint64_t cr2) {
         g_app_crashed = 1;
         aura_prog_exit();                    /* 不返回 */
     }
-    /* 帧内 +360 处是【被异常打断的 RSP】(见 EXC_PROLOGUE 布局注释),
-       从它回溯才能看到真正的调用链, 而不是异常入口自身。 */
-    if (rsp >= 0x1000ULL) aura_dump_stack(*(const uint64_t *)(uintptr_t)(rsp + 360), 0);
-    printk_impl("[EXC-PANIC] 未处理异常 RIP=%016lx RSP=%016lx CR2=%016lx (向量标记=%lu)\n",
-                (unsigned long)rip, (unsigned long)rsp,
-                (unsigned long)cr2, (unsigned long)vec);
+    g_kernel_panicking = 1;
+    uint64_t cs = frame ? *(const uint64_t *)(uintptr_t)(frame + 88) : 0;
+    uint64_t rf = frame ? *(const uint64_t *)(uintptr_t)(frame + 96) : 0;
+    uint64_t irsp = 0;
+    if (frame) {
+        if ((cs & 3u) == 3u) irsp = *(const uint64_t *)(uintptr_t)(frame + 104);
+        else                 irsp = frame + 104;   /* CPL0: 被打断 RSP 即帧上沿 */
+    }
+    /* 从被中断上下文回溯，而非异常入口自身 */
+    if (irsp >= 0x1000ULL) aura_dump_stack(irsp, 0);
+    printk_impl("[EXC-PANIC] 未处理异常 RIP=%016lx CS=%04lx RSP=%016lx RFLAGS=%016lx ERR=%lx CPL=%lu\n",
+                (unsigned long)rip, (unsigned long)cs, (unsigned long)irsp,
+                (unsigned long)rf, (unsigned long)err, (unsigned long)(cs & 3u));
     exc_lapic_eoi();                           /* 必发：否则该向量在 LAPIC ISR 中永久挂起 */
     printk_impl("[EXC-PANIC] 已发 LAPIC EOI, 停机保留现场\n");
 }
@@ -1618,6 +1638,7 @@ void exc_default_stop(uint64_t vec, uint64_t rip, uint64_t rsp, uint64_t cr2) {
  *       irq_desc[32] 未注册时 handle_irq 安全返回（sched_run 有 sched_cpu_valid 守卫）。 */
 __attribute__((naked)) void irq_0(void) {
     __asm__ __volatile__ (
+        "cld\n\t"
         "pushq %rax\n\t"
         "pushq %rcx\n\t"
         "pushq %rdx\n\t"
@@ -1694,9 +1715,14 @@ static inline void k37_outb(uint16_t port, uint8_t val) {
    避免在汇编里做条件分支。 */
 extern void k37_kbd_dispatch(void);
 extern void k37_mouse_dispatch(void);
+extern void irq_dispatch_legacy(unsigned int irq, void (*fn)(void));
 
+/* 键盘 IRQ1(向量33) / 鼠标 IRQ12(向量44)：统一经 irq_dispatch_legacy 进状态机
+   （disable_irq 生效、嵌套计数、原子 RUNNING、计数、wait_for_irq 唤醒、EOI 走
+   aura_lapic_eoi）。入口只负责保存现场与对齐，不再手写 rdmsr/EOI。 */
 __attribute__((naked)) void irq_1(void) {
     __asm__ __volatile__ (
+        "cld\n\t"
         "pushq %rax\n\t"
         "pushq %rcx\n\t"
         "pushq %rdx\n\t"
@@ -1707,16 +1733,11 @@ __attribute__((naked)) void irq_1(void) {
         "pushq %r10\n\t"
         "pushq %r11\n\t"
         K42_SAVE_FPU
-        "call k37_kbd_dispatch\n\t"
+        "movl $33, %edi\n\t"
+        "leaq k37_kbd_dispatch(%rip), %rsi\n\t"
+        "call irq_dispatch_legacy\n\t"
+        "cli\n\t"
         K42_RESTORE_FPU
-        "movl $0x1B, %ecx\n\t"
-        "rdmsr\n\t"
-        "andl $0xFFFFF000, %eax\n\t"
-        "movl $0, 0xB0(%rax)\n\t"   /* LAPIC EOI —— 键盘走 IO-APIC(IRQ1->向量33)
-                                       fixed delivery, 必须写 LAPIC EOI 清除 ISR,
-                                       否则键盘中断只触发一次 */
-        "movb $0x20, %al\n\t"
-        "outb %al, $0x20\n\t"     /* 8259 主片 EOI (兼容, 无害) */
         "popq %r11\n\t"
         "popq %r10\n\t"
         "popq %r9\n\t"
@@ -1732,9 +1753,11 @@ __attribute__((naked)) void irq_1(void) {
 
 __attribute__((naked)) void irq_2(void) {   /* 级联（无实际操作） */
     __asm__ __volatile__ (
+        "pushq %rax\n\t"
         "movb $0x20, %al\n\t"
         "outb %al, $0xA0\n\t"
         "outb %al, $0x20\n\t"
+        "popq %rax\n\t"
         "iretq\n\t"
     );
 }
@@ -1751,6 +1774,7 @@ void irq_11(void) { /* 未使用 */ }
 
 __attribute__((naked)) void irq_12(void) {
     __asm__ __volatile__ (
+        "cld\n\t"
         "pushq %rax\n\t"
         "pushq %rcx\n\t"
         "pushq %rdx\n\t"
@@ -1761,16 +1785,11 @@ __attribute__((naked)) void irq_12(void) {
         "pushq %r10\n\t"
         "pushq %r11\n\t"
         K42_SAVE_FPU
-        "call k37_mouse_dispatch\n\t"
+        "movl $44, %edi\n\t"
+        "leaq k37_mouse_dispatch(%rip), %rsi\n\t"
+        "call irq_dispatch_legacy\n\t"
+        "cli\n\t"
         K42_RESTORE_FPU
-        "movl $0x1B, %ecx\n\t"
-        "rdmsr\n\t"
-        "andl $0xFFFFF000, %eax\n\t"
-        "movl $0, 0xB0(%rax)\n\t"   /* LAPIC EOI: 鼠标走 IO-APIC(IRQ12->向量44),
-                                       fixed delivery 必须清 LAPIC ISR, 否则只触发一次 */
-        "movb $0x20, %al\n\t"
-        "outb %al, $0xA0\n\t"     /* PIC 从片 EOI */
-        "outb %al, $0x20\n\t"     /* PIC 主片 EOI */
         "popq %r11\n\t"
         "popq %r10\n\t"
         "popq %r9\n\t"
@@ -1791,6 +1810,7 @@ __attribute__((naked)) void irq_12(void) {
 #define AURA_DEFINE_GENERIC_IRQ(NAME, VEC)                                   \
 __attribute__((naked)) void NAME(void) {                                     \
     __asm__ __volatile__(                                                    \
+        "cld\n\t"                                                            \
         "pushq %rax\n\t"                                                     \
         "pushq %rcx\n\t"                                                     \
         "pushq %rdx\n\t"                                                     \

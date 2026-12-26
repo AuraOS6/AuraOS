@@ -277,7 +277,12 @@ static uint64_t ioapic_win_base(void) {
     return g_ioapic_base ? g_ioapic_base : IOAPIC_BASE_DEFAULT;
 }
 
-static void ioapic_write(uint32_t reg, uint32_t val) {
+/* IO-APIC 寄存器窗口：选择+数据两步，多核并发会互相改写选择器。
+   用自旋锁+关中断包住整段，避免掩码失更新。 */
+static aura_spinlock_t g_ioapic_lock;
+static uint32_t g_ioapic_max_redir;   /* 重定向表项数(版本寄存器) */
+
+static void ioapic_write_raw(uint32_t reg, uint32_t val) {
     uint64_t b = ioapic_win_base();
     volatile uint32_t *sel = (volatile uint32_t *)(b + IOAPIC_REGSEL);
     volatile uint32_t *win = (volatile uint32_t *)(b + IOAPIC_WIN);
@@ -285,7 +290,7 @@ static void ioapic_write(uint32_t reg, uint32_t val) {
     *win = val;
 }
 
-static uint32_t ioapic_read(uint32_t reg) {
+static uint32_t ioapic_read_raw(uint32_t reg) {
     uint64_t b = ioapic_win_base();
     volatile uint32_t *sel = (volatile uint32_t *)(b + IOAPIC_REGSEL);
     volatile uint32_t *win = (volatile uint32_t *)(b + IOAPIC_WIN);
@@ -293,13 +298,18 @@ static uint32_t ioapic_read(uint32_t reg) {
     return *win;
 }
 
+static inline int ioapic_idx_valid(uint32_t idx) {
+    return g_ioapic_max_redir && idx < g_ioapic_max_redir;
+}
+
 /* 把【GSI】重定向到 BSP LAPIC 的固定向量(33=键盘,44=鼠标)。
    参数已由调用方经 acpi_irq_gsi() 转换，不再假设 GSI == IRQ。
    delivery=fixed(0), active-high, edge, dest=BSP LAPIC ID。
    mask=1 时该 GSI 不产生中断(数据改由主循环 poll 消费,避免 PS/2
    鼠标中断触发模式/风暴问题)。 */
-static void ioapic_route_gsi(uint32_t gsi, uint8_t vector, uint8_t bsp_lapic_id, int mask) {
+static int ioapic_route_gsi(uint32_t gsi, uint8_t vector, uint8_t bsp_lapic_id, int mask) {
     uint32_t idx = (gsi >= g_ioapic_gsi_base) ? (gsi - g_ioapic_gsi_base) : gsi;
+    if (!ioapic_idx_valid(idx)) return -1;
     uint32_t reg = 0x10 + idx * 2;             // 重定向表项低字
     uint32_t lo = (uint32_t)vector          // bits 0-7: 交付向量
                 | (0 << 8)                   // bits 8-10: delivery=fixed
@@ -307,8 +317,11 @@ static void ioapic_route_gsi(uint32_t gsi, uint8_t vector, uint8_t bsp_lapic_id,
                 | (0 << 13)                  // bit 13: 0=edge
                 | ((mask ? 1u : 0u) << 16);  // bit 16: 1=masked(不中断)
     uint32_t hi = (uint32_t)bsp_lapic_id << 24;  // bits 24-31: 目标 LAPIC ID
-    ioapic_write(reg + 1, hi);
-    ioapic_write(reg, lo);
+    unsigned long f = aura_spin_lock_irqsave(&g_ioapic_lock);
+    ioapic_write_raw(reg + 1, hi);
+    ioapic_write_raw(reg, lo);
+    aura_spin_unlock_irqrestore(&g_ioapic_lock, f);
+    return 0;
 }
 
 /* 【轮询↔事件驱动的根因修复】IO-APIC 路由的通用入口。
@@ -329,29 +342,32 @@ static void ioapic_route_gsi(uint32_t gsi, uint8_t vector, uint8_t bsp_lapic_id,
 static uint8_t g_ioapic_bsp_lapic;   /* program_ioapic 保存的 BSP LAPIC ID */
 static int     g_ioapic_ready;       /* 1 = IO-APIC 已编程，可安全改写表项 */
 
-static void ioapic_set_gsi_mask(uint32_t gsi, int mask) {
+static int ioapic_set_gsi_mask(uint32_t gsi, int mask) {
     uint32_t idx = (gsi >= g_ioapic_gsi_base) ? (gsi - g_ioapic_gsi_base) : gsi;
+    if (!ioapic_idx_valid(idx)) return -1;
     uint32_t reg = 0x10 + idx * 2;
-    uint32_t lo = ioapic_read(reg);
+    unsigned long f = aura_spin_lock_irqsave(&g_ioapic_lock);
+    uint32_t lo = ioapic_read_raw(reg);
     if (mask) lo |= (1u << 16);
     else      lo &= ~(1u << 16);
-    ioapic_write(reg, lo);
+    ioapic_write_raw(reg, lo);
+    aura_spin_unlock_irqrestore(&g_ioapic_lock, f);
+    return 0;
 }
 
 int ioapic_route_irq(uint8_t irq, uint8_t vector, int unmask) {
-    /* vector 是 uint8_t，上界 255 天然成立，只需挡住低于 32 的（异常向量区）。 */
-    if (!g_ioapic_ready || vector < 32) return -1;
+    /* 向量必须落在已安装入口的 32..47（IDT 只挂了这 16 个外设向量）；
+       越界路由会落到未设置门 → 异常停机。 */
+    if (!g_ioapic_ready || vector < 32 || vector > 47) return -1;
     extern uint32_t acpi_irq_gsi(uint32_t irq);
     uint32_t gsi = acpi_irq_gsi(irq);
-    ioapic_route_gsi(gsi, vector, g_ioapic_bsp_lapic, unmask ? 0 : 1);
-    return 0;
+    return ioapic_route_gsi(gsi, vector, g_ioapic_bsp_lapic, unmask ? 0 : 1);
 }
 
 int ioapic_mask_irq(uint8_t irq, int mask) {
     if (!g_ioapic_ready) return -1;
     extern uint32_t acpi_irq_gsi(uint32_t irq);
-    ioapic_set_gsi_mask(acpi_irq_gsi(irq), mask);
-    return 0;
+    return ioapic_set_gsi_mask(acpi_irq_gsi(irq), mask);
 }
 
 static void program_ioapic(uint8_t bsp_lapic_id) {
@@ -373,6 +389,12 @@ static void program_ioapic(uint8_t bsp_lapic_id) {
     g_ioapic_base     = madt_base ? madt_base : IOAPIC_BASE_DEFAULT;
     g_ioapic_gsi_base = madt_base ? acpi_ioapic_gsi_base() : 0;
     map_page_2m(g_ioapic_base & ~0x1FFFFFULL, g_ioapic_base & ~0x1FFFFFULL);
+    /* 版本寄存器 bits23:16 = 重定向表项数-1；缺失/异常按常见 24 项处理。 */
+    {
+        uint32_t ver = ioapic_read_raw(0x01);
+        uint32_t n = ((ver >> 16) & 0xFFu) + 1u;
+        g_ioapic_max_redir = (n >= 2u && n <= 120u) ? n : 24u;
+    }
     /* 补齐 PIT 时钟中断路由。原实现只路由 IRQ1/IRQ12，而 apic_init
        已 mask 8259(禁用 PIC)且 mask LVT0(不再 ExtINT)——导致 PIT(IRQ0)时钟
        中断【没有任何送达路径】→ aura_timer_irq_handler 永不触发 → sched_run
@@ -482,12 +504,10 @@ void send_eoi(uint8_t irq) {
        (0xFEE000B0) 清"in-service"，否则 LAPIC 认为该向量仍在处理，
        后续同/低优先级中断被永久阻塞（键鼠只触发一次就卡死）。
        纯 PIC 模式下 LAPIC 可能未启用，该写被硬件忽略，无害。 */
-    __asm__ __volatile__ (
-        "movl $0, %%eax\n"
-        "movl $0xFEE000B0, %%edx\n"
-        "movl %%eax, (%%rdx)\n"
-        ::: "%eax", "%edx", "memory"
-    );
+    {
+        extern void aura_lapic_eoi(void);
+        aura_lapic_eoi();
+    }
 }
 
 // 屏蔽IRQ

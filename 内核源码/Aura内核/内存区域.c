@@ -47,8 +47,8 @@ static int 内存区域_归还页_总线(void *页, unsigned 阶)
 {
     extern long 模块总线_调用(uint16_t, uint16_t, void *, uint32_t, void *, uint32_t);
     extern int  mm_free_pages_addr(void *addr, unsigned int order);
-    struct { void *地址; uint32_t 阶; } 问 = { 页, 阶 };
-    struct { int 结果; } 答 = { -1 };
+    内存_释放请求 问 = { 页, 阶 };
+    内存_释放应答 答 = { -1 };
     long 调 = 模块总线_调用(0x0200u, 0x0002u, &问, sizeof(问), &答, sizeof(答));
     if (调 == 总线_成功) return 答.结果;
     /* 只有总线本身尚未就绪/方法未实现时才回退直接调用。
@@ -59,9 +59,6 @@ static int 内存区域_归还页_总线(void *页, unsigned 阶)
     return (int)调;
 }
 
-/* 模块总线的释放载荷（与 模块总线.h 中的布局一致） */
-typedef struct { void *地址; unsigned 阶; } 内存释放请求_;
-typedef struct { int 结果; }                 内存释放应答_;
 #include <stdbool.h>
 #include <string.h>
 #include "Aura内核唯一总契约头.h"
@@ -91,8 +88,8 @@ static void mm_free_page_back(void *pg) {
        保证早期初始化（总线尚未初始化）不会因此失效。 */
     {
         extern long 模块总线_调用(uint16_t, uint16_t, void *, uint32_t, void *, uint32_t);
-        内存释放请求_ 问 = { pg, 0 };
-        内存释放应答_ 答 = { 0 };
+        内存_释放请求 问 = { pg, 0 };
+        内存_释放应答 答 = { 0 };
         long 调 = 模块总线_调用(0x0200u, 0x0002u, &问, sizeof(问), &答, sizeof(答));
         if (调 == 总线_错_未注册 || 调 == 总线_错_未实现)
             mm_free_pages_addr(pg, 0);
@@ -636,6 +633,9 @@ static long vma_mmap_locked(uint64_t addr, uint64_t length, int prot, int flags,
     }
 
     /* 非 MAP_FIXED：新地址不与任何既有 VMA 重叠，失败回滚已在 vma_map_pages 内 */
+    if (vma_free_slots(sp) < 1) return -ENOMEM;   /* 段表已满：先拒，免白映射后再撤 */
+    r = pt_prepare_4k_range(start, start + len);
+    if (r != 0) return (r == -3) ? -EFAULT : -ENOMEM;
     r = vma_map_pages(start, start + len, prot);
     if (r != 0) return r;
 

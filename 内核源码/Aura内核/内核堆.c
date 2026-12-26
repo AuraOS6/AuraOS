@@ -414,7 +414,7 @@ void *kcalloc(size_t nmemb, size_t size, int flags) {
    kmalloc 后未全量初始化即使用 → 读到的垃圾值每次启动不同 → 随机崩溃/花屏乱码
    (终端模式几乎不分配故稳定)。统一清零, 消除"脏内存"类非确定性。 */
 
-void *kmalloc(size_t size, int flags) {
+void *kmalloc(size_t size, uint64_t flags) {
     (void)flags;
     void *p = malloc(size);
     if (p) memset(p, 0, size);

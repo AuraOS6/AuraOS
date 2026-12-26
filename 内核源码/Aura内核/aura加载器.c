@@ -3,7 +3,7 @@
 // AuraOS ELF 加载器 + 通用 ABI 兼容层 v1.1
 //   · 静态 ELF64 (ET_EXEC)：PT_LOAD 段拷贝 + bss 清零 + 栈/堆固定高区
 //   · 入口 `syscall` 指令(LSTAR/#UD/#GP 三通道)；int 0x80 门为 i386 寄存器约定兼容入口
-//   · 现状：应用仍以 ring0 运行（页表 U=0），属待消除缺陷，不是设计目标
+//   · 现状：.aua 应用固定以 ring3(CPL3) 私有页表运行；外部符号经蹦床(0x6000+i)分发
 // ============================================================================
 
 #include <stdint.h>
@@ -524,6 +524,23 @@ int             g_app_crashed = 0;          /* 应用异常/被终止标志(长�
    否则保留原内核停机诊断。 */
 int aura_app_running(void) { return g_elf_depth > 0; }
 
+/* 窗口范围命中后仍须逐页确认当前页表确实映射了这些页：镜像窗含对齐填充、
+   span_min 扩展区与段间空洞，按范围放行会让内核直接解引用/拷贝落在未映射页上，
+   在内核 .text 触发 #PF 从而整机停机。 */
+static int aura_user_pages_present(uint64_t addr, uint64_t len) {
+    if (len == 0) return 1;
+    if (len > (uint64_t)-1 - addr) return 0;
+    extern uint64_t pt_get_leaf_flags(uint64_t virt);
+    uint64_t end = addr + len;
+    uint64_t p = addr & ~0xFFFULL;
+    while (p < end) {
+        if (!(pt_get_leaf_flags(p) & 1ULL)) return 0;   /* PTE_PRESENT */
+        if (p > (uint64_t)-1 - 0x1000ULL) break;
+        p += 0x1000ULL;
+    }
+    return 1;
+}
+
 /* 用户地址判定：按【本层实际窗】而不是全局常量区间 —— 窗由分配器动态给出，两把尺不可能同时正确。
  * kind: 0=任意(镜像+栈+堆) 1=只要动态窗(栈/堆) 2=只要镜像窗
  * 返回: 1 允许 / 0 拒绝 / -1 无窗信息（调用方回退静态判据） */
@@ -541,15 +558,18 @@ int aura_user_range_ok(uintptr_t addr, size_t len, int kind) {
     if (kind != 2) {
         if (c->stk_win_lo[d] && c->stk_win_hi[d] > c->stk_win_lo[d] &&
             addr >= c->stk_win_lo[d] && addr < c->stk_win_hi[d] &&
-            len <= c->stk_win_hi[d] - addr) return 1;
+            len <= c->stk_win_hi[d] - addr)
+            return aura_user_pages_present(addr, (uint64_t)len);
         if (c->hpb_win_lo[d] && c->hpb_win_hi[d] > c->hpb_win_lo[d] &&
             addr >= c->hpb_win_lo[d] && addr < c->hpb_win_hi[d] &&
-            len <= c->hpb_win_hi[d] - addr) return 1;
+            len <= c->hpb_win_hi[d] - addr)
+            return aura_user_pages_present(addr, (uint64_t)len);
         if (kind == 1) return 0;
     }
     if (c->img_win[d] && c->img_win_hi[d] > c->img_win[d] &&
         addr >= c->img_win[d] && addr < c->img_win_hi[d] &&
-        len <= c->img_win_hi[d] - addr) return 1;
+        len <= c->img_win_hi[d] - addr)
+        return aura_user_pages_present(addr, (uint64_t)len);
     return 0;
 }
 
@@ -723,6 +743,7 @@ struct ring3_cpu_state {
     uint64_t pml4;                          /* 48 */
     int32_t in_kernel;                      /* 56 */
     int32_t active;                         /* 60 */
+    uint64_t entry_tmp;                     /* 64: 入口暂存（防碰用户栈） */
 };
 static struct ring3_cpu_state g_ring3_cpus[RING3_CPU_MAX]
         __attribute__((aligned(64)));
@@ -732,6 +753,14 @@ static inline struct ring3_cpu_state *ring3_here(void) {
     return &g_ring3_cpus[c];
 }
 static int ring3_here_active(void) { return ring3_here()->active != 0; }
+
+/* 无环三会话时的 rsp0 兜底栈：防止意外 CPL3→CPL0 转移用 0 当栈顶三重故障 */
+#define RSP0_BACKUP_SIZE 8192
+static uint8_t g_rsp0_backup[RING3_CPU_MAX][RSP0_BACKUP_SIZE] __attribute__((aligned(16)));
+static inline uint64_t ring3_rsp0_fallback(uint32_t cpu) {
+    if (cpu >= RING3_CPU_MAX) cpu = 0;
+    return ((uint64_t)(uintptr_t)g_rsp0_backup[cpu] + RSP0_BACKUP_SIZE) & ~0xFULL;
+}
 
 static void ring3_bind_gs(uint32_t cpu) {
     if (cpu >= RING3_CPU_MAX) return;
@@ -850,7 +879,7 @@ static void ring3_sess_leave(int idx) {
         tss_set_rsp0_cpu(平台_当前核(), p->kstack_top);
     } else {
         ring3_sess_restore(pc, 0);
-        tss_set_rsp0_cpu(平台_当前核(), 0);
+        tss_set_rsp0_cpu(平台_当前核(), ring3_rsp0_fallback(平台_当前核()));
     }
     if (stk) kfree(stk);
 }
@@ -870,7 +899,7 @@ void 平台_环三切换(uint32_t from_tid, uint32_t to_tid) {
     }
     ring3_sess_restore(pc, next);
     if (next) tss_set_rsp0_cpu(cpu, next->kstack_top);
-    else tss_set_rsp0_cpu(cpu, 0);
+    else tss_set_rsp0_cpu(cpu, ring3_rsp0_fallback(cpu));
 }
 
 static uint64_t ring3_read_cr3(void) {
@@ -895,10 +924,13 @@ __asm__(
     ".globl aura_syscall_entry\n"
     ".type aura_syscall_entry,@function\n"
     "aura_syscall_entry:\n"
-    "    pushq %rax\n"
+    "    cld\n"
+    /* 不用 pushq 暂存 rax：ring3 入口的 RSP 仍是用户栈，若用户把 RSP 指到
+       不可写/未映射页，压栈会立刻 #PF。改存 per-CPU 字段。 */
+    "    movq %rax, %gs:64\n"
     "    movq %cr3, %rax\n"
     "    cmpq %gs:48, %rax\n"
-    "    popq %rax\n"
+    "    movq %gs:64, %rax\n"
     "    jne 9f\n"                         /* 非 ring3 页表根 ⇒ CPL0 来源 */
     "    cmpl $0, %gs:56\n"
     "    jne 9f\n"                         /* ring3 syscall 内的 CPL0 回调嵌套 */
@@ -914,12 +946,20 @@ __asm__(
     "    push %rcx\n" "    push %rbx\n" "    push %rax\n"
     "    movq %cr3, %rax\n"                /* rax 已入 regs[0]，可安全借用 */
     "    movq %rax, %gs:32\n"
-    "    mov %rsp, %rdi\n"
-    "    mov $1, %esi\n"
-    "    sub $8, %rsp\n"                   /* SysV: call 前须 16 字节对齐 */
+    /* 保存 FPU/SSE：内核 C 代码用 XMM，syscall 不得破坏用户浮点现场。
+       同时显式 16B 对齐后用 r12 保存帧基址（callee-saved）。 */
+    "    movq %rsp, %r12\n"
+    "    movq %rsp, %rdi\n"
+    "    movl $1, %esi\n"
+    "    andq $-16, %rsp\n"
+    "    subq $512, %rsp\n"
+    "    fxsave64 (%rsp)\n"
+    "    movq %r12, 496(%rsp)\n"
     "    call aura_syscall_regs\n"
-    "    add $8, %rsp\n"
-    "    mov %rax, 0(%rsp)\n"              /* 返回值落在 rax 槽 */
+    "    fxrstor64 (%rsp)\n"
+    "    movq 496(%rsp), %r12\n"
+    "    movq %r12, %rsp\n"
+    "    movq %rax, 0(%rsp)\n"              /* 返回值落在 rax 槽 */
     "    pop %rax\n" "    pop %rbx\n" "    pop %rcx\n" "    pop %rdx\n"
     "    pop %rsi\n" "    pop %rdi\n" "    pop %rbp\n" "    pop %r8\n"
     "    pop %r9\n"  "    pop %r10\n" "    pop %r11\n" "    pop %r12\n"
@@ -947,12 +987,18 @@ __asm__(
     "    push %r11\n" "    push %r10\n" "    push %r9\n"  "    push %r8\n"
     "    push %rbp\n" "    push %rdi\n" "    push %rsi\n" "    push %rdx\n"
     "    push %rcx\n" "    push %rbx\n" "    push %rax\n"
-    "    mov %rsp, %rdi\n"
+    "    movq %rsp, %r12\n"
+    "    movq %rsp, %rdi\n"
     "    xor %esi, %esi\n"
-    "    sub $8, %rsp\n"
+    "    andq $-16, %rsp\n"
+    "    subq $512, %rsp\n"
+    "    fxsave64 (%rsp)\n"
+    "    movq %r12, 496(%rsp)\n"
     "    call aura_syscall_regs\n"
-    "    add $8, %rsp\n"
-    "    mov %rax, 0(%rsp)\n"
+    "    fxrstor64 (%rsp)\n"
+    "    movq 496(%rsp), %r12\n"
+    "    movq %r12, %rsp\n"
+    "    movq %rax, 0(%rsp)\n"
     "    pop %rax\n" "    pop %rbx\n" "    pop %rcx\n" "    pop %rdx\n"
     "    pop %rsi\n" "    pop %rdi\n" "    pop %rbp\n" "    pop %r8\n"
     "    pop %r9\n"  "    pop %r10\n" "    pop %r11\n" "    pop %r12\n"
@@ -1829,6 +1875,120 @@ static int u_str_ok(int fu, long p) {
     return strnlen_user((const char *)(uintptr_t)p, UACCESS_MAX_STR) != 0;
 }
 
+/* from_user 感知的内核/用户拷贝：CPL0 来源允许内核缓冲直接搬运，
+   CPL3 来源统一走带缺页修复的 copy_*_user。返回 0 成功 / -EFAULT。 */
+static int u_copy_from_user(int fu, void *dst, const void *src, size_t n) {
+    if (n == 0) return 0;
+    if (!fu) { memcpy(dst, src, n); return 0; }
+    return copy_from_user(dst, src, n) == 0 ? 0 : -EFAULT;
+}
+static int u_copy_to_user(int fu, void *dst, const void *src, size_t n) {
+    if (n == 0) return 0;
+    if (!fu) { memcpy(dst, src, n); return 0; }
+    return copy_to_user(dst, src, n) == 0 ? 0 : -EFAULT;
+}
+
+/* ring3 syscall 能力门：CPL0 来源(内核/可信)直接放行，CPL3 任务须持相应能力位。 */
+static int r3_cap_require(int from_user, uint32_t cap) {
+    if (!from_user) return 1;
+    TaskTCB *cur = sched_current_task();
+    if (!cur) return 0;
+    if (sec_cap_check(cur, cap) == 0) return 1;
+    sec_cap_audit(sched_current_tid(), cap, sec_task_caps(cur));
+    return 0;
+}
+
+/* 面向 ring3 的有界格式化。
+   AURA_SYS_SNPRINTF 与导出符号 snprintf 都曾把用户 fmt + 原样 a3..a5 交给内核
+   vsnprintf：%s 可以读任意内核地址，超过 3 个吃参数的转换还会继续从内核栈上
+   取 vararg，造成内核信息泄露或 #PF。这里先静态扫描格式串：
+     · 只接受内核 vsnprintf 支持的说明符，拒绝 %n / * 宽度；
+     · 解析序列与 运行库桩.c:vsnprintf 保持一致（标志 # - 0、宽度/精度、长度 l/ll/z/h/hh/j/t）；
+     · 吃参数的转换最多 3 个（与 ABI 的 a3..a5 对齐）；
+     · %s 的实参必须是本进程可读且 4096 内以 NUL 结尾的用户串（0 按 "(null)" 放行）。 */
+#define AURA_SNP_FMT_MAX  1024
+#define AURA_SNP_STR_MAX  1024
+#define AURA_SNP_OUT_MAX  8192
+
+static long aura_user_snprintf(char *buf, size_t size, const char *fmt,
+                               long a3, long a4, long a5, int from_user) {
+    if (!from_user)
+        return fmt ? snprintf(buf, size, fmt, a3, a4, a5) : -1;
+    if (!fmt || size > AURA_SNP_OUT_MAX) return -EINVAL;
+    /* 全部输入/输出都经内核缓冲中转：直接在用户指针上扫描/写入存在并发
+       munmap 导致内核 #PF 或被并发改写格式串的 TOCTOU。 */
+    size_t outsz = size ? size : 1;
+    char *kb = (char *)kmalloc(AURA_SNP_FMT_MAX + 3 * AURA_SNP_STR_MAX + outsz, GFP_KERNEL);
+    if (!kb) return -ENOMEM;
+    char *kfmt = kb;
+    char *kstr[3] = { kb + AURA_SNP_FMT_MAX,
+                      kb + AURA_SNP_FMT_MAX + AURA_SNP_STR_MAX,
+                      kb + AURA_SNP_FMT_MAX + 2 * AURA_SNP_STR_MAX };
+    char *kout = kb + AURA_SNP_FMT_MAX + 3 * AURA_SNP_STR_MAX;
+    long ret = -EFAULT;
+    if (strncpy_from_user(kfmt, fmt, AURA_SNP_FMT_MAX) != 0) goto out;
+    if (size && !u_ptr_ok(1, (long)(uintptr_t)buf, (long)size)) goto out;
+
+    long args[3] = { a3, a4, a5 };
+    int argc = 0;
+    const char *p = kfmt;
+    while (*p) {
+        if (*p++ != '%') continue;
+        if (*p == '%') { p++; continue; }
+        /* 标志：# - 0（与 vsnprintf 相同；'+'/' ' 内核也不支持，直接拒绝） */
+        while (*p == '#' || *p == '-' || *p == '0') p++;
+        if (*p == '+' || *p == ' ' || *p == '*') { ret = -EINVAL; goto out; }
+        long width = 0;
+        while (*p >= '0' && *p <= '9') {
+            if (width < 1000000) width = width * 10 + (*p - '0');
+            p++;
+        }
+        if (width > 4096) { ret = -EINVAL; goto out; }
+        if (*p == '.') {
+            p++;
+            if (*p == '*') { ret = -EINVAL; goto out; }
+            long prec = 0;
+            while (*p >= '0' && *p <= '9') {
+                if (prec < 1000000) prec = prec * 10 + (*p - '0');
+                p++;
+            }
+            if (prec > 4096) { ret = -EINVAL; goto out; }
+        }
+        if (*p == 'l') { p++; if (*p == 'l') p++; }
+        else if (*p == 'z' || *p == 'j' || *p == 't') p++;
+        else if (*p == 'h') { p++; if (*p == 'h') p++; }
+        char c = *p;
+        if (!c) { ret = -EINVAL; goto out; }
+        p++;
+        if (c == 'd' || c == 'i' || c == 'u' || c == 'x' || c == 'X' ||
+            c == 'p' || c == 'c') {
+            if (++argc > 3) { ret = -EINVAL; goto out; }
+        } else if (c == 's') {
+            if (++argc > 3) { ret = -EINVAL; goto out; }
+            long sp = args[argc - 1];
+            if (sp != 0) {
+                if (strncpy_from_user(kstr[argc - 1],
+                                      (const char *)(uintptr_t)sp,
+                                      AURA_SNP_STR_MAX) != 0) goto out;
+                args[argc - 1] = (long)(uintptr_t)kstr[argc - 1];
+            }
+        } else {
+            ret = -EINVAL;               /* 含 %n 与未知说明符：一律拒绝 */
+            goto out;
+        }
+    }
+    ret = snprintf(kout, size, kfmt, args[0], args[1], args[2]);
+    if (size && ret >= 0) {
+        size_t n = (size_t)ret < (size - 1) ? (size_t)ret : (size - 1);
+        if (n && copy_to_user(buf, kout, n) != 0) { ret = -EFAULT; goto out; }
+        char z = 0;
+        if (copy_to_user(buf + n, &z, 1) != 0) { ret = -EFAULT; goto out; }
+    }
+out:
+    kfree(kb);
+    return ret;
+}
+
 /* 【真正的 sendmsg/recvmsg】Linux x86-64 的 msghdr（56B）：0 msg_name / 8 msg_namelen / 16 msg_iov /
    24 msg_iovlen / 32 msg_control / 40 msg_controllen / 48 msg_flags；
    iovec（16B）：0 base / 8 len。
@@ -1844,17 +2004,26 @@ static long do_sock_msg(int fu, long fd, long msgp, int is_recv) {
     extern long ipc_sock_recv(int, void *, uint64_t);
     if (msgp <= 0) return -14;                            /* EFAULT */
     if (!u_ptr_ok(fu, msgp, AURA_MSGHDR_SZ)) return -14;
-    unsigned char *m = (unsigned char *)(uintptr_t)msgp;
-    uint64_t iovp = *(uint64_t *)(m + 16);
-    uint64_t iovn = *(uint64_t *)(m + 24);
+    /* 整块拷入内核缓冲后再解析，避免并发改写/直接解引用用户指针 */
+    unsigned char mh[AURA_MSGHDR_SZ];
+    if (u_copy_from_user(fu, mh, (const void *)(uintptr_t)msgp, AURA_MSGHDR_SZ) != 0)
+        return -14;
+    uint64_t iovp = 0, iovn = 0;
+    memcpy(&iovp, mh + 16, 8);
+    memcpy(&iovn, mh + 24, 8);
     if (iovn == 0) return 0;
     if (iovn > AURA_IOV_MAX) return -90;                  /* EMSGSIZE */
-    if (!u_ptr_ok(fu, (long)iovp, (long)(iovn * AURA_IOV_SZ))) return -14;
+    long iovbytes = (long)(iovn * AURA_IOV_SZ);
+    if (!u_ptr_ok(fu, (long)iovp, iovbytes)) return -14;
+    unsigned char iov[AURA_IOV_MAX * AURA_IOV_SZ];
+    if (u_copy_from_user(fu, iov, (const void *)(uintptr_t)iovp,
+                         (size_t)iovbytes) != 0) return -14;
     long total = 0;
     for (uint64_t i = 0; i < iovn; i++) {
-        unsigned char *e = (unsigned char *)(uintptr_t)iovp + i * AURA_IOV_SZ;
-        uint64_t base = *(uint64_t *)e;
-        uint64_t len  = *(uint64_t *)(e + 8);
+        unsigned char *e = iov + i * AURA_IOV_SZ;
+        uint64_t base = 0, len = 0;
+        memcpy(&base, e, 8);
+        memcpy(&len, e + 8, 8);
         if (len == 0) continue;
         if (!u_ptr_ok(fu, (long)base, (long)len)) return total ? total : -14;
         long r = is_recv ? ipc_sock_recv((int)fd, (void *)(uintptr_t)base, len)
@@ -1934,6 +2103,18 @@ static long dispatch_core(long num, long a0, long a1, long a2, long a3, long a4,
         g_st_a1[sti]    = (uint64_t)a1;
         g_st_depth[sti] = (uint8_t)g_elf_depth;
         g_st_idx++;
+    }
+    /* 网络能力门：原始帧收发与 socket 族要求 AURA_CAP_NET（FULL 含全部位）。
+       普通应用默认集不含 NET，不得绕过能力位直接收发原始以太网帧或建 socket。 */
+    if (from_user) {
+        switch (num) {
+        case 41: case 42: case 43: case 44: case 45: case 46: case 47:
+        case 48: case 49: case 50: case 51: case 53:
+        case AURA_SYS_NET_XMIT: case AURA_SYS_NET_RXDEQ:
+            if (!r3_cap_require(from_user, AURA_CAP_NET)) return -EPERM;
+            break;
+        default: break;
+        }
     }
     switch (num) {
         case 0:  { /* read: 事件对象/管道/socketpair 优先, 其余交给 VFS ——
@@ -2079,7 +2260,9 @@ static long dispatch_core(long num, long a0, long a1, long a2, long a3, long a4,
         case 302:                               /* prlimit64(填 rlimit 出参=INFINITY) */
             if (a3) {
                 if (!u_ptr_ok(from_user, a3, 16)) return -EFAULT;
-                uint64_t *rl = (uint64_t *)a3; rl[0] = ~0ULL; rl[1] = ~0ULL;
+                uint64_t rl[2] = { ~0ULL, ~0ULL };
+                if (u_copy_to_user(from_user, (void *)a3, rl, sizeof(rl)) != 0)
+                    return -EFAULT;
             }
             return 0;
         case 318: if (!u_ptr_ok(from_user, a0, a1)) return -EFAULT;
@@ -2091,7 +2274,8 @@ static long dispatch_core(long num, long a0, long a1, long a2, long a3, long a4,
         case 17: return -38;                    /* pread64：未实现，如实返回 ENOSYS */
         case 18: return -38;                    /* pwrite64 */
         case 19: return -38;                    /* readv */
-        case 21: return sy_access((const char *)a0, a1);   /* access(21) —— 注意：33 是 dup2 而不是 access（原实现把 33 也标成 access，是错的） */
+        case 21: if (!u_str_ok(from_user, a0)) return -EFAULT;
+                 return sy_access((const char *)a0, a1);   /* access(21) —— 注意：33 是 dup2 而不是 access（原实现把 33 也标成 access，是错的） */
         /* ---- 补齐短项---- */
         case 23:  { /* select(23) 此前缺失(误以为 23 是 dup2, 实际 33 才是); 接 事件层.c 的 ev_select */
                     extern long ev_select(long,void*,void*,void*,void*);
@@ -2212,10 +2396,15 @@ static long dispatch_core(long num, long a0, long a1, long a2, long a3, long a4,
                     return ipc_sock_shutdown((int)a0, (int)a1); } /* shutdown（Linux 48 号） */
         case 51:  { extern int ipc_is_socketfd(int fd);  /* getsockname：简化填 AF_UNIX */
                     if (!ipc_is_socketfd((int)a0)) return -9;
-                    if (a1 && a2) {   /* P0-2: 两处都直接解引用 */
+                    if (a1 && a2) {   /* 出参走 copy_to_user，不直接解引用用户指针 */
                         if (!u_ptr_ok(from_user, a1, 2)) return -EFAULT;
                         if (!u_ptr_ok(from_user, a2, 4)) return -EFAULT;
-                        *(int *)a2 = 2; ((char *)a1)[0] = 1; ((char *)a1)[1] = 0;
+                        int fam = 2;
+                        unsigned char sa[2] = { 1, 0 };
+                        if (u_copy_to_user(from_user, (void *)a2, &fam, 4) != 0)
+                            return -EFAULT;
+                        if (u_copy_to_user(from_user, (void *)a1, sa, 2) != 0)
+                            return -EFAULT;
                     }
                     return 0; }
         case 29:  { extern long ipc_shmat(int,const void*,int);
@@ -2314,23 +2503,38 @@ static long dispatch_core(long num, long a0, long a1, long a2, long a3, long a4,
         /* ==================== 真信号(信号层.c) ====================
            13/14 号已就地改为真实现(原 `return 0` 假成功: handler 装上了却没人处理);
            15 号(rt_sigreturn)在 #UD 处理器里特判 —— 它需要寄存器帧指针, 不走通用分发。 */
-        case 234: { /* tgkill(tgid, tid, sig): 单线程模型下 tid 即进程号, 与 kill 同路 */
-                    extern int sg_raise_pending(uint32_t tid, int sig);
-                    extern int sched_task_exists(uint32_t tid);
-                    if (a1 <= 0 || !sched_task_exists((uint32_t)a1)) return -3;  /* ESRCH */
-                    return sg_raise_pending((uint32_t)a1, (int)a2); }
+        case 234: { /* tgkill(tgid, tid, sig): 单线程模型下 tid 即进程号, 与 kill 同路。
+                       统一走 pm_kill，复用其能力与目标授权检查。 */
+                    extern long pm_kill(long pid, long sig);
+                    if (a1 <= 0) return -3;  /* ESRCH */
+                    return pm_kill(a1, a2); }
         /* ---------------- Aura原生 ABI (as/ 用户态应用) ---------------- */
         case AURA_SYS_PUTS: {
             const char *s = (const char *)a0;
             if (s) {
                 if (!u_str_ok(from_user, a0)) return -EFAULT;
-                if (sy_user_out_active()) {      /* 重定向/管道捕获生效 */
-                    long len = 0;
-                    while (s[len]) len++;
-                    sy_user_out_write(s, len);
-                } else {
-                    printk("%s", s);
+                if (!from_user) {
+                    if (sy_user_out_active()) {
+                        long len = 0;
+                        while (s[len]) len++;
+                        sy_user_out_write(s, len);
+                    } else {
+                        printk("%s", s);
+                    }
+                    return 0;
                 }
+                /* CPL3：先拷进内核缓冲再输出，不在 printk 内直接解引用用户串 */
+                long slen = (long)strnlen_user(s, UACCESS_MAX_STR);
+                if (slen <= 0) return -EFAULT;
+                char *kb = (char *)kmalloc((size_t)slen + 1, GFP_KERNEL);
+                if (!kb) return -ENOMEM;
+                if (u_copy_from_user(from_user, kb, s, (size_t)slen) != 0) {
+                    kfree(kb); return -EFAULT;
+                }
+                kb[slen] = '\0';
+                if (sy_user_out_active()) sy_user_out_write(kb, slen - 1);
+                else                      printk("%s", kb);
+                kfree(kb);
             }
             return 0;
         }
@@ -2341,29 +2545,52 @@ static long dispatch_core(long num, long a0, long a1, long a2, long a3, long a4,
             long len = (long)a1;
             if (!s || len <= 0) return 0;
             if (!u_ptr_ok(from_user, a0, len)) return -EFAULT;
-            if (sy_user_out_active()) {      /* 重定向/管道: 同样是长度语义 */
-                sy_user_out_write(s, len);
-            } else {
-                kprint_raw(s, len);
+            if (!from_user) {
+                if (sy_user_out_active()) sy_user_out_write(s, len);
+                else                       kprint_raw(s, len);
+                return 0;
+            }
+            /* CPL3：分块拷入内核缓冲后逐块输出（不整段解引用用户指针） */
+            {
+                char kb[512];
+                long done = 0;
+                while (done < len) {
+                    long chunk = len - done;
+                    if (chunk > (long)sizeof(kb)) chunk = (long)sizeof(kb);
+                    if (u_copy_from_user(from_user, kb, s + done, (size_t)chunk) != 0)
+                        return -EFAULT;
+                    if (sy_user_out_active()) sy_user_out_write(kb, chunk);
+                    else                       kprint_raw(kb, chunk);
+                    done += chunk;
+                }
             }
             return 0;
         }
         case AURA_SYS_SNPRINTF: {
-            /* 用户态无格式化器, 内核代格式化: a0=buf a1=size a2=fmt a3..a5=参数 */
-            const char *fmt = (const char *)a2;
-            if (!u_ptr_ok(from_user, a0, a1)) return -EFAULT;
-            if (fmt && !u_str_ok(from_user, a2)) return -EFAULT;
-            /* 交界层自检 B5.1 抓到：原实现只把 fmt 传给 snprintf，
-               含 %d/%s 的格式串会去读根本没传进来的 vararg（栈上垃圾）。
-               这里把 ABI 约定的 a3..a5 一并转发；fmt 不含格式符时多传参数无害。 */
-            return fmt ? snprintf((char *)a0, (size_t)a1, fmt, a3, a4, a5) : -1;
+            /* 用户态无格式化器, 内核代格式化: a0=buf a1=size a2=fmt a3..a5=参数
+               统一走 aura_user_snprintf：限制格式符/参数个数并校验 %s 用户指针，
+               否则用户可借 %s 读内核地址、或让 vararg 读取越界到内核栈上。 */
+            return aura_user_snprintf((char *)(uintptr_t)a0, (size_t)a1,
+                                      (const char *)(uintptr_t)a2,
+                                      a3, a4, a5, from_user);
         }
-        case AURA_SYS_KMALLOC:  return (long)kmalloc((size_t)a0, 0);
-        case AURA_SYS_KFREE:    kfree((void *)a0); return 0;
+        /* 内核堆只属于内核：CPL3 来源不得直接分配/释放内核对象。
+           应用侧 kmalloc/kfree 经导出符号分别走 ring3_umalloc / 无操作。 */
+        case AURA_SYS_KMALLOC:
+            if (from_user) return -13;             /* EACCES */
+            return (long)kmalloc((size_t)a0, 0);
+        case AURA_SYS_KFREE:
+            if (from_user) return -13;             /* EACCES */
+            kfree((void *)a0);
+            return 0;
         case AURA_SYS_GETTIME: {
             uint64_t *ms = (uint64_t *)a0;
             if (!u_ptr_ok0(from_user, a0, 8)) return -EFAULT;
-            if (ms) *ms = 平台_取微秒() / 1000ULL;
+            if (ms) {
+                uint64_t now = 平台_取微秒() / 1000ULL;
+                if (u_copy_to_user(from_user, ms, &now, sizeof(now)) != 0)
+                    return -EFAULT;
+            }
             return 0;
         }
         case AURA_SYS_TASK_YIELD: {
@@ -2484,15 +2711,38 @@ static long dispatch_core(long num, long a0, long a1, long a2, long a3, long a4,
                现按【原始长度】校验并显式拒绝超上限者。 */
             if (a1 > 2048) return -22;                    /* EINVAL: 超过 TX 缓冲 */
             if (!u_ptr_ok(from_user, a0, (long)a1)) return -EFAULT;
-            return e1000e_tx_packet((const void *)a0, (uint16_t)a1);
+            {
+                /* 驱动直接读该缓冲（DMA/原生拷贝）：经内核中转，避免用户缺页/并发改页表 */
+                uint8_t *kb = (uint8_t *)kmalloc((size_t)a1, GFP_KERNEL);
+                if (!kb) return -ENOMEM;
+                if (u_copy_from_user(from_user, kb, (const void *)a0, (size_t)a1) != 0) {
+                    kfree(kb);
+                    return -EFAULT;
+                }
+                int r = e1000e_tx_packet(kb, (uint16_t)a1);
+                kfree(kb);
+                return r;
+            }
         case AURA_SYS_NET_RXDEQ:         /* 补齐: a0=buf a1=cap -> a2=len 取网络包 */
             if (!a0 || a1 == 0) return -22;                /* EINVAL */
+            if (a1 > 65536) return -22;                    /* 单包上限，防巨型分配 */
             if (!u_ptr_ok(from_user, a0, a1)) return -EFAULT;
             if (a2 && !u_ptr_ok(from_user, a2, 8)) return -EFAULT;
             {
-                int n = e1000e_rx_poll((void *)a0, (int)a1);
-                if (n < 0) return n;                       /* 驱动报错的原样上抛 */
-                if (n > 0 && a2) *(long *)a2 = (long)n;    /* a2 作长度出参 */
+                uint8_t *kb = (uint8_t *)kmalloc((size_t)a1, GFP_KERNEL);
+                if (!kb) return -ENOMEM;
+                int n = e1000e_rx_poll(kb, (int)a1);
+                if (n < 0) { kfree(kb); return n; }        /* 驱动报错的原样上抛 */
+                if (n > 0 && u_copy_to_user(from_user, (void *)a0, kb, (size_t)n) != 0) {
+                    kfree(kb);
+                    return -EFAULT;
+                }
+                kfree(kb);
+                if (n > 0 && a2) {
+                    long out = (long)n;
+                    if (u_copy_to_user(from_user, (void *)a2, &out, sizeof(out)) != 0)
+                        return -EFAULT;
+                }
                 return n;
             }
         case AURA_SYS_EXIT:
@@ -2515,6 +2765,7 @@ static long dispatch_core(long num, long a0, long a1, long a2, long a3, long a4,
    通用 ABI(0-300, sy_*) 仍是 guest(如 busybox)的 Linux 兼容门, 保留不动。 */
 void kapi_puts(const char *s) {
     if (!s) return;
+    if (!u_str_ok(1, (long)(uintptr_t)s)) return;   /* 只接受本进程可读用户串 */
     if (sy_user_out_active()) {              /* 重定向/管道捕获生效 */
         long len = 0;
         while (s[len]) len++;
@@ -2529,6 +2780,7 @@ void kapi_puts(const char *s) {
 void kapi_putn(const char *s, long len) {
     if (!s || len <= 0) return;
     if (len > 0x7FFFFFFFL) len = 0x7FFFFFFFL;
+    if (!u_ptr_ok(1, (long)(uintptr_t)s, len)) return;   /* 只接受用户缓冲 */
     if (sy_user_out_active()) sy_user_out_write(s, len);
     else kprint_raw(s, len);
 }
@@ -2536,6 +2788,7 @@ void kapi_putn(const char *s, long len) {
    旧实现终端所有输出都走 stdout, "stderr"这一概念在终端侧根本不存在。 */
 void kapi_eputs(const char *s) {
     if (!s) return;
+    if (!u_str_ok(1, (long)(uintptr_t)s)) return;
     long len = 0;
     while (s[len]) len++;
     (void)sy_write(2, s, len);
@@ -2608,6 +2861,7 @@ __asm__(
     ".globl aura_syscall_asm\n"
     ".type aura_syscall_asm,@function\n"
     "aura_syscall_asm:\n"
+    "    cld\n"
     "    push %rax\n"
     "    push %rbx\n"
     "    push %rcx\n"
@@ -2624,11 +2878,11 @@ __asm__(
     "    push %r14\n"
     "    push %r15\n"
     /* from_user = (CS.RPL == 3)；CS@128(%rsp) 与帧长无关 */
-    "    mov 128(%rsp), %r12\n"
-    "    and $3, %r12\n"
-    "    cmp $3, %r12\n"
-    "    sete %r12b\n"
-    "    movzbl %r12b, %r12d\n"
+    "    mov 128(%rsp), %r15\n"
+    "    and $3, %r15\n"
+    "    cmp $3, %r15\n"
+    "    sete %r15b\n"
+    "    movzbl %r15b, %r15d\n"
     /* 暂存: 只写 r8-r11，源寄存器(rax/rbx/rcx/rdx/rsi/rdi/rbp)此时全部完好 */
     "    mov %rsi, %r8\n"       /* r8  = a3 = arg5 */
     "    mov %rdi, %r9\n"       /* r9  = a4 = arg6 */
@@ -2639,14 +2893,19 @@ __asm__(
     "    mov %r11, %rdx\n"      /* arg3 = a1 */
     "    mov %rbx, %rsi\n"      /* arg2 = a0 */
     "    mov %rax, %rdi\n"      /* arg1 = num */
-    /* 栈参 + 对齐: and 后 rsp≡0, sub 16 仍 ≡0; call 入口 a5@8(%rsp) from_user@16(%rsp) */
-    "    mov %rsp, %r13\n"
+    /* 保存 FPU/SSE + 栈参数 + 16B 对齐: r12 存帧基址(callee-saved)。
+       FXSAVE 区放在 16(%rsp)，参数占 0..15，总 528B（16 的倍数）。 */
+    "    mov %rsp, %r12\n"
     "    and $-16, %rsp\n"
-    "    sub $16, %rsp\n"
+    "    sub $528, %rsp\n"
+    "    fxsave64 16(%rsp)\n"
+    "    mov %r12, 512(%rsp)\n"
     "    mov %r10, (%rsp)\n"
-    "    mov %r12, 8(%rsp)\n"
+    "    mov %r15, 8(%rsp)\n"
     "    call aura_syscall_dispatch_gate\n"
-    "    mov %r13, %rsp\n"
+    "    mov 512(%rsp), %r12\n"
+    "    fxrstor64 16(%rsp)\n"
+    "    mov %r12, %rsp\n"
     "    pop %r15\n"
     "    pop %r14\n"
     "    pop %r13\n"
@@ -2672,17 +2931,19 @@ __asm__(
     ".globl aura_gp_asm\n"
     ".type aura_gp_asm,@function\n"
     "aura_gp_asm:\n"
+    "    cld\n"
     "    push %rax\n"
     "    push %rbx\n"
     "    push %rcx\n"
     "    push %rdx\n"
-    "    movq 32(%rsp), %rax\n"     /* 错误码位于 4个push之前的rsp */
     "    movw $0x3F8, %dx\n"
     "    movb $'G', %al\n"
     "    outb %al, %dx\n"
     "    movb $'P', %al\n"
     "    outb %al, %dx\n"
-    "    mov %ax, %bx\n"
+    /* 错误码在 4 个 push 之前的栈顶；先取到 ebx 再打，原实现先写 'G' 到 al
+       把错误码低字节覆盖了 → 打印值不准。 */
+    "    movzwl 32(%rsp), %ebx\n"
     "    mov %bx, %cx\n"
     "    shr $12, %cx\n"
     "    and $0xF, %cx\n"
@@ -2741,6 +3002,7 @@ __asm__(
     "    mov g_prog_ret_rsp(%rip), %rsp\n"
     "    mov g_prog_ret_rbp(%rip), %rbp\n"   /* 必须恢复帧指针, 否则 epilogue 以垃圾 rbp 恢复栈 → triple fault */
     "    mov g_prog_ret_rip(%rip), %rax\n"
+    "    cld\n"                               /* 异常可能来自 DF=1 的用户代码：恢复内核 DF=0 约定 */
     "    sti\n"                               /* 长跳抛弃了中断帧, iretq 本会恢复 IF=1;
                                                  不补 sti 则时钟中断永久关闭(光标停闪/顶栏时间停走) */
     "    jmp *%rax\n"
@@ -2823,15 +3085,20 @@ long aura_ud_dispatch(uint64_t *regs, uint64_t *rip_slot) {
          * (同 Linux 返回用户态前检查 TIF_SIGPENDING)。用户 RSP = regs+120+24 = regs+144。 */
         {
             extern long sg_deliver_pending(uint64_t *regs, uint64_t *rip_slot, uint64_t user_rsp);
-            uint64_t ursp = (uint64_t)regs + 120 + 24;
+            uint64_t ucs = (uint64_t)regs[16];
+            uint64_t ursp = ((ucs & 3u) == 3u)
+                          ? *(uint64_t *)((char *)regs + 144)
+                          : (uint64_t)regs + 120 + 24;
             sg_deliver_pending(regs, rip_slot, ursp);
         }
         return sret;
     }
-    /* 真正的 user RSP。CPU push 24B(ring0→ring0 无错误码), handler push 15 个寄存器(120B),
-       rax 槽 = handler 入口 RSP - 120 ⇒ #GP 时 RSP = rslot + 120 + 24 = rslot + 144。 */
+    /* 真正的 user RSP：按帧内 CS.RPL 区分 ring3（压了 SS/RSP）与 ring0。 */
     uint64_t *rslot = (uint64_t*)regs;            /* rax 槽 */
-    uint64_t user_rsp = (uint64_t)rslot + 120 + 24;
+    uint64_t frame_cs = (uint64_t)regs[16];
+    uint64_t user_rsp = ((frame_cs & 3u) == 3u)
+                      ? *(uint64_t *)((char *)regs + 144)
+                      : (uint64_t)rslot + 120 + 24;
     uint8_t *ustack = (uint8_t*)user_rsp;
     /* 应用异常默认静默(仅由调用者报"命令未找到"), sys_trace_ctl(2) 打开诊断。
        内核自身异常必须全量 dump: 原逻辑在 g_elf_depth>0 时把内核崩溃也静默跳过,
@@ -2923,10 +3190,13 @@ ud_reported:
         /* 栈回溯 v2: 内核以 -O1 编译(-fomit-frame-pointer), rbp 无帧链, 按 rbp 上溯拿到的是
            随机数据(实测 ret=5e00015e00025e)。改为栈扫描: 逐槽打印, 落在内核 .text 的值即候选返回地址。 */
         {
+            extern char _kernel_start[], _text_end[];
+            uint64_t ks = (uint64_t)(uintptr_t)_kernel_start;
+            uint64_t ke = (uint64_t)(uintptr_t)_text_end;
             volatile uint64_t *sp = (volatile uint64_t *)(unsigned long)user_rsp;
             for (int k = 0; k < 40; k++) {
                 uint64_t v = sp[k];
-                const char *tag = ((v >= 0x1000000UL) && (v < 0x1040000UL))
+                const char *tag = ((v >= ks) && (v < ke))
                                   ? " <== 内核代码(候选返回地址)" : "";
                 printk("[K42-BT] sp+%02d = %016lx%s\n", k * 8, (unsigned long)v, tag);
             }
@@ -2947,6 +3217,7 @@ __asm__(
     ".globl aura_ud_asm\n"
     ".type aura_ud_asm,@function\n"
     "aura_ud_asm:\n"
+    "    cld\n"
     "    push %r15\n"
     "    push %r14\n"
     "    push %r13\n"
@@ -2966,7 +3237,16 @@ __asm__(
     /* CPU 异常压帧顺序 RFLAGS→CS→RIP(RIP 最后压=栈顶); 15 个寄存器(120B)之后 RIP=120, CS=128, RFLAGS=136。
        原 lea 136 读到的是 RFLAGS(0x246|RF 位), 被当作"跳飞 RIP" —— 历史所有"非 syscall 异常"报告均为假值。 */
     "    lea 120(%rsp), %rsi\n"     /* &RIP 槽 (ring0->ring0 无错误码) */
+    /* 显式 16B 对齐 + 保存 FPU/SSE（C 分发路径可能用 XMM，且原入口未对齐）。 */
+    "    mov %rsp, %r12\n"
+    "    and $-16, %rsp\n"
+    "    subq $512, %rsp\n"
+    "    fxsave64 (%rsp)\n"
+    "    mov %r12, 496(%rsp)\n"
     "    call aura_ud_dispatch\n"
+    "    mov 496(%rsp), %r12\n"
+    "    fxrstor64 (%rsp)\n"
+    "    mov %r12, %rsp\n"
     "    cmp $-1, %rax\n"
     "    je 1f\n"
     "    mov %rax, 0(%rsp)\n"       /* rax = syscall 结果 */
@@ -3746,7 +4026,76 @@ static int name_eq(const char *a, const char *b) {
    预检(见 elf_relocate)时必须放行, 否则会误判成"未解析符号"而拒绝加载。 */
 static int ring3_export_special(const char *nm) {
     return ring3_export_neutral(nm) ||
-           name_eq(nm, "kmalloc") || name_eq(nm, "kfree");
+           name_eq(nm, "kmalloc") || name_eq(nm, "kfree") ||
+           name_eq(nm, "kapi_kmalloc") || name_eq(nm, "kapi_kfree");
+}
+
+/* 从 ring3 直调会带来内核权限/内核读取面的导出：内核会替应用调用其函数指针回调
+   （回调在 CPL0 执行），或返回内核地址、改内核全局状态。仅允许持有可信能力
+   (AURA_CAP_FULL) 的系统应用调用，第三方应用一律 -EPERM。 */
+static int ring3_export_need_full(const char *name) {
+    static const char *list[] = {
+        /* 回调注册：内核会在内核上下文回调应用函数指针 */
+        "keyboard_set_callback", "mouse_set_callback", "mouse_set_wheel_callback",
+        "window_set_paint", "window_set_event", "window_set_close",
+        "wm_register_desktop_hooks", "wm_set_desktop_draw", "wm_set_wallpaper_dirty_cb",
+        "wm_register_desktop_refresh",
+        "term_set_output_hook", "fbcon_register_resize_hook", "fbcon_wallpaper_register",
+        /* 内核代执行的枚举回调（回调实参是内核缓冲指针） */
+        "sys_listdir", "wm_enum_windows", "disk_enum",
+        /* 进程/电源/设备轮询 */
+        "run_aura_app", "run_user_app", "run_app_as_task", "elf_run_file",
+        "halt", "acpi_poweroff", "acpi_reboot",
+        "e1000e_poll", "usb_xhci_poll", "ps2_input_poll", "ps2_input_poll_ex",
+        "e1000e_diag", "e1000e_tx_selftest",
+        /* 用户态驱动原语（MMIO/DMA/中断绑定：会把应用指针交给内核/硬件） */
+        "驱动_映射MMIO", "驱动_解除MMIO", "驱动_申请DMA", "驱动_释放DMA",
+        "驱动_枚举设备", "驱动_绑定中断", "驱动_等待中断", "驱动_申请端口",
+        /* 终端接管/全局状态（家目录、用户、IO 捕获、跟踪） */
+        "terminal_execute_cmd",
+        "sys_set_home_dir", "sys_set_path_dir",
+        "sys_set_user", "sys_set_user_io", "sys_set_user_io2",
+        "sys_pipe_ctl", "sys_pipe_captured", "sys_pipe_take", "sys_pipe_state",
+        "sys_trace_ctl",
+        /* 内核格式化（%s 可读内核地址）/ 服务表原语地址 */
+        "printk_impl", "printk", "svc_lookup",
+        "kapi_svc_register", "kapi_svc_unregister",
+    };
+    for (unsigned i = 0; i < sizeof(list) / sizeof(list[0]); i++)
+        if (name_eq(name, list[i])) return 1;
+    return 0;
+}
+
+/* 无 FULL 能力的 ring3 应用允许直调的白名单：这些导出不把用户指针写入内核、
+   不接收回调、不执行内核格式化。其余导出一律要求可信能力 —— 因为蹦床直调会
+   绕过 syscall 分发层的 from_user 指针校验，若放开 sys_open/sys_read/sys_getcwd
+   这类指针型导出，普通应用即可让内核代读写任意内核地址。 */
+static int ring3_export_public(const char *name) {
+    static const char *list[] = {
+        "kapi_puts", "kapi_putn", "kapi_eputs", "kapi_gettime_ms",
+        "platform_get_time_us", "platform_spin_wait", "平台_自旋等",
+        "sys_uptime_ms", "sys_cpu_idle_us",
+        "sched_yield", "sched_current_tid", "sched_task_count",
+        "sched_cpu_count", "sched_ctx_switches", "sched_ready_count",
+        "mem_get_total_bytes", "mem_get_free_bytes", "mem_phys_usable_bytes",
+        "nr_total_pages", "nr_free_pages",
+        "fbcon_is_initialized", "fbcon_get_cols", "fbcon_get_rows",
+        "fbcon_paint_epoch", "fbcon_char_width",
+        "fbcon_res_count", "fbcon_zoom_count",
+        "fbcon_wallpaper_count", "fbcon_wallpaper_current",
+        "fbcon_get_cursor_x", "fbcon_get_cursor_y",
+        "get_irq_count", "mouse_get_buttons",
+    };
+    for (unsigned i = 0; i < sizeof(list) / sizeof(list[0]); i++)
+        if (name_eq(name, list[i])) return 1;
+    return 0;
+}
+
+/* 当前 ring3 任务是否持有全部可信能力。无任务上下文不放行危险导出。 */
+static int ring3_have_full_cap(void) {
+    TaskTCB *cur = sched_current_task();
+    if (!cur) return 0;
+    return sec_cap_check(cur, AURA_CAP_FULL) == 0;
 }
 
 /* ring3 侧的 kmalloc：从本层堆窗【高址向下】分配，返回用户 VA。
@@ -3807,6 +4156,7 @@ enum ring3_export_kind {
     R3K_PATH_DIR,
     R3K_GLYPH,
     R3K_COLOR_GLYPH,
+    R3K_SNPRINTF,
     R3K_DIRECT,
 };
 
@@ -3815,12 +4165,25 @@ static int ring3_classify_export(int d, int i) {
     struct thunk_tbl *t = prog_ctx()->thunk_tbl[d];
     const char *nm = t->name[i];
     if (ring3_export_neutral(nm)) return R3K_NEUTRAL;
-    if (name_eq(nm, "kmalloc")) return R3K_UMALLOC;
-    if (name_eq(nm, "kfree"))   return R3K_KFREE;
+    /* 内核堆别名必须与 kmalloc/kfree 同走用户堆窗，绝不能落到内核 kmalloc */
+    if (name_eq(nm, "kmalloc") || name_eq(nm, "kapi_kmalloc")) return R3K_UMALLOC;
+    if (name_eq(nm, "kfree") || name_eq(nm, "kapi_kfree"))   return R3K_KFREE;
     if (name_eq(nm, "sys_get_home_dir")) return R3K_HOME;
     if (name_eq(nm, "sys_get_path_dir")) return R3K_PATH_DIR;
     if (name_eq(nm, "fbcon_lookup_glyph")) return R3K_GLYPH;
     if (name_eq(nm, "fbcon_color_lookup")) return R3K_COLOR_GLYPH;
+    /* snprintf 直调改走有界封装：%s 只接受本进程可读串，参数最多 3 个 */
+    if (name_eq(nm, "snprintf")) return R3K_SNPRINTF;
+    /* 黑名单显式列出高风险项（保留用于审计可读性），其余非白名单导出
+       同样要求 FULL 能力：白名单之外一律不向普通 ring3 应用直开。 */
+    if ((ring3_export_need_full(nm) || !ring3_export_public(nm)) &&
+        !ring3_have_full_cap()) {
+        if (!t->reported[i]) {
+            t->reported[i] = 1;
+            printk("[RING3] 拒绝导出 %s: 当前任务缺少可信能力\n", nm);
+        }
+        return -13;                          /* EACCES */
+    }
     void *fn = kernel_export_lookup(nm);
     if (!fn) {
         /* 【去重】每个槽位只报一次: 该打印落到屏幕上, 高频调用
@@ -3846,7 +4209,7 @@ static long ring3_call_export(long num, long a0, long a1, long a2,
     int kind = t->kind[i];
     if (!kind) {
         kind = ring3_classify_export(d, i);
-        if (kind < 0) return -38;
+        if (kind < 0) return kind;          /* 未解析(-38) / 缺能力(-13) 原样上抛 */
         t->kind[i] = (uint8_t)kind;
     }
     switch (kind) {
@@ -3865,6 +4228,8 @@ static long ring3_call_export(long num, long a0, long a1, long a2,
     }
     case R3K_GLYPH: {
         extern const uint8_t *fbcon_lookup_glyph(uint32_t cp, int *wide);
+        /* 输出指针由 ring3 传入：必须落在本进程可写用户区，否则拒绝（不得写内核地址） */
+        if (a1 && !u_ptr_ok(1, a1, (long)sizeof(int))) return -EFAULT;
         int wide = 0;
         const uint8_t *src = fbcon_lookup_glyph((uint32_t)a0, &wide);
         if (a1) *(int *)(uintptr_t)a1 = wide;
@@ -3876,6 +4241,8 @@ static long ring3_call_export(long num, long a0, long a1, long a2,
     }
     case R3K_COLOR_GLYPH: {
         extern const uint8_t *fbcon_color_lookup(uint32_t cp, int *w, int *h);
+        if (a1 && !u_ptr_ok(1, a1, (long)sizeof(int))) return -EFAULT;
+        if (a2 && !u_ptr_ok(1, a2, (long)sizeof(int))) return -EFAULT;
         int w = 0, h = 0;
         const uint8_t *src = fbcon_color_lookup((uint32_t)a0, &w, &h);
         if (a1) *(int *)(uintptr_t)a1 = w;
@@ -3887,6 +4254,9 @@ static long ring3_call_export(long num, long a0, long a1, long a2,
         memcpy((void *)(uintptr_t)u, src, (size_t)w * (size_t)h * 4u);
         return (long)u;
     }
+    case R3K_SNPRINTF:
+        return aura_user_snprintf((char *)(uintptr_t)a0, (size_t)a1,
+                                  (const char *)(uintptr_t)a2, a3, a4, a5, 1);
     default: {
         typedef long (*kfn6)(long, long, long, long, long, long);
         return ((kfn6)t->fnaddr[i])(a0, a1, a2, a3, a4, a5);
@@ -4927,8 +5297,32 @@ static int elf_run_buffer(const uint8_t *d, uint32_t size, const char *execfn,
     return 0;
 }
 
+/* 回收站是特殊目录：路径中任意一段为 ".trash" 或 "回收站" 即视为回收站，
+   其中的文件（含 .aua / 裸 ELF）一律禁止执行。按 '/' 分段精确匹配。 */
+static int path_in_trash(const char *path) {
+    if (!path) return 0;
+    const char *p = path;
+    while (*p) {
+        while (*p == '/') p++;
+        if (!*p) break;
+        const char *q = p;
+        while (*q && *q != '/') q++;
+        size_t n = (size_t)(q - p);
+        if ((n == 6 && memcmp(p, ".trash", 6) == 0) ||
+            (n == 9 && memcmp(p, "回收站", 9) == 0)) {
+            return 1;
+        }
+        p = q;
+    }
+    return 0;
+}
+
 /* 运行一个静态 ELF 文件（从路径读入内存后执行）。见 elf_run_buffer。 */
 int elf_run_argv(const char *path, int argc, const char **argv) {
+    if (path_in_trash(path)) {
+        printk("[AURA] 回收站内文件禁止运行: %s\n", path);
+        return -13;
+    }
     uint32_t size = 0;
     uint8_t *d = elf_read_all(path, &size);
     if (!d) { printk("[ELF] 读取失败: %s\n", path); return -1; }
@@ -5037,6 +5431,10 @@ int aura_read_meta(const char *path, char *out_display, int *out_icon, uint32_t 
 /* 运行一个 .aua 自描述执行包: 剥壳 → 定位内嵌 ELF → 执行。
    同时支持裸 .elf 路径(魔数不符则回退到 elf_run_argv, 平滑迁移)。返回: 0=成功, <0=失败 */
 int run_aura_app(const char *path, int argc, char **argv) {
+    if (path_in_trash(path)) {
+        printk("[AURA] 回收站内文件禁止运行: %s\n", path ? path : "(null)");
+        return -13;
+    }
     uint32_t size = 0;
     uint8_t *d = elf_read_all(path, &size);
     if (!d) { printk("[AURA] 读取失败: %s\n", path); return -1; }
@@ -5196,15 +5594,29 @@ int run_user_app_sync(const char *path, int argc, char **argv) {
    判定用路径前缀（strstr 返回起点即前缀），避免另造字符串工具。 */
 static uint64_t app_caps_for_path(const char *path) {
     if (!path) return AURA_CAP_USER;
+    while (*path == '/') path++;                 /* 容错绝对路径前缀 */
+    if (strstr(path, "..")) return AURA_CAP_USER; /* 路径穿越不得提升能力 */
     if (strstr(path, "cm/") == path || strstr(path, "as/") == path ||
         strstr(path, "run/") == path || strstr(path, "系统/") == path)
         return AURA_CAP_FULL;
-    if (strstr(path, "Aura") || strstr(path, "软件包服务"))
-        return AURA_CAP_FULL;
+    /* 旧实现此处用 "路径里含 Aura/软件包服务 即授 FULL"，可被
+       tmp/AuraEvil.aua 之类的任意路径绕过；系统应用均已在上述前缀目录下，
+       该宽松匹配删除，未知位置一律按第三方应用处理。 */
     return AURA_CAP_USER;
 }
 
+/* 供其它内核模块（如 pm_spawn）创建子任务时查询同一套路径→能力规则，
+   避免子任务绕过能力分配直接拿到的默认 FULL。 */
+uint64_t aura_app_caps_for_path(const char *path) {
+    return app_caps_for_path(path);
+}
+
 int run_user_app(const char *path, int argc, char **argv) {
+    /* 回收站是特殊目录：其中文件禁止运行，直接按权限拒绝返回，不建任务。 */
+    if (path_in_trash(path)) {
+        printk("[AURA] 回收站内文件禁止运行: %s\n", path ? path : "(null)");
+        return -13;
+    }
     /* 自检与安全权限 闸门：加载模块需要 AURA_CAP_MODULE。
        返回 -13(EACCES) 而不是 -1：调用方（终端/桌面）用 rc==-1 判定"文件不存在"
        并回退到 BusyBox，用 -1 会把"权限拒绝"误当成"文件缺失"。 */
@@ -5309,6 +5721,7 @@ static void app_task_entry(void *arg) {
    pri: 应用档位(APP_PRI_*)。颜色契约见 enum app_pri_band。 */
 uint32_t run_app_as_task(const char *path, int argc, const char **argv, int pri) {
     if (!path || !*path) return 0;
+    if (path_in_trash(path)) return 0;
     /* 越界档位收敛为应用档：颜色不受 pri 影响，这里只防调用方笔误抬高蓝手内权重 */
     if (pri < APP_PRI_DESKTOP || pri > APP_PRI_APP) {
         printk("[TASK] pri=%d 非应用档 → 收敛为 %d\n", pri, (int)APP_PRI_APP);

@@ -26,10 +26,12 @@
 
 #define AURA_CAP_FULL      (0xFFFFFFFFu)                                       /* 内核/可信任务：全部能力 */
 /* 不可信用户应用默认集。
-   【收紧】MODULE / DEBUG 已从 USER 移除：加载 `.hdun/.ml` 与
-   内核跟踪不再对普通应用开放。系统组件（cm/、as/、run/、系统/、Aura*、
-   软件包服务）由加载器 app_caps_for_path() 按路径授 FULL，因此终端、桌面、
-   命令包（含 sudo/strace/crontab 等）功能不受影响；第三方应用保持受限集。 */
+   【收紧】MODULE / DEBUG 已从 USER 移除：加载 `.aua` 与内核跟踪不再对普通
+   应用开放。系统组件（只认加载器 app_caps_for_path() 的前缀规则：
+   去掉前导 '/' 后以 cm/ as/ run/ 系统/ 开头、且路径不含 ".."）授 FULL，
+   因此终端、桌面、命令包（含 sudo/strace/crontab 等）功能不受影响；
+   其它路径（含 tmp/ 等任意位置以及 Aura*、软件包服务 字样）一律按第三方
+   受限集处理。 */
 #define AURA_CAP_USER      (AURA_CAP_IPC | AURA_CAP_SIGNAL | AURA_CAP_TASK)
 
 #endif /* _AURA_CAPABILITY_H */

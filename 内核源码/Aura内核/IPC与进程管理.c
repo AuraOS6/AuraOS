@@ -11,6 +11,7 @@
 int 进程模块注册总线(void);
 #include <stdbool.h>
 #include <stdint.h>
+#include <stdatomic.h>
 #include <string.h>
 #include "用户态访问.h"
 
@@ -130,6 +131,32 @@ static int ipc_cap_gate(uint32_t cap) {
     if (sec_cap_check(cur, cap) == 0) return 1;
     sec_cap_audit(sched_current_tid(), cap, sec_task_caps(cur));
     return 0;
+}
+
+/* 句柄/对象所有者校验：任务上下文只能访问自己创建的对象，内核/引导上下文放行。 */
+static int ipc_owner_ok(uint32_t owner) {
+    TaskTCB *cur = sched_current_task();
+    if (!cur) return 1;
+    if (owner == 0) return 1;
+    return owner == sched_current_tid();
+}
+static int ipc_task_is_full(void) {
+    TaskTCB *cur = sched_current_task();
+    return (!cur) || sec_cap_check(cur, AURA_CAP_FULL) == 0;
+}
+/* 受控用户拷贝：高半区内核缓冲(仅 CPL0 来源可达)直接搬运，低地址统一走带缺页修复的
+   copy_*_user，返回 0 成功 / -EFAULT。 */
+static int ipc_get_user(void *dst, const void *src, size_t n) {
+    if (n == 0) return 0;
+    if (!src) return -EFAULT;
+    if ((uintptr_t)src >= 0xFFFF800000000000ULL) { memcpy(dst, src, n); return 0; }
+    return copy_from_user(dst, src, n) == 0 ? 0 : -EFAULT;
+}
+static int ipc_put_user(void *dst, const void *src, size_t n) {
+    if (n == 0) return 0;
+    if (!dst) return -EFAULT;
+    if ((uintptr_t)dst >= 0xFFFF800000000000ULL) { memcpy(dst, src, n); return 0; }
+    return copy_to_user(dst, src, n) == 0 ? 0 : -EFAULT;
 }
 
 /* ================= §1 进程与任务管理（原 进程管理.c） ================= */
@@ -271,8 +298,8 @@ long pm_setpgid(long pid, long pgid) {
 /* ---- ④ 信号（协作式）：0 号查存在，SIGKILL/TERM 登记待终止，其余不投递。 ---- */
 #define MAX_PENDING_SIG 32
 static volatile uint32_t g_pending_kill[MAX_PENDING_SIG];   /* 按 tid 登记待终止 */
-/* 在册待终止请求计数；供 syscall 入口 O(1) 提前返回。 */
-static int g_pending_kill_n;
+/* 在册待终止请求计数；供 syscall 入口 O(1) 提前返回。原子读写免锁快路径。 */
+static _Atomic int g_pending_kill_n;
 
 /* 以下两个槽查找均要求调用方持 g_kill_lock。 */
 static int kill_slot(uint32_t tid) {
@@ -290,6 +317,22 @@ long pm_kill(long pid, long sig) {
     if (pid <= 0) return -EINVAL;
     uint32_t t = (uint32_t)pid;
     if (!sched_task_exists(t)) return -ESRCH;
+    /* 权限与目标授权：给自己发信号无需额外能力；向其它任务发信号须持
+       AURA_CAP_FULL，否则须持 AURA_CAP_SIGNAL 且目标必须是自己的子任务。
+       防止普通应用凭可猜 TID 终止桌面/终端/系统任务。 */
+    {
+        TaskTCB *cur = sched_current_task();
+        if (cur) {
+            uint32_t me = sched_current_tid();
+            if (me != 0 && t != me && sec_cap_check(cur, AURA_CAP_FULL) != 0) {
+                if (sec_cap_check(cur, AURA_CAP_SIGNAL) != 0 ||
+                    sched_task_ppid(t) != me) {
+                    sec_cap_audit(me, AURA_CAP_SIGNAL, sec_task_caps(cur));
+                    return -EPERM;
+                }
+            }
+        }
+    }
     if (sig == 0) return 0;                     /* 存在性检查 */
     /* 优先交给信号层登记 pending。 */
     {
@@ -315,7 +358,7 @@ long pm_kill(long pid, long sig) {
             return -EAGAIN;
         }
         g_pending_kill[s] = t;
-        g_pending_kill_n++;
+        atomic_fetch_add_explicit(&g_pending_kill_n, 1, memory_order_relaxed);
         aura_spin_unlock_irqrestore(&g_kill_lock, f);
         sched_wake(t);
         return 0;
@@ -327,14 +370,14 @@ long pm_kill(long pid, long sig) {
 /* 检查并消费本任务 pending kill；返回 1 表示应退出。
    只可由真正执行退出的一方调用，否则请求被吃掉。 */
 int pm_check_self_kill(void) {
-    if (!g_pending_kill_n) return 0;      /* 快速路径：本表通常为空 */
+    if (!atomic_load_explicit(&g_pending_kill_n, memory_order_relaxed)) return 0;      /* 快速路径：本表通常为空 */
     uint32_t t = sched_current_tid();
     if (!t) return 0;
     unsigned long f = aura_spin_lock_irqsave(&g_kill_lock);
     int s = kill_slot(t);
     if (s >= 0) {
         g_pending_kill[s] = 0;
-        g_pending_kill_n--;
+        atomic_fetch_sub_explicit(&g_pending_kill_n, 1, memory_order_relaxed);
     }
     aura_spin_unlock_irqrestore(&g_kill_lock, f);
     return s >= 0 ? 1 : 0;
@@ -342,7 +385,7 @@ int pm_check_self_kill(void) {
 
 /* 非破坏探测：返回 1 表示有待终止请求，不清登记。 */
 int pm_peek_self_kill(void) {
-    if (!g_pending_kill_n) return 0;      /* 快速路径：本表通常为空 */
+    if (!atomic_load_explicit(&g_pending_kill_n, memory_order_relaxed)) return 0;      /* 快速路径：本表通常为空 */
     uint32_t t = sched_current_tid();
     if (!t) return 0;
     unsigned long f = aura_spin_lock_irqsave(&g_kill_lock);
@@ -451,7 +494,15 @@ static long pm_spawn(const char *path, int argc, char **argv, int pri) {
         kfree(a->path); kfree(a); return -EAGAIN;
     }
 
-    调度结果 r = sched_add_task(pid, pri, pm_spawn_entry, a);
+    /* 子任务能力：不得高于父任务，且按目标路径重新套用加载器的路径规则。
+       原实现用 sched_add_task 默认给 FULL，spawn 第三方程序即可越过能力收紧。 */
+    extern uint64_t aura_app_caps_for_path(const char *path);
+    uint64_t child_caps = aura_app_caps_for_path(a->path);
+    {
+        TaskTCB *cur = sched_current_task();
+        if (cur) child_caps &= sec_task_caps(cur);
+    }
+    调度结果 r = sched_add_task_caps(pid, pri, pm_spawn_entry, a, child_caps);
     if (r != 0) {
         link_free(l);
         if (a->argv) { for (int i = 0; i < a->argc; i++) if (a->argv[i]) kfree(a->argv[i]); kfree(a->argv); }
@@ -517,8 +568,8 @@ long pm_wait4(long pid, void *status, long options, void *rusage) {
             pmeta_release(child);
             /* Linux status 编码：正常退出 (code&0xff)<<8；信号 sig&0x7f。 */
             if (status) {
-                int *st = (int *)status;
-                *st = sig ? (sig & 0x7f) : (int)((code & 0xffu) << 8);
+                int st = sig ? (int)(sig & 0x7f) : (int)((code & 0xffu) << 8);
+                if (copy_to_user(status, &st, sizeof(st)) != 0) return -EFAULT;
             }
             return (long)child;
         }
@@ -536,7 +587,7 @@ long pm_wait4(long pid, void *status, long options, void *rusage) {
         }
         if (nohang) return 0;            /* WNOHANG：有活子进程但无可回收者，立即返回 */
         if (平台_取微秒() > deadline) return -EINTR;   /* 超时：如实报告 */
-        sched_run();      /* 让出 CPU 等等子进程推进 */
+        sched_sleep_ms(1);  /* 睡 1ms 再查，避免忙等空转 */
     }
 }
 
@@ -598,7 +649,9 @@ static struct ev_obj g_ev[EV_SLOTS];
 static int ev_slot_of_locked(int fd) {
     int idx = fd - EV_FD_BASE;
     if (idx < 0 || idx >= EV_SLOTS) return -1;
-    return g_ev[idx].used ? idx : -1;
+    if (!g_ev[idx].used) return -1;
+    if (!ipc_owner_ok(g_ev[idx].owner)) return -1;   /* 只允许创建者操作 */
+    return idx;
 }
 static int ev_slot_of(int fd) {
     unsigned long f = aura_spin_lock_irqsave(&g_ev_lock);
@@ -716,10 +769,10 @@ long ev_timerfd_settime(int fd, int flags, const void *newv, void *oldv) {
     if (!newv) return -EINVAL;
     const long *its = (const long *)newv;      /* [sec,nsec] interval, [sec,nsec] value */
     if (oldv) {
-        long *oits = (long *)oldv;
-        oits[0] = 0; oits[1] = 0; oits[2] = 0; oits[3] = 0;   /* 简化：不回报旧值 */
+        long zero[4] = { 0, 0, 0, 0 };         /* 简化：不回报旧值 */
+        if (copy_to_user(oldv, zero, sizeof(zero)) != 0) return -EFAULT;
     }
-    /* 统一走 aura_timespec_to_us 校验，负值/越界返回 EINVAL。 */
+    /* 统一走 aura_timespec_to_us 校验（内部用 copy_from_user），负值/越界返回 EINVAL。 */
     extern long aura_timespec_to_us(const void *ts, uint64_t *out_us);
     uint64_t iv_us = 0, vl_us = 0;
     long r1 = aura_timespec_to_us(its, &iv_us);          /* it_interval */
@@ -767,11 +820,12 @@ long ev_timerfd_gettime(int fd, void *cur) {
     }
     aura_spin_unlock_irqrestore(&g_ev_lock, f);
     /* 锁外写用户内存。 */
-    long *its = (long *)cur;
+    long its[4];
     its[0] = (long)(iv / 1000000ULL);
     its[1] = (long)((iv % 1000000ULL) * 1000ULL);
     its[2] = (long)(left / 1000000ULL);
     its[3] = (long)((left % 1000000ULL) * 1000ULL);
+    if (copy_to_user(cur, its, sizeof(its)) != 0) return -EFAULT;
     return 0;
 }
 
@@ -823,7 +877,7 @@ long ev_read(int fd, void *buf, uint64_t count) {
         if (g_ev[idx].semaphore) { v = 1; g_ev[idx].counter -= 1; }
         else                     { v = g_ev[idx].counter; g_ev[idx].counter = 0; }
         aura_spin_unlock_irqrestore(&g_ev_lock, f);
-        *(uint64_t *)buf = v;
+        if (copy_to_user(buf, &v, sizeof(v)) != 0) return -EFAULT;
         return 8;
     }
     if (g_ev[idx].kind == EV_TIMERFD) {
@@ -864,7 +918,7 @@ long ev_read(int fd, void *buf, uint64_t count) {
         uint64_t n = g_ev[idx].expirations;
         g_ev[idx].expirations = 0;
         aura_spin_unlock_irqrestore(&g_ev_lock, f);
-        *(uint64_t *)buf = n;
+        if (copy_to_user(buf, &n, sizeof(n)) != 0) return -EFAULT;
         return 8;
     }
     aura_spin_unlock_irqrestore(&g_ev_lock, f);
@@ -879,7 +933,8 @@ long ev_write(int fd, const void *buf, uint64_t count) {
     if (idx < 0) return -EBADF;
     if (!buf) return -EFAULT;
     if (count < 8) return -EINVAL;
-    uint64_t v = *(const uint64_t *)buf;
+    uint64_t v = 0;
+    if (copy_from_user(&v, buf, sizeof(v)) != 0) return -EFAULT;
     if (v == 0xFFFFFFFFFFFFFFFFULL) return -EINVAL;   /* Linux：写 -1 非法 */
 
     f = aura_spin_lock_irqsave(&g_ev_lock);
@@ -999,17 +1054,23 @@ static long poll_validate(const void *fds, unsigned long nfds) {
     return 0;
 }
 
-/* 核心：轮询一次，返回就绪 fd 数或 0 */
+/* 核心：轮询一次，返回就绪 fd 数或 0。
+   用户 pollfd 不得直接解引用（校验与访问之间页表可变，且用户可并发改内容）：
+   每项先 copy_from_user 读入内核局部副本，算出 revents 再用 copy_to_user 写回。 */
+struct aura_pollfd { int fd; short events; short revents; };  /* 8 字节，与 ABI 一致 */
+
 static int poll_once(void *fds, unsigned long nfds, int is_ppoll) {
     int ready = 0;
+    (void)is_ppoll;
     for (unsigned long i = 0; i < nfds; i++) {
         /* struct pollfd { int fd; short events; short revents; } */
-        int   *pfd  = (int *)((char *)fds + i * 8);
-        short *pev  = (short *)((char *)fds + i * 8 + 4);
-        short *prev = (short *)((char *)fds + i * 8 + 6);
-        (void)is_ppoll;
-        *prev = fd_ready(*pfd, *pev);
-        if (*prev & (*pev | POLLERR | POLLHUP | POLLNVAL)) ready++;
+        struct aura_pollfd p;
+        char *ent = (char *)fds + i * POLLFD_SIZE;
+        if (copy_from_user(&p, ent, sizeof(p)) != 0) return -EFAULT;
+        p.revents = fd_ready(p.fd, p.events);
+        if (copy_to_user(ent + 6, &p.revents, sizeof(p.revents)) != 0)
+            return -EFAULT;
+        if (p.revents & (p.events | POLLERR | POLLHUP | POLLNVAL)) ready++;
     }
     return ready;
 }
@@ -1022,6 +1083,7 @@ static long poll_loop(void *fds, unsigned long nfds, long timeout_ms, int is_ppo
 
     for (;;) {
         int r = poll_once(fds, nfds, is_ppoll);
+        if (r < 0) { ipc_wait_end(NULL); return r; }       /* 拷贝失败 -> EFAULT */
         if (r > 0) { ipc_wait_end(NULL); return r; }
         if (timeout_ms == 0) { ipc_wait_end(NULL); return 0; }     /* 非阻塞：立即返回 */
         if (平台_取微秒() >= deadline) { ipc_wait_end(NULL); return 0; }
@@ -1034,10 +1096,11 @@ static long poll_loop(void *fds, unsigned long nfds, long timeout_ms, int is_ppo
 /* timespec 统一校验换算，三处共用；成功写入微秒，失败返回负 errno。 */
 long aura_timespec_to_us(const void *ts, uint64_t *out_us) {
     if (!ts || !out_us) return -EINVAL;
-    /* access_ok_any 来自用户态访问.h，勿重复声明。 */
-    if (!access_ok_any(ts, 16)) return -14;            /* EFAULT：结构体必须可读 */
-    const long *t = (const long *)ts;                /* { long tv_sec; long tv_nsec; } */
-    long sec = t[0], nsec = t[1];
+    /* 先整块拷入内核缓冲再判值：校验与读取之间用户页可被并发 munmap/改写。
+       copy_from_user 内部仍做 access_ok_any 边界校验。 */
+    long t[2];
+    if (copy_from_user(t, ts, sizeof(t)) != 0) return -14;  /* EFAULT */
+    long sec = t[0], nsec = t[1];                /* { long tv_sec; long tv_nsec; } */
     if (sec < 0 || nsec < 0 || nsec >= 1000000000L) return -EINVAL;
     /* 上限保护：防 sec*1e6 溢出 uint64。 */
     if ((uint64_t)sec > 315360000ULL) return -EINVAL;
@@ -1094,9 +1157,11 @@ long ev_select(long nfds, void *rfds, void *wfds, void *efds, void *tmo) {
        重建，返回前一次写回。 */
     unsigned char rs[128], ws[128], es[128];
     unsigned char ro[128], wo[128], eo[128];
-    if (r) memcpy(rs, r, nbytes);
-    if (w) memcpy(ws, w, nbytes);
-    if (e) memcpy(es, e, nbytes);
+    /* 入参位图经 copy_from_user 快照（不可直接 memcpy 用户指针：未做边界校验，
+       且校验与拷贝之间存在页表变化风险。出参最终经 copy_to_user 写回并检查失败）。 */
+    if (r && copy_from_user(rs, r, nbytes) != 0) return -EFAULT;
+    if (w && copy_from_user(ws, w, nbytes) != 0) return -EFAULT;
+    if (e && copy_from_user(es, e, nbytes) != 0) return -EFAULT;
     uint64_t deadline = (ms >= 0) ? (平台_取微秒() + (uint64_t)ms * 1000ULL)
                                   : (平台_取微秒() + 30ULL * 1000000ULL);
     for (;;) {
@@ -1120,11 +1185,12 @@ long ev_select(long nfds, void *rfds, void *wfds, void *efds, void *tmo) {
         }
         if (ready > 0 || ms == 0 || 平台_取微秒() >= deadline) {
             /* 返回前一次性写回：就绪位保留，未就绪位清零。 */
-            if (r) copy_to_user(r, ro, nbytes);
-            if (w) copy_to_user(w, wo, nbytes);
-            if (e) copy_to_user(e, eo, nbytes);
+            int werr = 0;
+            if (r && copy_to_user(r, ro, nbytes) != 0) werr = -EFAULT;
+            if (w && copy_to_user(w, wo, nbytes) != 0) werr = -EFAULT;
+            if (e && copy_to_user(e, eo, nbytes) != 0) werr = -EFAULT;
             ipc_wait_end(NULL);
-            return ready;
+            return werr ? werr : ready;
         }
         ipc_wait_begin(&g_poll_token);
         if (ipc_wait_interrupted()) { ipc_wait_end(NULL); return -EINTR; }
@@ -1154,6 +1220,7 @@ static struct ep_inst g_ep[EP_MAX_INST];
 static int ep_idx_of_locked(int epfd) {
     int idx = epfd - EP_FD_BASE;
     if (idx < 0 || idx >= EP_MAX_INST || !g_ep[idx].used) return -1;
+    if (!ipc_owner_ok(g_ep[idx].owner)) return -1;   /* 只允许创建者操作 */
     return idx;
 }
 
@@ -1189,9 +1256,16 @@ long ev_epoll_create1(int flags) {
 }
 
 long ev_epoll_ctl(int epfd, int op, int fd, void *ev) {
-    /* 先取用户数据，持锁时不碰用户指针。 */
-    uint32_t want_events = ev ? *(uint32_t *)ev : POLLIN;
-    uint64_t want_data = ev ? *(uint64_t *)((char *)ev + 4) : 0;
+    /* 先取用户数据，持锁时不碰用户指针。原实现直接解引用 ev（校验后被并发
+       改写/解除映射仍可让内核读错地址）；改用 copy_from_user 整块拷入。 */
+    uint32_t want_events = POLLIN;
+    uint64_t want_data = 0;
+    if (ev) {
+        unsigned char eb[EP_EVENT_SZ];
+        if (copy_from_user(eb, ev, EP_EVENT_SZ) != 0) return -EFAULT;
+        memcpy(&want_events, eb, 4);            /* events 4B @0 */
+        memcpy(&want_data, eb + 4, 8);          /* data   8B @4 */
+    }
 
     unsigned long f = aura_spin_lock_irqsave(&g_ep_lock);
     int eidx = ep_idx_of_locked(epfd);
@@ -1267,17 +1341,24 @@ long ev_epoll_wait(int epfd, void *events, int maxevents, int timeout_ms) {
         aura_spin_unlock_irqrestore(&g_ep_lock, f);
 
         int n = 0;
-        for (int i = 0; i < cnt && n < maxevents; i++) {
+        unsigned char outb[EP_MAX_ITEMS * EP_EVENT_SZ];   /* 最多 32*12=384B */
+        for (int i = 0; i < cnt && n < maxevents && n < EP_MAX_ITEMS; i++) {
             short got = fd_ready(snap[i].fd, (short)snap[i].events);
             if (got & (snap[i].events | POLLERR | POLLHUP | POLLNVAL)) {
-                uint32_t *pev = (uint32_t *)((char *)events + n * EP_EVENT_SZ);
-                uint64_t *pd  = (uint64_t *)((char *)events + n * EP_EVENT_SZ + 4);
-                *pev = (uint32_t)got;
-                *pd  = snap[i].data;
+                uint32_t ev32 = (uint32_t)got;
+                memcpy(outb + n * EP_EVENT_SZ, &ev32, 4);
+                memcpy(outb + n * EP_EVENT_SZ + 4, &snap[i].data, 8);
                 n++;
             }
         }
-        if (n > 0) { ipc_wait_end(NULL); return n; }
+        if (n > 0) {
+            if (copy_to_user(events, outb, (size_t)n * EP_EVENT_SZ) != 0) {
+                ipc_wait_end(NULL);
+                return -EFAULT;
+            }
+            ipc_wait_end(NULL);
+            return n;
+        }
         if (timeout_ms == 0) { ipc_wait_end(NULL); return 0; }
         if (平台_取微秒() >= deadline) { ipc_wait_end(NULL); return 0; }
         ipc_wait_begin(&g_poll_token);
@@ -1403,7 +1484,8 @@ static uint64_t pipe_avail(struct pipe_obj *p) { return p->wr - p->rd; }
 
 int ipc_is_pipefd(int fd) {
     unsigned long f = aura_spin_lock_irqsave(&g_ipc_lock);
-    int r = pipe_by_fd_locked(fd) ? 1 : 0;
+    struct pipe_obj *p = pipe_by_fd_locked(fd);
+    int r = (p && ipc_owner_ok(p->owner)) ? 1 : 0;
     aura_spin_unlock_irqrestore(&g_ipc_lock, f);
     return r;
 }
@@ -1490,12 +1572,26 @@ long ipc_pipe_read(int fd, void *buf, uint64_t count) {
     ipc_wait_end(NULL);
     uint64_t n = pipe_avail(p);
     if (n > count) n = count;
-    for (uint64_t i = 0; i < n; i++)
-        ((uint8_t *)buf)[i] = p->buf[(p->rd + i) % PIPE_CAP];
-    p->rd += n;
+    /* 逐块拷到用户缓冲（带缺页修复）：非法指针不会把内核带崩，
+       且只有成功拷贝的字节才从环形缓冲消费。 */
+    uint64_t done = 0;
+    while (done < n) {
+        uint64_t chunk = n - done;
+        if (chunk > 256) chunk = 256;
+        uint8_t tmp[256];
+        for (uint64_t i = 0; i < chunk; i++)
+            tmp[i] = p->buf[(p->rd + i) % PIPE_CAP];
+        if (copy_to_user((uint8_t *)buf + done, tmp, (size_t)chunk) != 0) {
+            aura_spin_unlock_irqrestore(&g_ipc_lock, f);
+            if (done) ipc_wake_obj(obj);
+            return done ? (long)done : -EFAULT;
+        }
+        p->rd += chunk;
+        done += chunk;
+    }
     aura_spin_unlock_irqrestore(&g_ipc_lock, f);
     ipc_wake_obj(obj);                                 /* 有空间了，唤醒写者 */
-    return (long)n;
+    return (long)done;
 }
 
 long ipc_pipe_write(int fd, const void *buf, uint64_t count) {
@@ -1550,9 +1646,22 @@ long ipc_pipe_write(int fd, const void *buf, uint64_t count) {
         }
         uint64_t n = count - done;
         if (n > space) n = space;
-        for (uint64_t i = 0; i < n; i++)
-            p->buf[(p->wr + i) % PIPE_CAP] = ((const uint8_t *)buf)[done + i];
-        p->wr += n;
+        /* 从用户缓冲逐块拷入（带缺页修复），失败时已写入的部分如实返回。 */
+        uint64_t w = 0;
+        while (w < n) {
+            uint64_t chunk = n - w;
+            if (chunk > 256) chunk = 256;
+            uint8_t tmp[256];
+            if (copy_from_user(tmp, (const uint8_t *)buf + done + w, (size_t)chunk) != 0) {
+                aura_spin_unlock_irqrestore(&g_ipc_lock, f);
+                if (done + w) ipc_wake_obj(obj);
+                return (done + w) ? (long)(done + w) : -EFAULT;
+            }
+            for (uint64_t i = 0; i < chunk; i++)
+                p->buf[(p->wr + i) % PIPE_CAP] = tmp[i];
+            p->wr += chunk;
+            w += chunk;
+        }
         done += n;
     }
     ipc_wait_end(NULL);
@@ -1573,7 +1682,7 @@ static void pipe_free_if_dead_locked(struct pipe_obj *p) {
 long ipc_pipe_close(int fd) {
     unsigned long f = aura_spin_lock_irqsave(&g_ipc_lock);
     struct pipe_obj *p = pipe_by_fd_locked(fd);
-    if (!p) {
+    if (!p || !ipc_owner_ok(p->owner)) {
         aura_spin_unlock_irqrestore(&g_ipc_lock, f);
         return -EBADF;
     }
@@ -1594,6 +1703,7 @@ struct sp_obj {
     uint32_t fa, fb;        /* 两个双向句柄（低 2 位 = 2 表示双向端） */
     int      fa_refs;       /* 端 a 的 fd 引用数（含 dup 副本）；0 = 本端已关闭 */
     int      fb_refs;
+    uint32_t owner;         /* 创建者 tid */
 };
 #define SP_SLOTS 16
 #define SP_FD_BASE 0x300000
@@ -1605,6 +1715,7 @@ static struct pipe_obj *sp_pipe_for_locked(int fd, int want_write) {
     uint32_t tag = (uint32_t)(fd - SP_FD_BASE);
     for (int i = 0; i < SP_SLOTS; i++) {
         if (!g_sp[i].used) continue;
+        if (!ipc_owner_ok(g_sp[i].owner)) continue;   /* 只允许创建者操作 */
         if (g_sp[i].fa == tag && g_sp[i].fa_refs > 0) return want_write ? g_sp[i].ab : g_sp[i].ba;
         if (g_sp[i].fb == tag && g_sp[i].fb_refs > 0) return want_write ? g_sp[i].ba : g_sp[i].ab;
     }
@@ -1704,6 +1815,7 @@ long ipc_socketpair(int domain, int type, int protocol, void *sv) {
     g_sp[slot].fb = (uint32_t)(slot * 2 + 1);
     g_sp[slot].fa_refs = 1;
     g_sp[slot].fb_refs = 1;
+    g_sp[slot].owner = sched_current_tid();
     h0 = (int)(SP_FD_BASE + g_sp[slot].fa);
     h1 = (int)(SP_FD_BASE + g_sp[slot].fb);
     aura_spin_unlock_irqrestore(&g_ipc_lock, f);
@@ -1744,6 +1856,7 @@ long ipc_sock_close(int fd) {
     unsigned long f = aura_spin_lock_irqsave(&g_ipc_lock);
     for (int i = 0; i < SP_SLOTS; i++) {
         if (!g_sp[i].used) continue;
+        if (!ipc_owner_ok(g_sp[i].owner)) continue;
         if (g_sp[i].fa == tag && g_sp[i].fa_refs > 0) {
             struct pipe_obj *rp = g_sp[i].ba, *wp = g_sp[i].ab;
             sp_release_end_locked(i, 1);      /* 只关本端，对端继续可用 */
@@ -1791,6 +1904,13 @@ static struct shm_attach g_shm_attach[SHM_ATTACH_MAX];
 #define IPC_RMID  0
 #define IPC_EXCL  02000
 
+/* 段所有者隔离：内核上下文/同任务/FULL 能力者放行，其余任务拒绝。 */
+static int ipc_shm_owner_ok(uint32_t owner) {
+    if (ipc_task_is_full()) return 1;
+    if (owner == 0) return 1;
+    return owner == sched_current_tid();
+}
+
 long ipc_shmget(int key, size_t size, int shmflg) {
     if (!ipc_cap_gate(AURA_CAP_IPC)) return -EPERM;
     /* size 先判上限（防取整回绕），IPC_EXCL 已存在返回 EEXIST。 */
@@ -1812,6 +1932,10 @@ long ipc_shmget(int key, size_t size, int shmflg) {
                 if (size > g_shm[i].size) {
                     aura_spin_unlock_irqrestore(&g_ipc_lock, f);
                     return -EINVAL;
+                }
+                if (!ipc_shm_owner_ok(g_shm[i].owner)) {
+                    aura_spin_unlock_irqrestore(&g_ipc_lock, f);
+                    return -EACCES;
                 }
                 aura_spin_unlock_irqrestore(&g_ipc_lock, f);
                 return i;
@@ -1849,12 +1973,27 @@ long ipc_shmat(int shmid, const void *shmaddr, int shmflg) {
     /* 不支持指定地址挂接，如实返回 ENOSYS；只接受 NULL。 */
     if (shmaddr) return -38;                          /* ENOSYS：不支持指定地址挂接 */
 
+    /* 本实现没有把共享段映射进用户 VMA，段地址是内核堆指针。
+       在应用私有地址空间里该地址既不可访问、返回出去又是内核指针泄漏，
+       因此只在当前地址空间就是内核主页表时放行（内核内部调用）。 */
+    {
+        uint64_t cr3;
+        __asm__ __volatile__ ("mov %%cr3, %0" : "=r"(cr3));
+        uint64_t kroot = pt_kernel_pml4_phys();
+        if (kroot && (cr3 & ~0xFFFULL) != (kroot & ~0xFFFULL))
+            return -38;                               /* ENOSYS：用户态不支持 */
+    }
+
     uint32_t me = sched_current_tid();
     unsigned long f = aura_spin_lock_irqsave(&g_ipc_lock);
     if (shmid < 0 || shmid >= SHM_MAX || !g_shm[shmid].used ||
         g_shm[shmid].deleted) {                       /* 已标记删除：不再接受新 attach */
         aura_spin_unlock_irqrestore(&g_ipc_lock, f);
         return -EINVAL;
+    }
+    if (!ipc_shm_owner_ok(g_shm[shmid].owner)) {
+        aura_spin_unlock_irqrestore(&g_ipc_lock, f);
+        return -EACCES;
     }
     /* 按 tid 记账引用，使 shmdt 不会减掉别人的引用 */
     int found = -1, free_slot = -1;
@@ -1914,6 +2053,10 @@ long ipc_shmctl(int shmid, int cmd, void *buf) {
         aura_spin_unlock_irqrestore(&g_ipc_lock, f);
         return -EINVAL;
     }
+    if (!ipc_shm_owner_ok(g_shm[shmid].owner)) {
+        aura_spin_unlock_irqrestore(&g_ipc_lock, f);
+        return -EACCES;
+    }
     if (cmd == IPC_RMID) {
         /* IPC_RMID：refs>0 只标记删除，最后 detach 回收。 */
         if (g_shm[shmid].refs > 0) {
@@ -1963,6 +2106,7 @@ struct sock_obj {
     struct sock_obj *queue[SOCK_QLEN];
     int      qhead, qtail, qcount;
     uint32_t tag;                       /* 对外句柄编码 */
+    uint32_t owner;                     /* 创建者/服务端 tid */
 };
 
 static struct sock_obj g_socks[SOCK_MAX];
@@ -1976,7 +2120,10 @@ static struct sock_obj *sock_by_fd_locked(int fd) {
     if (fd < SOCK_FD_BASE) return NULL;
     uint32_t tag = (uint32_t)(fd - SOCK_FD_BASE);
     for (int i = 0; i < SOCK_MAX; i++)
-        if (g_socks[i].used && g_socks[i].tag == tag) return &g_socks[i];
+        if (g_socks[i].used && g_socks[i].tag == tag) {
+            if (!ipc_owner_ok(g_socks[i].owner)) return NULL;   /* 只允许所属任务操作 */
+            return &g_socks[i];
+        }
     return NULL;
 }
 static struct sock_obj *sock_by_path_locked(const char *p) {
@@ -1992,6 +2139,7 @@ static struct sock_obj *sock_alloc_locked(void) {
             g_socks[i].used = true;
             g_socks[i].state = SS_CREATED;
             g_socks[i].tag = g_sock_tag++;
+            g_socks[i].owner = sched_current_tid();
             g_sock_refs[i] = 1;             /* 创建者的 fd 引用 */
             return &g_socks[i];
         }
@@ -2153,6 +2301,7 @@ long ipc_connect(int fd, const void *addr, int addrlen) {
         aura_spin_unlock_irqrestore(&g_ipc_lock, f);
         return -EMFILE;
     }
+    sv->owner = l->owner;                           /* 对端归监听方所有，由 accept 交给服务端 */
     int r = sock_make_pair_locked(c, sv);
     if (r != 0) {
         sv->used = false;
@@ -2325,6 +2474,7 @@ void ipc_sock_ref(int fd, int delta) {
         uint32_t tag = (uint32_t)(fd - SP_FD_BASE);
         for (int i = 0; i < SP_SLOTS; i++) {
             if (!g_sp[i].used) continue;
+            if (!ipc_owner_ok(g_sp[i].owner)) continue;
             if (g_sp[i].fa == tag) {
                 if (delta > 0) g_sp[i].fa_refs += delta;
                 else for (int k = 0; k < -delta; k++) sp_release_end_locked(i, 1);
@@ -2707,11 +2857,12 @@ long sg_sigaction(int sig, const void *act, void *oldact, unsigned long sigsetsi
     /* 先在锁外取完用户内存，持锁期间不碰用户指针。 */
     uint64_t want = 0, want_flags = 0, rst = 0, want_mask = 0;
     if (act) {
-        const unsigned char *a = (const unsigned char *)act;
-        want       = *(const uint64_t *)(a + SA_OFF_HANDLER);
-        want_flags = *(const uint64_t *)(a + SA_OFF_FLAGS);
-        rst        = *(const uint64_t *)(a + SA_OFF_RESTORER);
-        want_mask  = *(const uint64_t *)(a + SA_OFF_MASK);
+        uint64_t sa[4];
+        if (copy_from_user(sa, act, sizeof(sa)) != 0) return -EFAULT;
+        want       = sa[0];
+        want_flags = sa[1];
+        rst        = sa[2];
+        want_mask  = sa[3];
         /* handler 投递在 ring0 下无法正确恢复 RSP，如实返回 ENOSYS；
            SIG_DFL/SIG_IGN 不受影响。 */
         if (want != SIG_DFL && want != SIG_IGN) return -ENOSYS;
@@ -2738,11 +2889,8 @@ long sg_sigaction(int sig, const void *act, void *oldact, unsigned long sigsetsi
     aura_spin_unlock_irqrestore(&g_sig_lock, f);
 
     if (oldact) {
-        unsigned char *o = (unsigned char *)oldact;
-        *(uint64_t *)(o + SA_OFF_HANDLER)  = oh;
-        *(uint64_t *)(o + SA_OFF_FLAGS)    = of;
-        *(uint64_t *)(o + SA_OFF_RESTORER) = orst;
-        *(uint64_t *)(o + SA_OFF_MASK)     = om;
+        uint64_t so[4] = { oh, of, orst, om };
+        if (copy_to_user(oldact, so, sizeof(so)) != 0) return -EFAULT;
     }
     return 0;
 }
@@ -2756,7 +2904,7 @@ long sg_sigprocmask(int how, const void *set, void *oldset, unsigned long sigset
     (void)sigsetsize;
     uint64_t v = 0;
     if (set) {
-        v = *(const uint64_t *)set;      /* 锁外取用户数据 */
+        if (copy_from_user(&v, set, sizeof(v)) != 0) return -EFAULT;   /* 读用户数据 */
         /* SIGKILL/SIGSTOP 不可屏蔽（Linux 语义） */
         v &= ~((1ULL << SIGKILL) | (1ULL << SIGSTOP));
         if (how != SIG_BLOCK && how != SIG_UNBLOCK && how != SIG_SETMASK) return -EINVAL;
@@ -2776,7 +2924,7 @@ long sg_sigprocmask(int how, const void *set, void *oldset, unsigned long sigset
         else                         s->blocked = v;
     }
     aura_spin_unlock_irqrestore(&g_sig_lock, f);
-    if (oldset) *(uint64_t *)oldset = old;
+    if (oldset && copy_to_user(oldset, &old, sizeof(old)) != 0) return -EFAULT;
     return 0;
 }
 
@@ -2889,8 +3037,9 @@ long sg_deliver_pending(uint64_t *regs, uint64_t *rip_slot, uint64_t user_rsp) {
     f->magic   = SIGFRAME_MAGIC;
     f->rip     = *rip_slot;
     f->rsp     = user_rsp;
-    /* RFLAGS 在 CPU 压入帧中（user_rsp 处），不在 regs[]，防越界读。 */
-    f->rflags  = user_rsp ? *(const uint64_t *)(uintptr_t)user_rsp : 0;
+    /* RFLAGS 在 CPU 压入帧的固定槽 regs[17]（[15]=RIP,[16]=CS,[17]=RFLAGS）；
+       不再从 user_rsp 解引用（ring3 下那是用户栈地址，可能未映射）。 */
+    f->rflags  = regs[17];
     (void)R_R15;      /* R_R15 在下面恢复时用到，这里显式引用避免误判未使用 */
     f->rax = regs[R_RAX]; f->rbx = regs[R_RBX]; f->rcx = regs[R_RCX];
     f->rdx = regs[R_RDX]; f->rsi = regs[R_RSI]; f->rdi = regs[R_RDI];
@@ -2927,13 +3076,15 @@ long sg_sigreturn(uint64_t *regs, uint64_t *rip_slot) {
     /* 从当前用户 RSP 取帧地址（经调用方钩子，因入口帧布局不同） */
     uint64_t sp = 0;
     if (g_sig_get_rsp) g_sig_get_rsp(regs, &sp);
-    struct sig_saved *f = (struct sig_saved *)(uintptr_t)sp;
-    if (!f || f->magic != SIGFRAME_MAGIC) {
+    struct sig_saved snap;
+    if (!sp) return -EINVAL;
+    /* 用户帧经 copy_from_user 读入内核副本：未映射/缺页不会把内核带崩 */
+    if (copy_from_user(&snap, (const void *)(uintptr_t)sp, sizeof(snap)) != 0)
+        return -EFAULT;
+    if (snap.magic != SIGFRAME_MAGIC) {
         /* 魔数不符：拒绝恢复（用户伪造/栈被破坏）。不跳转，直接返回 EINVAL。 */
         return -EINVAL;
     }
-    /* 用户栈帧整份快照到内核栈，锁内不再碰用户指针。 */
-    struct sig_saved snap = *f;
 
     uint32_t tid = sched_current_tid();
     unsigned long lk = aura_spin_lock_irqsave(&g_sig_lock);

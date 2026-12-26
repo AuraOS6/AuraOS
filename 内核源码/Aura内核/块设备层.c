@@ -256,6 +256,8 @@ static inline void bd_outw(uint16_t port, uint16_t v) {
 #define ATA_PIO_STAT  0x1F7
 #define ATA_PIO_CMD   0x1F7
 
+extern uint64_t 平台_取微秒(void);
+
 static int ata_pio_wait(uint8_t mask, uint8_t want) {
     /* 空总线快速退出。无 ATA 设备(纯 CD-ROM/ISO 引导)时端口读恒为 0xFF
        (BSY 位持续为 1), 原 1M 次等待在虚拟机上每次 inb 都是一次 VM 退出, 会
@@ -265,7 +267,6 @@ static int ata_pio_wait(uint8_t mask, uint8_t want) {
        次数与真实时间是脱钩的：真机快 CPU 上可能只有几十毫秒（把仍在转的盘判死、
        反复复位端口），虚拟机上每次 inb 都是 VM 退出，又可能空转数分钟。
        改为 3 秒时间窗（按 平台_取微秒），语义确定、跨平台一致。 */
-    extern uint64_t 平台_取微秒(void);
     const uint64_t deadline = 平台_取微秒() + 3000000ULL;   /* 3s */
     int idle = 0;
     while (平台_取微秒() < deadline) {
@@ -293,6 +294,42 @@ static int ata_pio_wait(uint8_t mask, uint8_t want) {
  * 第一性原理：后端能力（28 位寻址）是硬约束，必须在【进入后端之前】与请求
  *   比对并拒绝，而不是把不可表达的高位悄悄截掉。故此处显式拒绝超范围请求。
  * （若将来要实现 LBA48，应在此处改为发 0x24/0x34 命令并写满 4 个 LBA 端口。） */
+/* 等 DRQ 置位（读/写每扇区前调用）。与 ata_pio_wait 一致按时间封顶：
+   原实现按 100 万次循环，虚拟机每次 inb 都是 VM 退出会空转极久；
+   且空总线 0xFF 同时带 DRQ 位，必须在判位前先识别。 */
+static int ata_pio_wait_drq(const char *op, uint64_t lba) {
+    const uint64_t deadline = 平台_取微秒() + 3000000ULL;
+    int idle = 0;
+    for (;;) {
+        uint8_t st = bd_inb(ATA_PIO_STAT);
+        if (st == 0xFF) {
+            if (++idle >= 4) {
+                printk("[ata_%s] DRQ 超时(空总线) lba=%llu\n",
+                       op, (unsigned long long)lba);
+                return -1;
+            }
+            if (平台_取微秒() >= deadline) {
+                printk("[ata_%s] DRQ 超时 3s lba=%llu\n", op, (unsigned long long)lba);
+                return -1;
+            }
+            continue;
+        }
+        idle = 0;
+        if (st & 0x01) {
+            uint8_t er = bd_inb(0x1F1);
+            printk("[ata_%s] DRQ ERR lba=%llu stat=0x%02X err=0x%02X\n",
+                   op, (unsigned long long)lba, st, er);
+            return -1;
+        }
+        if (st & 0x08) return 0;
+        if (平台_取微秒() >= deadline) {
+            printk("[ata_%s] DRQ 超时 3s lba=%llu stat=0x%02X\n",
+                   op, (unsigned long long)lba, st);
+            return -1;
+        }
+    }
+}
+
 #define ATA_LBA28_LIMIT 0x10000000ULL   /* 2^28 扇区 */
 static int ata_lba28_ok(uint64_t lba, uint32_t count, const char *op) {
     if (lba >= ATA_LBA28_LIMIT || (uint64_t)count > ATA_LBA28_LIMIT - lba) {
@@ -328,22 +365,7 @@ static int ata_pio_read(struct aura_blkdev *bd, uint64_t lba,
         bd_outb(ATA_PIO_CMD, 0x20);                     // READ SECTORS
         for (uint32_t s = 0; s < batch; s++) {
             /* 等 DRQ 置 (读前) */
-            uint8_t st; int tries = 0;
-            do {
-                st = bd_inb(ATA_PIO_STAT);
-                if (st & 0x01) {
-                    uint8_t er = bd_inb(0x1F1);
-                    printk("[ata_read] DRQ ERR lba=%llu stat=0x%02X err=0x%02X\n",
-                           (unsigned long long)(lba+s), st, er);
-                    return -1;
-                }
-                tries++;
-            } while (!(st & 0x08) && tries < 1000000);
-            if (!(st & 0x08)) {
-                printk("[ata_read] DRQ timeout lba=%llu stat=0x%02X\n",
-                       (unsigned long long)(lba+s), st);
-                return -1;
-            }
+            if (ata_pio_wait_drq("read", lba + s) != 0) return -1;
             for (int i = 0; i < 256; i++)
                 ((uint16_t *)p)[s * 256 + i] = bd_inw(ATA_PIO_DATA);
         }
@@ -378,22 +400,7 @@ static int ata_pio_write(struct aura_blkdev *bd, uint64_t lba,
         bd_outb(ATA_PIO_CMD, 0x30);                     // WRITE SECTORS
         for (uint32_t s = 0; s < batch; s++) {
             /* 等 DRQ 置 (写前) */
-            uint8_t st; int tries = 0;
-            do {
-                st = bd_inb(ATA_PIO_STAT);
-                if (st & 0x01) {
-                    uint8_t er = bd_inb(0x1F1);
-                    printk("[ata_write] DRQ ERR lba=%llu stat=0x%02X err=0x%02X\n",
-                           (unsigned long long)(lba+s), st, er);
-                    return -1;
-                }
-                tries++;
-            } while (!(st & 0x08) && tries < 1000000);
-            if (!(st & 0x08)) {
-                printk("[ata_write] DRQ timeout lba=%llu stat=0x%02X\n",
-                       (unsigned long long)(lba+s), st);
-                return -1;
-            }
+            if (ata_pio_wait_drq("write", lba + s) != 0) return -1;
             for (int i = 0; i < 256; i++)
                 bd_outw(ATA_PIO_DATA, ((const uint16_t *)p)[s * 256 + i]);
         }
@@ -411,7 +418,7 @@ static int ata_pio_write(struct aura_blkdev *bd, uint64_t lba,
     }
     bd_outb(ATA_PIO_DRV, 0xE0);
     bd_outb(ATA_PIO_CMD, 0xE7);
-    ata_pio_wait(0x80, 0x00);
+    if (ata_pio_wait(0x80, 0x00) != 0) return -1;   /* FLUSH CACHE 失败如实上报 */
     return 0;
 }
 
