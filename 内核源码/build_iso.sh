@@ -106,6 +106,7 @@ declare -A AURA_RENAME=(
     ["设置.aua"]="settings.aua"
     ["图像解码服务.aua"]="svc_imgdecode.aua"
     ["视频解码服务.aua"]="svc_viddecode.aua"
+    ["Aura图形引擎2.0.aua"]="auragfx.aua"
 )
 shopt -s nullglob
 # 【用途分类 · 2026-10-04】不是所有 .aua 都该进桌面 as/。
@@ -187,6 +188,13 @@ if [ "${MINI_GUI:-0}" = 1 ]; then
         aura_files+=("$DESKTOP_APP")
     else
         echo "  [MINI_GUI] 未找到 $DESKTOP_APP —— 本次镜像不带桌面（只出终端）"
+    fi
+    # 独立图形引擎共享服务包：内核引导期装载为共享窗，两套桌面加载期绑定 aura_gfx_*。
+    ENGINE_APP="$APP_RUN_ROOT/Aura图形引擎2.0/Aura图形引擎2.0.aua"
+    if [ -f "$ENGINE_APP" ]; then
+        aura_files+=("$ENGINE_APP")
+    else
+        echo "  [MINI_GUI] 缺少 $ENGINE_APP —— 桌面将无法绑定共享图形引擎" >&2
     fi
     if [ "${AURA_MATERIAL:-0}" = 1 ]; then
         MATERIAL_APP="$OUT_ROOT/Material/Material桌面/Material桌面.aua"

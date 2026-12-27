@@ -73,9 +73,9 @@ AuraOS/
 │  └─ Makefile、build_iso.sh、linker.ld
 ├─ 用户源码/
 │  ├─ libc/、crt0.c、link_user.ld、pack_aura.sh
-│  ├─ Aura桌面2.0/           Rust 桌面 workspace
+│  ├─ Aura桌面2.0/           Rust 桌面 workspace（含独立共享引擎服务 crate）
 │  ├─ 服务/（含本地 deb 安装器 debin.c）、媒体/、工具/、测试/、icons/、图标资源/、rootfs/
-│  └─ Makefile、build_aura2.sh、build_zm.sh
+│  └─ Makefile、build_aura2.sh、build_engine.sh、build_zm.sh
 ├─ 终端源码/               终端模块、服务宿主与打包脚本
 ├─ 可选源码/                  可选桌面原型（Material桌面，make material-iso 单独构建）
 ├─ 脚本工具/                  构建、校验、虚拟机启动与资源生成脚本

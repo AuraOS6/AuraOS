@@ -23,7 +23,7 @@ make material-iso
 
 可通过 MATERIAL_CJK 指定中文字体，通过 MATERIAL_LATIN 和 MATERIAL_MEDIUM 指定常规、中粗西文字体。默认使用系统的微米黑。变量均为字体文件路径。不要提交本地字体文件或构建输出。
 
-输出为 `编译产物/AuraOS-Material.iso`，内含两套桌面：默认进命令行，输入 `gui -1` 启动 `run/Aura桌面2.0/Aura桌面2.0.aua`，输入 `gui -2` 启动 `run/Material桌面/Material桌面.aua`。两套桌面共用同一份 `Aura图形引擎2.0` crate（`make engine` 可单独构建）。不替换默认桌面包或 `编译产物/AuraOS.iso`。两种镜像共用打包暂存目录，请分别构建；默认桌面沿用 `make`。
+输出为 `编译产物/AuraOS-Material.iso`，内含两套桌面与独立共享图形引擎：默认进命令行，输入 `gui -1` 启动 `run/Aura桌面2.0/Aura桌面2.0.aua`，输入 `gui -2` 启动 `run/Material桌面/Material桌面.aua`。液态玻璃与核心光栅实现独立打包为 `run/Aura图形引擎2.0/Aura图形引擎2.0.aua`（`make engine` 可单独构建），内核引导期装载为共享服务窗，两套桌面加载期绑定 `aura_gfx_*` C ABI，不再各自携带这份实现。不替换默认桌面包或 `编译产物/AuraOS.iso`。两种镜像共用打包暂存目录，请分别构建；默认桌面沿用 `make`。
 
 ## 实现与边界
 

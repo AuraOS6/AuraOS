@@ -49,6 +49,8 @@ mkdir -p "$BUILD_OUT" "$RUST_OUT"
 # [共享服务库] PNG/BMP 解码由 /run/aura服务/ 下的用户态共享服务库（用户源码/Makefile
 # 的 图像解码服务/视频解码服务 目标）提供；桌面不再静态链接 媒体/图像解码器.c 与 媒体/解压.c，
 # 运行时直调 aura_img_decode（同一 CPL3/CR3 普通函数调用，不经内核）；媒体/ 源文件与内存缓冲区逻辑保留不动。
+# [独立图形引擎] 液态玻璃与核心光栅下沉到 Aura图形引擎2.0.aua，先构建它再编桌面。
+bash "$ROOT/build_engine.sh"
 
 cd "$WORKSPACE"
 RUSTFLAGS="-C relocation-model=static -C code-model=large" \

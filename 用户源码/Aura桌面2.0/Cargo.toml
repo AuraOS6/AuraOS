@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
     "Aura图形引擎2.0",
+    "Aura图形引擎2.0服务",
     "Aura运行时2.0",
     "Aura桌面主程序2.0",
     "Aura任务管理器2.0",

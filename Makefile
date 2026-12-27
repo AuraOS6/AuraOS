@@ -32,12 +32,10 @@ terminal:
 desktop:
 	@bash 用户源码/build_aura2.sh
 
-# 共享图形引擎独立构建：Aura桌面2.0 与 Material桌面 均依赖同一 crate。
+# 共享图形引擎独立构建：产出 run/Aura图形引擎2.0/Aura图形引擎2.0.aua，
+# 两套桌面加载期绑定 aura_gfx_*，不再各自携带液态玻璃与光栅实现。
 engine:
-	@cd 用户源码/Aura桌面2.0 && RUSTFLAGS="-C relocation-model=static -C code-model=large" \
-		CARGO_TARGET_DIR="$(CURDIR)/编译产物/用户构建/Rust" \
-		~/.cargo/bin/cargo +nightly build -Z build-std=core \
-		--target x86_64-unknown-linux-gnu --release -p aura-graphics-engine-2
+	@bash 用户源码/build_engine.sh
 
 builtin-apps: apps
 	@bash 用户源码/build_zm.sh

@@ -1,0 +1,13 @@
+[package]
+name = "aura-graphics-engine-2-service"
+version = "0.1.0"
+edition = "2021"
+description = "Aura 图形引擎 2.0 共享服务库（独立 .aua，导出 C ABI 供两套桌面调用）"
+
+[lib]
+name = "aura_graphics_engine_2_service"
+path = "src/lib.rs"
+crate-type = ["staticlib"]
+
+[dependencies]
+aura-graphics-engine-2 = { path = "../Aura图形引擎2.0" }
