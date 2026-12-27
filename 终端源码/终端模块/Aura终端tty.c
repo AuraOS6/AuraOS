@@ -10957,10 +10957,15 @@ static int term_gui_launch(int 桌面号) {
     term_fbcon_hooks_off();
     int old_v = s_aura_verbose;
     s_aura_verbose = 1;
-    int rc = term_run_app_as_task(桌面路径, 0, NULL, 0);  /* 0=桌面档 */
+    /* 双桌面由会话接管加载与切换。沿用单核同步入口，避免注销后再次排队时
+       等待前一轮的调度任务。普通镜像仍按原有桌面优先级走任务入口。 */
+    int 双桌面 = aura_read_meta("run/Aura桌面2.0/session.aua", disp, &icon, &color) == 0;
+    int rc = 双桌面 ? term_run_sync(桌面路径, 0, NULL)
+                    : term_run_app_as_task(桌面路径, 0, NULL, 0);
     s_aura_verbose = old_v;
     kapi_gui_keep_services(0);                  /* 桌面退出后恢复常规清理 */
     fbcon_resume();                             /* 桌面挂起过控制台, 必须恢复 */
+    if (双桌面) fbcon_clear();                    /* 注销后清除上一桌面留在命令区的图像 */
     term_fbcon_hooks_on();                      /* 重注册会整屏重绘, 回到命令行 */
     shell_decor_mark_dirty();                   /* 桌面把屏幕整个画过了, 装饰必须重画 */
     if (rc == TERM_TASK_FAILED) {
