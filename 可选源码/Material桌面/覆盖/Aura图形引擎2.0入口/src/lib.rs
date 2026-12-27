@@ -276,7 +276,7 @@ impl 宿主接口 for 内核宿主 {
                     长 += 1;
                 }
             }
-            for b in b"/wallpaper.cfg\0" {
+            for b in b"/material-wallpaper.cfg\0" {
                 if 长 < 路径.len() {
                     路径[长] = *b;
                     长 += 1;
@@ -308,7 +308,7 @@ impl 宿主接口 for 内核宿主 {
                     长 += 1;
                 }
             }
-            for b in b"/settings.json\0" {
+            for b in b"/material-settings.json\0" {
                 if 长 < 路径.len() {
                     路径[长] = *b;
                     长 += 1;
@@ -326,7 +326,7 @@ impl 宿主接口 for 内核宿主 {
         运行时::壁纸版本()
     }
 
-    /// 设置应用把选中的壁纸写进 `<家目录>/wallpaper.cfg`；桌面读这个文件。
+    /// 设置应用把选中的壁纸写进 `<家目录>/material-wallpaper.cfg`；桌面读这个文件。
     fn 读壁纸配置(&mut self, 出: &mut [u8]) -> usize {
         let 路径 = unsafe { &mut *core::ptr::addr_of_mut!(壁纸配置缓冲) };
         let 家 = 运行时::家目录();
@@ -338,7 +338,7 @@ impl 宿主接口 for 内核宿主 {
                     长 += 1;
                 }
             }
-            for b in b"/wallpaper.cfg\0" {
+            for b in b"/material-wallpaper.cfg\0" {
                 if 长 < 路径.len() {
                     路径[长] = *b;
                     长 += 1;

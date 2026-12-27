@@ -29,16 +29,30 @@ OUT_AUA="$APP_OUT/Aura图形引擎2.0/Aura图形引擎2.0.aua"
 RUST_OUT="$BUILD_OUT/Rust"
 LINK_SCRIPT=link_user.ld
 WORKSPACE="$ROOT/Aura桌面2.0"
-MATERIAL_DIR="$REPO_ROOT/可选源码/Material桌面"
 HEAP_SIZE=0x04000000
-if [ "${1:-}" = --material ]; then
+MATERIAL_DIR="$REPO_ROOT/可选源码/Material桌面"
+MODE="${1:-}"
+if [ "$MODE" = --session-glass ]; then
+    OUT_ELF="$OUT_ROOT/Material/原版桌面.elf"
+    OUT_AUA="$OUT_ROOT/Material/Aura图形引擎2.0/Aura图形引擎2.0.aua"
+    RUST_OUT="$OUT_ROOT/Material/Rust"
+    LINK_SCRIPT="$MATERIAL_DIR/link.ld"
+elif [ "$MODE" = --material ]; then
     # 单独链接原型，复用主线的 crt0 与图像解码服务，不替换默认桌面包。
     LINK_SCRIPT="$MATERIAL_DIR/link.ld"
     WORKSPACE="$OUT_ROOT/Material/Aura桌面2.0"
     RUST_OUT="$OUT_ROOT/Material/Rust"
     OUT_ELF="$OUT_ROOT/Material/桌面.elf"
-    OUT_AUA="$OUT_ROOT/Material/Aura图形引擎2.0/Aura图形引擎2.0.aua"
-    # 为窗口动效快照和图库大图留出空间。
+    OUT_AUA="$OUT_ROOT/Material/Aura图形引擎2.0/material.aua"
+fi
+set --
+if [ "$LINK_SCRIPT" = "$MATERIAL_DIR/link.ld" ]; then
+    # 两桌面使用相同堆窗大小，保留用户态导出的公共暂存页位置。
+    mkdir -p "$OUT_ROOT/Material"
+    gcc -ffreestanding -fno-builtin -fno-stack-protector -O2 -fno-pie -fno-PIC \
+        -mno-red-zone -m64 -mcmodel=large -mgeneral-regs-only \
+        -c "$MATERIAL_DIR/桌面内存.c" -o "$OUT_ROOT/Material/buffers.o"
+    set -- "$OUT_ROOT/Material/buffers.o"
     HEAP_SIZE=0x08000000
 fi
 STATIC_LIB="$RUST_OUT/$TARGET/release/libaura_desktop_2_entry.a"
@@ -57,7 +71,7 @@ CARGO_TARGET_DIR="$RUST_OUT" \
 cd "$ROOT"
 ld -nostdlib -static -T "$LINK_SCRIPT" -z max-page-size=0x1000 -e _start \
     --unresolved-symbols=ignore-all -q --emit-relocs --defsym=BASE=$BASE \
-    -o "$OUT_ELF" "$BUILD_OUT/crt0.o" "$STATIC_LIB"
+    -o "$OUT_ELF" "$BUILD_OUT/crt0.o" "$STATIC_LIB" "$@"
 
 # 保险：加载器只认 64/PC32/PLT32/RELATIVE/IRELATIVE/GLOB_DAT/JUMP_SLOT。
 if readelf -rW "$OUT_ELF" | grep -qE 'R_X86_64_(GOTPCREL|GOTPCRELX|32S?)'; then
@@ -71,4 +85,15 @@ mkdir -p "$(dirname "$OUT_AUA")"
 # 已迁到 图像解码服务（heap_size=80MB）；桌面只保留输入/输出媒体缓冲（共 <=44MB）。
 ./pack_aura.sh "$OUT_ELF" "$OUT_AUA" \
     "name=AURA2;display=Aura图形引擎2.0;icon=0;color=0xFF4FC3F7;version=2.0;heap_size=$HEAP_SIZE"
+if [ "$MODE" = --material ]; then
+    SESSION="$OUT_ROOT/Material"
+    gcc -ffreestanding -fno-builtin -fno-stack-protector -O2 -fno-pie -fno-PIC \
+        -mno-red-zone -m64 -mcmodel=large -mgeneral-regs-only \
+        -c "$MATERIAL_DIR/桌面会话.c" -o "$SESSION/session.o"
+    ld -nostdlib -static -T "$LINK_SCRIPT" -z max-page-size=0x1000 -e _start \
+        --unresolved-symbols=ignore-all --emit-relocs --defsym=BASE=$BASE \
+        -o "$SESSION/session.elf" "$BUILD_OUT/crt0.o" "$SESSION/session.o"
+    ./pack_aura.sh "$SESSION/session.elf" "$(dirname "$OUT_AUA")/session.aua" \
+        "name=AuraSession;display=桌面会话;icon=0;version=1.0;heap_size=0x00400000"
+fi
 echo "[aura2] 完成: $OUT_AUA"

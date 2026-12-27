@@ -183,7 +183,12 @@ if [ "${MINI_GUI:-0}" = 1 ]; then
     DESKTOP_APP="$APP_RUN_ROOT/Aura图形引擎2.0/Aura图形引擎2.0.aua"
     if [ "${AURA_MATERIAL:-0}" = 1 ]; then
         DESKTOP_APP="$OUT_ROOT/Material/Aura图形引擎2.0/Aura图形引擎2.0.aua"
-        [ -f "$DESKTOP_APP" ] || { echo "缺少 Material 桌面包" >&2; exit 1; }
+        [ -f "$DESKTOP_APP" ] || { echo "缺少默认桌面包" >&2; exit 1; }
+        for part in session.aua material.aua material01.pack; do
+            f="$OUT_ROOT/Material/Aura图形引擎2.0/$part"
+            [ -f "$f" ] || { echo "缺少桌面组件 $f" >&2; exit 1; }
+            aura_files+=("$f")
+        done
     fi
     if [ -f "$DESKTOP_APP" ]; then
         aura_files+=("$DESKTOP_APP")
@@ -590,9 +595,6 @@ if [ -d "$AURA_RES_SRC" ]; then
     # 扁平 ASCII 文件名：避免 GRUB module2 对空格/多级中文路径解析差异。
     # 壁纸由资源目录现扫，不写死数量或文件名；顺序按自然序号，wall1..wallN。
     WALL_DIR="$AURA_RES_SRC/Aura壁纸"
-    if [ "${AURA_MATERIAL:-0}" = 1 ]; then
-        WALL_DIR="$OUT_ROOT/Material/壁纸"
-    fi
     WALL_FILES=()
     while IFS= read -r _wf; do
         [ -n "$_wf" ] && WALL_FILES+=("$_wf")
@@ -622,10 +624,14 @@ if [ -d "$AURA_RES_SRC" ]; then
     # 原图不丢字节绝对路径信息由归档索引给出，桌面运行时读区间交同一个解码器。
     _wall_n="${#WALL_FILES[@]}"
     _pack_n=0
-    for ((_start=0; _start<_wall_n; _start+=4)); do
+    # 内核只遍历前 64 个 Multiboot2 标签。双桌面增加 3 个模块，
+    # 原有 20 张壁纸改为两个归档，给 framebuffer 和 ACPI 标签留位置。
+    _per_pack=4
+    if [ "${AURA_MATERIAL:-0}" = 1 ]; then _per_pack=10; fi
+    for ((_start=0; _start<_wall_n; _start+=_per_pack)); do
         _pack_n=$((_pack_n + 1))
         _pack_name="$(printf 'wallpapers%02d.pack' "$_pack_n")"
-        python3 - "$_dst/$_pack_name" "${WALL_FILES[@]:_start:4}" <<'PYWALL'
+        python3 - "$_dst/$_pack_name" "${WALL_FILES[@]:_start:_per_pack}" <<'PYWALL'
 import sys, struct
 out, srcs = sys.argv[1], sys.argv[2:]
 payload = bytearray()
@@ -779,10 +785,11 @@ else:
     #   桌面第二项; 原 Console [dynmap](headless 同步宿主)已移除(能力被任务化项覆盖)。
     # 【2026-11-18】BRIDGE-TEST/STRICT-SMOKE/KTEST 三个内核态自检菜单项已撤下,
     #   测试源文件同步移出内核构建(用户要求: 菜单不出现、内容不编进 ISO)。
+    desktop = 'session.aua' if os.environ.get('AURA_MATERIAL') == '1' else 'Aura图形引擎2.0.aua'
     entries = [
         ('AuraOS  终端tty', 'mouse=1 init=run/Aura终端tty/Aura终端tty.aua bootlog=1 ring3=1 ring3path=Aura终端tty' + _extra,
          'Text terminal  -  TCB task, ring3 isolated'),
-        ('AuraOS  桌面2.0', 'mouse=1 init=run/Aura图形引擎2.0/Aura图形引擎2.0.aua headless=1' + _extra,
+        ('AuraOS  桌面2.0', f'mouse=1 init=run/Aura图形引擎2.0/{desktop} headless=1' + _extra,
          'Graphical desktop  -  Rust engine 2.0, window manager, applications'),
         ('关机', 'mouse=1 poweroff=1' + _extra,
          'Shut down the machine (ACPI)'),

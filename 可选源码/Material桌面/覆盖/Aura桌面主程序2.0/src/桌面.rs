@@ -383,6 +383,8 @@ pub struct 桌面 {
     内置预览名: 文本<64>,
     内置预览内容: 文本<2048>,
     内置菜单: Option<内置菜单>,
+    风格页: 风格步骤,
+    风格可选: bool,
     内置设置页: u8,
     内置运行秒: u64,
     计算器组件: aura_calculator_2::计算器,
@@ -484,6 +486,8 @@ impl 桌面 {
             内置预览名: 文本::空(),
             内置预览内容: 文本::空(),
             内置菜单: None,
+            风格页: 风格步骤::关闭,
+            风格可选: aura_runtime_2::风格偏好::可切换(),
             内置设置页: 0,
             内置运行秒: 0,
             计算器组件: aura_calculator_2::计算器::新建(),
@@ -718,13 +722,13 @@ impl 桌面 {
         let mut 数 = 0usize;
         let mut 包: [文本<192>; 8] = [文本::空(); 8];
         let mut 包数 = 0usize;
-        宿主.枚举目录("/run/aura_res", &mut |名: &str, 是目录: bool| {
-            if 是目录 || 包数 >= 8 || !名.starts_with("wallpapers") || !名.ends_with(".pack")
+        宿主.枚举目录("/run/Aura图形引擎2.0", &mut |名: &str, 是目录: bool| {
+            if 是目录 || 包数 >= 8 || !名.starts_with("material") || !名.ends_with(".pack")
             {
                 return;
             }
             let mut 路径: 文本<192> = 文本::空();
-            路径.设("/run/aura_res/");
+            路径.设("/run/Aura图形引擎2.0/");
             let _ = 路径.追加_str(名);
             包[包数] = 路径;
             包数 += 1;
@@ -3964,6 +3968,7 @@ impl 桌面 {
         if 键 != 按键::左 {
             return;
         }
+        if self.风格松开(位置) { return; }
         if self.内置拖动 != 0 {
             self.内置拖更新(位置);
             let k = self.内置拖动应用 as usize;
@@ -4549,6 +4554,7 @@ impl 桌面 {
     }
 
     fn 关内置(&mut self, 码: u8) {
+        if 码 == 2 { self.风格页 = 风格步骤::关闭; }
         let k = 码 as usize;
         if k >= 10 {
             return;
@@ -4919,6 +4925,11 @@ impl 桌面 {
 
     /// 内置窗口键盘：文件管理器支持方向键选择、Enter 打开、退格返回上级。
     fn 内置键盘(&mut self, 宿主: &mut dyn 宿主, 码: u8, 键: u32) -> bool {
+        if 码 == 2 && 键 == 27 && self.风格页 != 风格步骤::关闭 {
+            self.风格页 = 风格步骤::关闭;
+            self.内置重绘(2);
+            return true;
+        }
         if 码 >= 5 {
             return self.扩展键(宿主, 码, 键);
         }
@@ -5471,6 +5482,7 @@ impl 桌面 {
             _ => {
                 for i in 0..设置页名.len() {
                     if 设置侧项(面, i).包含(位置) {
+                        self.风格页 = 风格步骤::关闭;
                         self.内置设置页 = i as u8;
                         self.壁纸输入中 = false;
                         self.内置重绘(码);
@@ -5478,6 +5490,9 @@ impl 桌面 {
                     }
                 }
                 let 页 = self.内置设置页.min(14) as usize;
+                if 页 == 0 && self.风格可选 && self.风格点击(设置主区(面), 位置) {
+                    return true;
+                }
                 let 卡 = 设置卡(面, 0);
                 if 页 == 0 && 卡.包含(位置) {
                     self.状态.主题 = match self.状态.主题 {
@@ -6320,6 +6335,10 @@ impl 桌面 {
                         14,
                     );
                 }
+                if 页 == 0 && self.风格可选 {
+                    self.画风格(目标, 区);
+                    if self.风格页 != 风格步骤::关闭 { return; }
+                }
                 let 标题 = 设置页名[页];
                 目标.文本(点::新(区.x + 28, 区.y + 20), 标题, 粗, 22);
                 let 卡 = 设置卡(面, 0);
@@ -6492,7 +6511,7 @@ impl 桌面 {
                         目标.文本(点::新(x + 130, y), 状.取(), 粗, 14);
                         y += 34;
                         目标.文本(点::新(x, y), "配置文件", 次, 14);
-                        目标.文本(点::新(x + 130, y), "/usr/root/settings.json", 粗, 14);
+                        目标.文本(点::新(x + 130, y), "/usr/root/material-settings.json", 粗, 14);
                         y += 34;
                         目标.文本(点::新(x, y), "桌面特性", 次, 14);
                         目标.文本(点::新(x + 130, y), "多窗口 · 贴靠 · 动态程序坞", 粗, 14);
@@ -9552,3 +9571,6 @@ fn 内缩(盒: 矩形, n: u32) -> 矩形 {
 
 include!("Material.rs");
 include!("原桌面.rs");
+
+const 当前材质风格: bool = true;
+include!("桌面风格.rs");

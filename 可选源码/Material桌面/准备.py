@@ -36,6 +36,7 @@ def 准备工作区():
 def 准备壁纸():
     目录 = 输出 / '壁纸'
     目录.mkdir(parents=True, exist_ok=True)
+    原图 = []
     预览 = bytearray()
     for i, name in enumerate(壁纸, 1):
         path = 目录 / f'{i}.png'
@@ -45,10 +46,20 @@ def 准备壁纸():
             surf = cairo.ImageSurface(cairo.FORMAT_RGB24, 1920, 1080)
             paint_wall(cairo.Context(surf), name, 1920, 1080)
             surf.write_to_png(str(path))
+        原图.append(path.read_bytes())
         with Image.open(path) as im:
             small = im.convert('RGBA').resize((352, 198), Image.Resampling.LANCZOS)
             预览.extend(small.tobytes('raw', 'BGRA'))
     写入(输出 / '缩略图.bgra', 预览)
+    # Material 图库单独索引，保留默认桌面的所有壁纸和原有序号。
+    目录 = 输出 / 'Aura图形引擎2.0'
+    目录.mkdir(exist_ok=True)
+    头 = bytearray(b'AURAWAL1' + struct.pack('<I', len(原图)))
+    偏移 = 12 + 8 * len(原图)
+    for 图片 in 原图:
+        头.extend(struct.pack('<II', 偏移, len(图片)))
+        偏移 += len(图片)
+    写入(目录 / 'material01.pack', bytes(头) + b''.join(原图))
 
 
 def 准备字形():

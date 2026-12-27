@@ -20,6 +20,8 @@ const 待呈位数: usize = 待呈字数 * 64;
 /// 纯 Rust 窗口共享区（槽表/事件队列/离屏缓冲），内核不再有窗口服务。
 #[path = "共享窗口.rs"]
 mod 共享窗口;
+#[path = "风格偏好.rs"]
+pub mod 风格偏好;
 
 // 与默认桌面共用主线渲染器，只有显式请求该材质的节点才使用玻璃效果。
 #[path = "液态玻璃.rs"]
@@ -687,10 +689,10 @@ pub fn 窗口任务号(号: u32) -> u32 {
 /* ---- 系统设置：纯用户态 ----
  * 原来由内核 `Aura内核/系统设置.c` 提供 g_sys[16] 全局区，本质是
  * "两个独立任务没有 IPC 时的补丁"。现已全部搬到应用层：
- *   · 唯一持久化载体 = `<家目录>/settings.json`（设置应用写，桌面/图形引擎读）；
+ *   · 唯一持久化载体 = `<家目录>/material-settings.json`（设置应用写，桌面/图形引擎读）；
  *   · 进程内保留一份缓存，让"设键 → 取键"在本进程立即闭环（如滚轮调音量）；
  *   · 跨进程更新靠按需重读该文件（SET_REFRESH_US 节流），设置应用一改即可见；
- *   · 壁纸版本改为对 `<家目录>/wallpaper.cfg` 内容做哈希（同样节流），
+ *   · 壁纸版本改为对 `<家目录>/material-wallpaper.cfg` 内容做哈希（同样节流），
  *     内核不再有壁纸计数器，也就不存在"键号越界导致版本号永远 0"的隐患。
  */
 
@@ -705,7 +707,7 @@ pub const 键强调色: u32 = 7;
 pub const 键壁纸: u32 = 8;
 
 const 设置键数: usize = 9;
-/// 重读 settings.json / wallpaper.cfg 的最小间隔（微秒）：300ms。
+/// 重读 material-settings.json / material-wallpaper.cfg 的最小间隔（微秒）：300ms。
 const 设置刷新微秒: u64 = 300_000;
 /// 本进程设过的键在这么久内不被文件值覆盖（避免滚轮调音量被旧文件顶回去）。
 const 设置本地保护微秒: u64 = 2_000_000;
@@ -818,7 +820,7 @@ fn 设置重载(现在: u64) {
     unsafe {
         设置时刻 = 现在;
         let mut 路径 = [0u8; 256];
-        let n = 家路径(&mut 路径, b"/settings.json");
+        let n = 家路径(&mut 路径, b"/material-settings.json");
         let mut 缓冲 = [0u8; 1024];
         let 读 = 读文件(&路径[..n], &mut 缓冲);
         if 读 == 0 {
@@ -839,7 +841,7 @@ fn 设置重载(现在: u64) {
     }
 }
 
-/// 本进程内即时生效；跨进程由设置应用改写 settings.json 后自然同步。
+/// 本进程内即时生效；跨进程由设置应用改写 material-settings.json 后自然同步。
 pub fn 设键(键: u32, 值: u32) {
     let i = 键 as usize;
     if i >= 设置键数 {
@@ -879,20 +881,20 @@ fn 哈希32(数据: &[u8]) -> u32 {
     h
 }
 
-/// 设置应用写完 `<家目录>/wallpaper.cfg` 后调用；对其它进程无副作用，
+/// 设置应用写完 `<家目录>/material-wallpaper.cfg` 后调用；对其它进程无副作用，
 /// 它们靠 300ms 的内容哈希轮询发现变化。
 pub fn 壁纸已变更() {
     unsafe { 壁纸时刻 = 0 };
 }
 
-/// 壁纸版本 = wallpaper.cfg 内容哈希（无文件时为 0，桌面据此跳过重载）。
+/// 壁纸版本 = material-wallpaper.cfg 内容哈希（无文件时为 0，桌面据此跳过重载）。
 pub fn 壁纸版本() -> u32 {
     unsafe {
         let 现在 = 微秒();
         if 壁纸时刻 == 0 || 现在.wrapping_sub(壁纸时刻) > 设置刷新微秒 {
             壁纸时刻 = 现在;
             let mut 路径 = [0u8; 256];
-            let n = 家路径(&mut 路径, b"/wallpaper.cfg");
+            let n = 家路径(&mut 路径, b"/material-wallpaper.cfg");
             let mut 缓冲 = [0u8; 256];
             let 读 = 读文件(&路径[..n], &mut 缓冲);
             壁纸哈希 = if 读 > 0 {

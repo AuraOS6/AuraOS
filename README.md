@@ -77,7 +77,7 @@ AuraOS/
 │  ├─ 服务/（含本地 deb 安装器 debin.c）、媒体/、工具/、测试/、icons/、图标资源/、rootfs/
 │  └─ Makefile、build_aura2.sh、build_zm.sh
 ├─ 终端源码/               终端模块、服务宿主与打包脚本
-├─ 可选源码/                  可选桌面原型（Material桌面，make material-iso 单独构建）
+├─ 可选源码/                  可切换桌面（make material-iso 构建后，在设置 → 个性 → 桌面风格中切换原版与 Material 3）
 ├─ 脚本工具/                  构建、校验、虚拟机启动与资源生成脚本
 ├─ 测试用例/                  调度器用户态测试
 ├─ 界面截图/                  终端与桌面截图

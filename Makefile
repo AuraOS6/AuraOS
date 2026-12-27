@@ -5,7 +5,7 @@
 #   make apps       只构建用户态应用（.aua）
 #   make terminal   只构建终端
 #   make desktop    只构建 Rust 桌面（需要 cargo）
-#   make material-iso  单独生成 Material 原型镜像，依赖见 可选源码/Material桌面/README.md
+#   make material-iso  生成可切换 Liquid Glass / Material 3 的双桌面镜像，依赖见 可选源码/Material桌面/README.md
 #   make builtin-apps  构建任务管理器/设置/文件管理器/计算器/记事本五个 Rust 应用
 #   make kernel     只编译内核
 #   make iso        只打包 ISO（前提：应用/内核已构建）
@@ -43,6 +43,7 @@ iso:
 
 .PHONY: material-iso
 material-iso: builtin-apps terminal kernel
+	@bash 用户源码/build_aura2.sh --session-glass
 	@python3 可选源码/Material桌面/准备.py
 	@bash 用户源码/build_aura2.sh --material
 	@MINI_GUI=1 MINI_GUI_EXTRA= AURA_MATERIAL=1 $(MAKE) -C 内核源码 iso
