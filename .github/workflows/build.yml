@@ -24,14 +24,6 @@ jobs:
           make apps
           make test-python
 
-      - name: 保留本分支的临时终端测试包
-        if: github.event_name == 'push' && github.ref == 'refs/heads/feat/micropython'
-        uses: actions/upload-artifact@v4
-        with:
-          name: tty-smoke
-          path: 编译产物/应用产物/Aura终端tty/Aura终端tty.aua
-          retention-days: 1
-
       - name: 编译 Rust 桌面与内置应用
         run: |
           make desktop
