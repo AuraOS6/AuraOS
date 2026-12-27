@@ -10,4 +10,4 @@ path = "src/lib.rs"
 crate-type = ["staticlib"]
 
 [dependencies]
-aura-graphics-engine-2 = { path = "../Aura图形引擎2.0" }
+aura-graphics-engine-2 = { path = ".." }
