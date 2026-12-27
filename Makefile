@@ -5,6 +5,7 @@
 #   make apps       只构建用户态应用（.aua）
 #   make terminal   只构建终端
 #   make desktop    只构建 Rust 桌面（需要 cargo）
+#   make material-iso  单独生成 Material 原型镜像，依赖见 用户源码/Material桌面/README.md
 #   make builtin-apps  构建任务管理器/设置/文件管理器/计算器/记事本五个 Rust 应用
 #   make kernel     只编译内核
 #   make iso        只打包 ISO（前提：应用/内核已构建）
@@ -40,13 +41,19 @@ iso:
 	@MINI_GUI=1 MINI_GUI_EXTRA= $(MAKE) -C 内核源码 iso
 	@ls -lh 编译产物/AuraOS.iso
 
+.PHONY: material-iso
+material-iso: builtin-apps terminal kernel
+	@python3 用户源码/Material桌面/准备.py
+	@bash 用户源码/build_aura2.sh --material
+	@MINI_GUI=1 MINI_GUI_EXTRA= AURA_MATERIAL=1 $(MAKE) -C 内核源码 iso
+
 test:
 	@bash 测试用例/run_scheduler.sh
 
 clean:
 	# 中间产物全部在 编译产物/ 内。最终 ISO 保留，便于直接启动或分发。
 	@rm -rf 编译产物/内核构建 编译产物/用户构建 编译产物/应用产物 \
-	        编译产物/镜像暂存 编译产物/构建日志
+	        编译产物/镜像暂存 编译产物/构建日志 编译产物/Material
 	@rm -f 编译产物/compile_commands.json
 	# 兼容清理旧版本遗留在源码目录的产物。
 	@rm -rf 内核源码/AuraOS生成 内核源码/build 内核源码/iso run 内核源码/.cache

@@ -25,6 +25,9 @@ OUT_ROOT="$REPO_ROOT/编译产物"
 KERNEL="$OUT_ROOT/内核构建/AuraOS-kernel.elf"
 ISO_DIR="$OUT_ROOT/镜像暂存"
 ISO="${ISO_OUT:-$OUT_ROOT/AuraOS.iso}"
+if [ "${AURA_MATERIAL:-0}" = 1 ]; then
+    ISO="$OUT_ROOT/AuraOS-Material.iso"
+fi
 MANIFEST="$OUT_ROOT/内核构建/fs_manifest.h"
 
 # [瘦身] 纯命令行版开关: 设为 1 时, ISO 只含 内核 + 终端 tty(含命令包等),
@@ -178,6 +181,10 @@ if [ "${MINI_GUI:-0}" = 1 ]; then
     #   (Aura渲染引擎.aua) 不再参与构建与打包。
     aura_files=()
     DESKTOP_APP="$APP_RUN_ROOT/Aura图形引擎2.0/Aura图形引擎2.0.aua"
+    if [ "${AURA_MATERIAL:-0}" = 1 ]; then
+        DESKTOP_APP="$OUT_ROOT/Material/Aura图形引擎2.0/Aura图形引擎2.0.aua"
+        [ -f "$DESKTOP_APP" ] || { echo "缺少 Material 桌面包" >&2; exit 1; }
+    fi
     if [ -f "$DESKTOP_APP" ]; then
         aura_files+=("$DESKTOP_APP")
     else
@@ -582,10 +589,14 @@ AURA_RES_SRC="$SCRIPT_DIR/../用户源码/Aura桌面2.0/Aura桌面资源"
 if [ -d "$AURA_RES_SRC" ]; then
     # 扁平 ASCII 文件名：避免 GRUB module2 对空格/多级中文路径解析差异。
     # 壁纸由资源目录现扫，不写死数量或文件名；顺序按自然序号，wall1..wallN。
+    WALL_DIR="$AURA_RES_SRC/Aura壁纸"
+    if [ "${AURA_MATERIAL:-0}" = 1 ]; then
+        WALL_DIR="$OUT_ROOT/Material/壁纸"
+    fi
     WALL_FILES=()
     while IFS= read -r _wf; do
         [ -n "$_wf" ] && WALL_FILES+=("$_wf")
-    done < <(find "$AURA_RES_SRC/Aura壁纸" -maxdepth 1 -type f -iname '*.png' -print | sort -V)
+    done < <(find "$WALL_DIR" -maxdepth 1 -type f -iname '*.png' -print | sort -V)
     # 图标固定槽位 res00..res37。
     ICON_FILES=(
         "用户目录文件图标/主文件夹.png" "Aura桌面图标/文件夹.png" "用户目录文件图标/文档.png"
@@ -904,7 +915,8 @@ lines = [
     b'set timeout=10\n',
     b'set default=' + str(_default).encode() + b'\n',
     b'set gfx_ok=0\n',
-    b'set gfxmode=1024x768x32,800x600x32,auto\n',
+    (b'set gfxmode=1920x1080x32,1920x1080,1600x900,1366x768,1280x720,1024x768,800x600,auto\nset gfxpayload=keep\n'
+     if os.environ.get('AURA_MATERIAL') == '1' else b'set gfxmode=1024x768x32,800x600x32,auto\n'),
     b'insmod all_video\n',
     b'insmod gfxterm\n',
     b'insmod png\n',
