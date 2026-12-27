@@ -1,4 +1,14 @@
 // 两套桌面共用同一套布局和点击范围。仅在双桌面镜像中显示入口。
+// 与实际桌面使用同一常量。构建脚本核对这个标记，串口也可确认运行的是哪套桌面。
+fn 记录桌面类型() {
+    let 标记: &[u8] = if 当前材质风格 {
+        b"[desktop] material-3\n\0"
+    } else {
+        b"[desktop] aura-glass\n\0"
+    };
+    aura_runtime_2::日志(标记.as_ptr(), &[]);
+}
+
 #[derive(Clone, Copy, PartialEq)]
 enum 风格步骤 {
     关闭,

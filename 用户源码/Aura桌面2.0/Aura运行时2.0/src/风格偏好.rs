@@ -4,8 +4,9 @@ use crate::{写文件, 家目录, 文件长度, 读文件};
 pub fn 可切换() -> bool {
     [
         "/run/Aura图形引擎2.0/Aura图形引擎2.0.aua\0",
-        "/run/Aura桌面2.0/glass.aua\0",
-        "/run/Material桌面/material.aua\0",
+        "/run/Aura桌面2.0/session.aua\0",
+        "/run/Aura桌面2.0/Aura桌面2.0.aua\0",
+        "/run/Material桌面/Material桌面.aua\0",
     ]
     .iter()
     .all(|路径| 文件长度(路径.as_bytes()) > 12)

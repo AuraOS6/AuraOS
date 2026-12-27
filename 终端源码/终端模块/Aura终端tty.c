@@ -10933,16 +10933,15 @@ static void term_fbcon_hooks_on(void) {
                                shell_topbar_hit, shell_topbar_exec);
 }
 
-/* `gui -1 / gui -2`: 两套桌面共用同一份 Aura图形引擎2.0，按参数选择要启动的桌面包。
-   桌面作为调度任务运行(与引导直启同路径); 退出/失败后恢复屏幕与命令行。 */
+#include "桌面会话.h"
+
+/* gui -1 / -2 直接加载指定的桌面程序。仅引导菜单使用会话启动包。 */
 static int term_gui_launch(int 桌面号) {
     /* 本进程内的诊断开关：不再直接写内核全局 g_aura_verbose
        （ring3 下那是内核数据页，CPL3 访问即 #PF）。 */
     static int s_aura_verbose = 0;
 
-    const char *桌面路径 = (桌面号 == 2)
-        ? "run/Material桌面/Material桌面.aua"
-        : "run/Aura桌面2.0/Aura桌面2.0.aua";
+    const char *桌面路径 = 桌面包路径(桌面号);
     const char *桌面名称 = (桌面号 == 2) ? "Material桌面" : "Aura桌面2.0";
     /* 先探包是否存在，避免把屏幕清掉以后才报“启动失败”。 */
     char disp[64];
@@ -10959,8 +10958,8 @@ static int term_gui_launch(int 桌面号) {
     s_aura_verbose = 1;
     /* 双桌面由会话接管加载与切换。沿用单核同步入口，避免注销后再次排队时
        等待前一轮的调度任务。普通镜像仍按原有桌面优先级走任务入口。 */
-    int 双桌面 = aura_read_meta("run/Aura桌面2.0/session.aua", disp, &icon, &color) == 0;
-    int rc = 双桌面 ? term_run_sync(桌面路径, 0, NULL)
+    int 双桌面 = aura_read_meta(AURA_SESSION_PATH, disp, &icon, &color) == 0;
+    int rc = 双桌面 ? 运行桌面会话(桌面号)
                     : term_run_app_as_task(桌面路径, 0, NULL, 0);
     s_aura_verbose = old_v;
     kapi_gui_keep_services(0);                  /* 桌面退出后恢复常规清理 */

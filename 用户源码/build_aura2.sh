@@ -34,7 +34,7 @@ MATERIAL_DIR="$REPO_ROOT/可选源码/Material桌面"
 MODE="${1:-}"
 if [ "$MODE" = --session-glass ]; then
     OUT_ELF="$OUT_ROOT/Material/原版桌面.elf"
-    OUT_AUA="$OUT_ROOT/Material/Aura桌面2.0/glass.aua"
+    OUT_AUA="$OUT_ROOT/Material/Aura桌面2.0/Aura桌面2.0.aua"
     LINK_SCRIPT="$MATERIAL_DIR/link.ld"
 elif [ "$MODE" = --material ]; then
     # 覆盖工作区与原版使用相同的 crate 名，必须分开 Cargo 缓存和静态库。
@@ -42,7 +42,7 @@ elif [ "$MODE" = --material ]; then
     WORKSPACE="$OUT_ROOT/Material/Aura桌面2.0"
     RUST_OUT="$OUT_ROOT/Material/Rust"
     OUT_ELF="$OUT_ROOT/Material/桌面.elf"
-    OUT_AUA="$OUT_ROOT/Material/Material桌面/material.aua"
+    OUT_AUA="$OUT_ROOT/Material/Material桌面/Material桌面.aua"
 fi
 set --
 if [ "$LINK_SCRIPT" = "$MATERIAL_DIR/link.ld" ]; then
@@ -67,7 +67,7 @@ fi
 cd "$WORKSPACE"
 RUSTFLAGS="-C relocation-model=static -C code-model=large" \
 CARGO_PROFILE_RELEASE_LTO=false \
-CARGO_TARGET_DIR="$RUST_OUT" \
+CARGO_BUILD_BUILD_DIR="$RUST_OUT" CARGO_TARGET_DIR="$RUST_OUT" \
     "$CARGO" +nightly build -Z build-std=core \
     --target "$TARGET" --release -p aura-desktop-2-entry
 
@@ -85,9 +85,16 @@ fi
 
 mkdir -p "$(dirname "$OUT_AUA")"
 if [ "$MODE" = --material ]; then
+    _style=material-3
     _meta="name=MATERIAL;display=Material桌面;icon=0;color=0xFF4FC3F7;version=2.0;heap_size=$HEAP_SIZE"
 else
+    _style=aura-glass
     _meta="name=AURA2;display=Aura桌面2.0;icon=0;color=0xFF4FC3F7;version=2.0;heap_size=$HEAP_SIZE"
+fi
+# 两个工作区有同名的 Rust 静态库。由桌面自己提供标记，不能只检查包名。
+if ! LC_ALL=C grep -aFq "[desktop] $_style" "$OUT_ELF"; then
+    echo "[aura2] 桌面类型错误，期望 $_style，拒绝打包 $OUT_ELF" >&2
+    exit 1
 fi
 ./pack_aura.sh "$OUT_ELF" "$OUT_AUA" "$_meta"
 if [ "$MODE" = --material ]; then
@@ -104,7 +111,7 @@ if [ "$MODE" = --material ]; then
             "name=$4;display=$2;icon=0;version=2.0;heap_size=0x00400000"
     }
     build_launcher 0 Aura桌面2.0 session AuraSession
-    build_launcher 1 Aura桌面2.0 Aura桌面2.0 AURA2
-    build_launcher 2 Material桌面 Material桌面 MATERIAL
+    build_launcher 1 Aura桌面2.0 start-glass AuraStart
+    build_launcher 2 Material桌面 start-material MaterialStart
 fi
 echo "[aura2] 完成: $OUT_AUA"

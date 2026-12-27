@@ -27,7 +27,7 @@ fn 家目录() -> *const u8 {
 
 fn 文件长度(路径: &[u8]) -> u32 {
     assert!(路径.starts_with(b"/run/") && 路径.ends_with(b".aua\0"));
-    if 路径.ends_with(b"/material.aua\0") && 文件.with(|f| f.borrow().缺包) {
+    if 路径.ends_with("/Material桌面.aua\0".as_bytes()) && 文件.with(|f| f.borrow().缺包) {
         0
     } else {
         4096

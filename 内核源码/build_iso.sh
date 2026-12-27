@@ -203,15 +203,19 @@ if [ "${MINI_GUI:-0}" = 1 ]; then
         # 保留主线 gui -1 / gui -2 的入口，切换由小型会话负责。
         for part in "$DESKTOP_APP" "$ENGINE_APP" \
             "$OUT_ROOT/Material/Aura桌面2.0/session.aua" \
-            "$OUT_ROOT/Material/Aura桌面2.0/glass.aua" \
+            "$OUT_ROOT/Material/Aura桌面2.0/start-glass.aua" \
             "$OUT_ROOT/Material/Material桌面/Material桌面.aua" \
-            "$OUT_ROOT/Material/Material桌面/material.aua" \
+            "$OUT_ROOT/Material/Material桌面/start-material.aua" \
             "$OUT_ROOT/Material/Material桌面/material01.pack"; do
             [ -s "$part" ] || { echo "缺少双桌面组件: $part" >&2; exit 1; }
             if [ "$part" != "$DESKTOP_APP" ] && [ "$part" != "$ENGINE_APP" ]; then
                 aura_files+=("$part")
             fi
         done
+        # 直接重打镜像也要拒绝旧的会话占位包或两套桌面装反的产物。
+        LC_ALL=C grep -aFq '[desktop] aura-glass' "$DESKTOP_APP" &&
+        LC_ALL=C grep -aFq '[desktop] material-3' "$OUT_ROOT/Material/Material桌面/Material桌面.aua" ||
+            { echo "桌面包与启动入口不匹配，请重新执行 make material-iso" >&2; exit 1; }
     fi
     # 【2026-11-07 修复】终端 tty 必须常驻精简集：
     #   · GRUB 的终端菜单项 cmdline 是 init=run/Aura终端tty/Aura终端tty.aua；
@@ -814,16 +818,18 @@ else:
     # 【2026-11-13 菜单重排】用户态程序交给内核调度管理已打通(任务化 + ring3 隔离),
     #   命令行升为第一项: tty 作为 TCB 调度任务跑在 CPL3, 可被调度器抢占。
     #   桌面第二项; 原 Console [dynmap](headless 同步宿主)已移除(能力被任务化项覆盖)。
+    _glass = ('start-glass.aua' if os.environ.get('AURA_MATERIAL') == '1'
+              else 'Aura桌面2.0.aua')
     # 【2026-11-18】BRIDGE-TEST/STRICT-SMOKE/KTEST 三个内核态自检菜单项已撤下,
     #   测试源文件同步移出内核构建(用户要求: 菜单不出现、内容不编进 ISO)。
     entries = [
         ('AuraOS  终端tty', 'mouse=1 init=run/Aura终端tty/Aura终端tty.aua bootlog=1 ring3=1 ring3path=Aura终端tty' + _extra,
          'Text terminal  -  type gui -1 / gui -2 to choose desktop'),
-        ('AuraOS  桌面2.0', 'mouse=1 init=run/Aura桌面2.0/Aura桌面2.0.aua headless=1' + _extra,
+        ('AuraOS  桌面2.0', f'mouse=1 init=run/Aura桌面2.0/{_glass} headless=1' + _extra,
          'Graphical desktop  -  Aura desktop 2.0 (gui -1)'),
     ]
     if os.environ.get('AURA_MATERIAL') == '1':
-        entries.append(('AuraOS  Material桌面', 'mouse=1 init=run/Material桌面/Material桌面.aua headless=1' + _extra,
+        entries.append(('AuraOS  Material桌面', 'mouse=1 init=run/Material桌面/start-material.aua headless=1' + _extra,
                         'Graphical desktop  -  Material prototype (gui -2)'))
         entries.append(('AuraOS  上次使用的桌面', 'mouse=1 init=run/Aura桌面2.0/session.aua headless=1' + _extra,
                         'Resume desktop  -  default to Aura desktop 2.0 on first use'))

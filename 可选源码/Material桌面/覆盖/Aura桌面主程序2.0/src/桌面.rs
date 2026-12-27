@@ -395,6 +395,7 @@ pub struct 桌面 {
 impl 桌面 {
     /// 建桌面并完成第一次扫描。
     pub fn 新建(宿主: &mut dyn 宿主) -> Self {
+        记录桌面类型();
         let 屏 = 宿主.屏幕尺寸();
         let mut 桌面 = Self {
             引擎: 引擎::新建(),

@@ -38,7 +38,8 @@ make material-iso
 
 输出为 `编译产物/AuraOS-Material.iso`。保留 `编译产物/AuraOS.iso` 和默认桌面包。两种镜像共用打包暂存目录，请分别构建。
 
-- `run/Aura桌面2.0/Aura桌面2.0.aua` 和 `run/Material桌面/Material桌面.aua` 沿用主线入口。双桌面镜像由会话程序依次加载 `glass.aua` 或 `material.aua`，注销后回到调用方。
+- `gui -1` 直接加载 `run/Aura桌面2.0/Aura桌面2.0.aua`，`gui -2` 直接加载 `run/Material桌面/Material桌面.aua`。两条命令均以本次参数为准。只有引导菜单中的“上次使用的桌面”按保存的偏好选择启动包。
+- 构建脚本会核对桌面程序内的类型标记。进入原版时，串口输出 `[desktop] aura-glass`，进入 Material 时输出 `[desktop] material-3`。如出现标记不匹配，请重新运行 `make material-iso`，检查虚拟机挂载的镜像路径和构建时间。
 - 两套桌面在加载时绑定 `run/Aura图形引擎2.0/Aura图形引擎2.0.aua` 导出的 `aura_gfx_*` 函数。可用 `make engine` 单独构建这个共享服务。
 - 原版壁纸沿用每包四张的归档，Material 的六张壁纸位于 `run/Material桌面/material01.pack`。双桌面构建将 38 张图标放进 `rootfs.pack`，仍按 `/run/aura_res/resNN.png` 访问。
 
@@ -58,9 +59,9 @@ make material-iso
 5. 另行构建默认镜像，检查原桌面显示缩放、壁纸和应用启动。
 6. 在双桌面镜像中选择另一张卡片，按 Esc 应保留原桌面。重新选择后应用，检查壁纸、图标和底栏，再按同样步骤切回。检查每次加载均有 `screen shadow buffer ready` 日志。
 7. 在 Material 中将图标设为大图标，拖动一个图标，切回原版后核对位置和大小。
-8. 从终端运行 `gui -2`，注销回到终端，检查命令行背景，再运行 `gui -1`。
+8. 从终端运行 `gui -1`，在设置中切到 Material，注销回终端。再运行 `gui -1` 应看到原版与 `[desktop] aura-glass`。注销后运行 `gui -2` 应看到 Material 与 `[desktop] material-3`。
 
-在仓库根目录使用宿主 Rust 检查输入队列和风格偏好，无需引导系统。
+在仓库根目录使用宿主 Rust 和 C 编译器检查输入队列、风格偏好和桌面会话，无需引导系统。
 
 ```sh
 mkdir -p 编译产物
@@ -68,6 +69,8 @@ rustc --edition 2021 --test 可选源码/Material桌面/输入测试.rs -o 编�
 编译产物/material-input-test
 rustc --edition 2021 --test 可选源码/Material桌面/风格测试.rs -o 编译产物/material-style-test
 编译产物/material-style-test
+cc -std=c11 -O2 -Wall -Wextra 可选源码/Material桌面/会话测试.c -o 编译产物/material-session-test
+编译产物/material-session-test
 ```
 
 ## 来源与许可
