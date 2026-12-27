@@ -1,0 +1,15 @@
+[package]
+name = "aura-ime-2-entry"
+version = "0.1.0"
+edition = "2021"
+description = "Aura 输入法 2.0 —— 独立窗口入口"
+
+[lib]
+name = "aura_ime_2_entry"
+path = "src/lib.rs"
+crate-type = ["staticlib"]
+
+[dependencies]
+aura-ime-2 = { path = "../Aura输入法2.0" }
+aura-runtime-2 = { path = "../Aura运行时2.0" }
+aura-graphics-engine-2 = { path = "../Aura图形引擎2.0" }

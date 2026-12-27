@@ -123,7 +123,7 @@ shopt -s nullglob
 #   功能改由 dt/Aura桌面/Aura桌面.html 内的 HTML 应用承担 —— 同样排除残留包。
 # 【2026-11-07】Aura渲染引擎.aua 也排除：第 1 代 dt HTML 桌面宿主，源码树里
 #   还留着旧产物 run/Aura渲染引擎/Aura渲染引擎.aua，不排除就会被 glob 重新打进镜像。
-EXCLUDE_AS_DEFAULT="hello_usr.aua debin.aua 浏览器.aua 视频播放器.aua 终端.aua 窗口管理服务.aua 文件管理器.aua 任务管理器.aua 设置.aua Aura任务管理器.aua 文件管理器2.0.aua Aura渲染引擎.aua 计算器.aua 记事本.aua"
+EXCLUDE_AS_DEFAULT="hello_usr.aua debin.aua 浏览器.aua 视频播放器.aua 终端.aua 窗口管理服务.aua 文件管理器.aua 任务管理器.aua 设置.aua Aura任务管理器.aua 文件管理器2.0.aua Aura渲染引擎.aua 计算器.aua 记事本.aua 输入法.aua"
 EXCLUDE_AS="${EXCLUDE_AS:-$EXCLUDE_AS_DEFAULT}"
 # 2026-11-06 应用分包：产物统一落在 编译产物/应用产物/<应用名>/<应用名>.aua，
 #   本脚本只从这里收集；旧的 用户源码/*.aua、终端源码/*.aua 扁平产物不再读取。
@@ -269,10 +269,10 @@ fi
 # ---------- 6x2. 应用真实安装目录 /run/<应用名>/ ----------
 # 桌面启动时扫描 /run 下每个应用自己的目录并读取 <应用名>.aua。
 # 不再往 /usr/root/zm 复制整套应用包；那里只保留用户普通桌面文件。
-# GRUB 模块上限61，五个应用各一个模块，总计54。
+# GRUB 模块上限61，每个应用占一个模块。
 if [ "$CONSOLE_ONLY" != 1 ]; then
     _zm_n=0
-    for _z in "Aura任务管理器" "设置" "文件管理器" "计算器" "记事本"; do
+    for _z in "Aura任务管理器" "设置" "文件管理器" "计算器" "记事本" "输入法"; do
         # 清掉旧版构建留在暂存区的快捷方式副本，应用只在 /run 存一份真实文件。
         rm -f "$ISO_DIR/usr/root/zm/$_z.aua"
         _src="$APP_RUN_ROOT/$_z/$_z.aua"

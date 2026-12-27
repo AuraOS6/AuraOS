@@ -1,8 +1,8 @@
 #!/bin/sh
 # ============================================================================
-# 构建五个整屏应用入口 → 编译产物/应用产物/<名>/<名>.aua
+# 构建六个应用入口 → 编译产物/应用产物/<名>/<名>.aua
 # ----------------------------------------------------------------------------
-# 任务管理器 / 设置 / 文件管理器 / 计算器 / 记事本共用一套 Rust 工具链开关（与 build_aura2.sh 相同）：
+# 任务管理器 / 设置 / 文件管理器 / 计算器 / 记事本 / 输入法共用一套 Rust 工具链开关（与 build_aura2.sh 相同）：
 #   -C relocation-model=static  不要 GOT/PLT（加载器不支持 GOTPCREL）
 #   -C code-model=large         绝对地址一律 64 位（加载器不支持 R_X86_64_32）
 #   -Z build-std=core           rustup 自带的 core 是 PIC 的，必须重编
@@ -30,7 +30,7 @@ CARGO_PROFILE_RELEASE_LTO=false \
 CARGO_TARGET_DIR="$RUST_OUT" \
     "$CARGO" +nightly build -Z build-std=core \
     --target "$TARGET" --release \
-    -p aura-taskman-2-entry -p aura-settings-2-entry -p aura-files-2-entry -p aura-calculator-2-entry -p aura-notepad-2-entry
+    -p aura-taskman-2-entry -p aura-settings-2-entry -p aura-files-2-entry -p aura-calculator-2-entry -p aura-notepad-2-entry -p aura-ime-2-entry
 
 cd "$ROOT"
 
@@ -76,3 +76,8 @@ pack libaura_notepad_2_entry.a \
     记事本2.0.elf "记事本/记事本" \
     "name=记事本;display=记事本;icon=0;color=0xFF122F4C;version=2.0" \
     "icons/记事本.bgra"
+
+pack libaura_ime_2_entry.a \
+    输入法2.0.elf "输入法/输入法" \
+    "name=输入法;display=输入法;icon=0;color=0xFF6750A4;version=2.0" \
+    ""

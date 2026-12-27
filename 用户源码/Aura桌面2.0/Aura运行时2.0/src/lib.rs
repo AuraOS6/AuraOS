@@ -2404,17 +2404,9 @@ impl 输入 {
             抬起位 = 起;
         }
 
-        // 键盘：每圈最多 8 个字符。
-        let mut 字符 = None;
-        for _ in 0..8 {
-            let c = unsafe { kbd_read_char() };
-            if c < 0 {
-                break;
-            }
-            if 字符.is_none() {
-                字符 = Some(c as u8);
-            }
-        }
+        // 输入结果只有一个字符槽。其余字符留在 PS/2 队列，避免连打丢字。
+        let c = unsafe { kbd_read_char() };
+        let 字符 = (c >= 0).then_some(c as u8);
 
         // 滚轮累计值取一次清零：桌面的窗口层按命中窗口投递，应用从窗口队列取。
         let 轮 = 取滚轮().clamp(i16::MIN as i32, i16::MAX as i32) as i16;
