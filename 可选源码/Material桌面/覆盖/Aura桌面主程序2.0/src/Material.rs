@@ -111,7 +111,7 @@ impl 桌面 {
                     c,
                     矩形::新(r.x + (r.宽 as i32 - w) / 2, b.y + 61, w as u32, 4),
                     2,
-                    if active { 强调色 } else { t.次要文字() },
+                    if active { 强调色() } else { t.次要文字() },
                 );
             }
         }

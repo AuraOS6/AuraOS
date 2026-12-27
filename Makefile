@@ -48,7 +48,8 @@ iso:
 	@ls -lh 编译产物/AuraOS.iso
 
 .PHONY: material-iso
-material-iso: desktop builtin-apps terminal kernel
+material-iso: builtin-apps terminal kernel
+	@bash 用户源码/build_aura2.sh --session-glass
 	@python3 可选源码/Material桌面/准备.py
 	@bash 用户源码/build_aura2.sh --material
 	@MINI_GUI=1 MINI_GUI_EXTRA= AURA_MATERIAL=1 $(MAKE) -C 内核源码 iso

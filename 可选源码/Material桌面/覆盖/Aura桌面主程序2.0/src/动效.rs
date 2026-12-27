@@ -474,7 +474,10 @@ impl 桌面 {
         if !self.材质.尝试 {
             self.材质.尝试 = true;
             let s = self.状态.屏幕;
-            self.材质.纹理 = aura_runtime_2::动效纹理::新(s.宽, s.高);
+            // 在小屏打开的窗口也可能稍后切到最高档。纹理只申请一次，
+            // 坐标按屏幕绝对位置索引，必须同时容纳最大宽和最大高。
+            self.材质.纹理 = aura_runtime_2::动效纹理::新(s.宽.max(2560), s.高.max(1600))
+                .or_else(|| aura_runtime_2::动效纹理::新(s.宽, s.高));
         }
         self.材质.纹理.take()
     }
@@ -677,63 +680,7 @@ impl 桌面 {
             描圆角盒(c, box_, 22, 颜色::从ARGB(0xFF008778), 3);
         }
     }
-    fn 拖拽位置(&self, d: 拖拽态, p: 点) -> 点 {
-        let r = self.状态.格(d.源);
-        let s = self.状态.屏幕;
-        点::新(
-            (r.x + p.x - d.起点.x).clamp(0, s.宽.saturating_sub(r.宽) as i32),
-            (r.y + p.y - d.起点.y).clamp(0, s.高.saturating_sub(r.高 + 88) as i32),
-        )
-    }
-    fn 拖图盒(&self, d: 拖拽态, p: 点) -> 矩形 {
-        let pos = self.拖拽位置(d, p);
-        let n = self.状态.图标尺寸;
-        矩形::新(
-            pos.x + (self.状态.格(d.源).宽 - n) as i32 / 2,
-            pos.y + 8,
-            n,
-            n,
-        )
-    }
-    fn 放置文件(&mut self, d: 拖拽态, p: 点) {
-        let s = &self.状态;
-        let r = s.格(d.源);
-        let want = self.拖拽位置(d, p);
-        let xmax = s.屏幕.宽.saturating_sub(r.宽) as i32;
-        let ymax = s.屏幕.高.saturating_sub(88 + r.高) as i32;
-        let mut best = (i64::MAX, r.x, r.y);
-        let mut consider = |x: i32, y: i32| {
-            let x = x.clamp(0, xmax);
-            let y = y.clamp(0, ymax);
-            let dist = (x - want.x) as i64 * (x - want.x) as i64
-                + (y - want.y) as i64 * (y - want.y) as i64;
-            if (dist, x, y) >= best {
-                return;
-            }
-            let rect = 矩形::新(x, y, r.宽, r.高);
-            if !(0..s.图标数).any(|j| j != d.源 && s.格(j).相交(&rect).is_some()) {
-                best = (dist, x, y);
-            }
-        };
-        consider(want.x, want.y);
-        for i in 0..s.图标数 {
-            if i == d.源 {
-                continue;
-            }
-            let q = s.格(i);
-            consider(q.x - r.宽 as i32, want.y);
-            consider(q.右() as i32, want.y);
-            consider(want.x, q.y - r.高 as i32);
-            consider(want.x, q.下() as i32);
-        }
-        for dx in (0..=xmax).step_by(r.宽 as usize) {
-            for y in (0..=ymax).step_by(r.高 as usize) {
-                consider(xmax - dx, y);
-            }
-        }
-        self.状态.自定位置[d.源] = Some(点::新(best.1, best.2));
-        self.状态.标脏();
-    }
+
 }
 fn 投射(c: &mut dyn 画布, pixels: &[u32], stride: usize, a: 动画, clip: 矩形, radius: i32) {
     let d = a.现;

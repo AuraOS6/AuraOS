@@ -20,6 +20,8 @@ const 待呈位数: usize = 待呈字数 * 64;
 /// 纯 Rust 窗口共享区（槽表/事件队列/离屏缓冲），内核不再有窗口服务。
 #[path = "共享窗口.rs"]
 mod 共享窗口;
+#[path = "风格偏好.rs"]
+pub mod 风格偏好;
 
 // 与默认桌面共用独立共享服务 run/Aura图形引擎2.0/Aura图形引擎2.0.aua，
 // 只有显式请求该材质的节点才使用玻璃效果。
@@ -388,91 +390,7 @@ fn 字形列宽(码: u32) -> i32 {
     }
 }
 
-/// 取得帧缓冲并挂起内核控制台输出。返回 `None` = 没有可用帧缓冲。
-pub fn 打开屏幕() -> Option<屏幕画布> {
-    let mut 宽 = 0u32;
-    let mut 高 = 0u32;
-    let mut 跨距 = 0u32;
-    let mut 基址: *mut u32 = core::ptr::null_mut();
-    unsafe {
-        if fbcon_get_fb_info(&mut 宽, &mut 高, &mut 跨距, &mut 基址) != 0
-            || 基址.is_null()
-            || 宽 == 0
-            || 高 == 0
-        {
-            return None;
-        }
-        FB宽 = 宽;
-        FB高 = 高;
-        FB跨距 = 跨距;
-        FB基址 = 基址;
-        // 接管屏幕：先拿到 LFB，再挂起控制台，避免日志与界面抢像素。
-        fbcon_suspend();
-    }
-    let 输出跨距像素 = 跨距 / 4;
-    // Chromium/Android 的合成器不会把半成品直接光栅到扫描输出：先画到后备缓冲，
-    // 一整帧（场景 + 即时层 + 窗口 + 光标）结束后再按损坏瓦片提交。这样帧内
-    // “先铺背景再画菜单/先撤光标再盖章”的中间状态永远不可见。
-    // 极端分辨率或堆不足时后备缓冲为 null，继续用直接 LFB 画（功能不丢，退回旧模式）。
-    const 缓冲余量: usize = 4 * 1024 * 1024;
-    let 影子字节 = match (宽 as usize)
-        .checked_mul(高 as usize)
-        .and_then(|n| n.checked_mul(4))
-    {
-        Some(字节) if 字节 != 0 => 字节,
-        _ => 0usize,
-    };
-    let 后备缓冲 = if 影子字节 == 0 {
-        core::ptr::null_mut()
-    } else {
-        // 一次申请“屏缓 + 余量”：ring3 的 kfree 是空实现，不能先分配再试探；
-        // 若只剩默认 8MB 堆，12MB 请求会干净失败并走单缓冲兜底，不会把堆吃光
-        // 导致桌面后续窗口/共享区初始化 OOM。正常 32MB 桌面包留下约 19MB 给
-        // 窗口像素缓冲与共享窗口区。
-        match 影子字节.checked_add(缓冲余量) {
-            Some(申请) => unsafe {
-                let p = kmalloc(申请, 1) as *mut u32;
-                if !p.is_null() {
-                    core::ptr::write_bytes(p as *mut u8, 0, 影子字节);
-                }
-                p
-            },
-            None => core::ptr::null_mut(),
-        }
-    };
-    let 双缓冲 = !后备缓冲.is_null();
-    if 双缓冲 {
-        日志(
-            b"[GFX] screen shadow buffer ready: draw offscreen, present by damage\n\0".as_ptr(),
-            &[],
-        );
-    } else {
-        日志(
-            b"[GFX] screen shadow buffer unavailable: fallback to direct LFB\n\0".as_ptr(),
-            &[],
-        );
-    }
-    Some(屏幕画布 {
-        宽,
-        高,
-        跨距像素: if 双缓冲 { 宽 } else { 输出跨距像素 },
-        基址: if 双缓冲 { 后备缓冲 } else { 基址 },
-        输出基址: 基址,
-        输出跨距像素,
-        后备缓冲,
-        双缓冲,
-        待呈位图: [0u64; 待呈字数],
-        待呈全: false,
-        待呈有: false,
-        裁剪x0: 0,
-        裁剪y0: 0,
-        裁剪x1: 宽 as i32,
-        裁剪y1: 高 as i32,
-        绘制计数: 0,
-        不排空: false,
-        容器: false,
-    })
-}
+include!("显示.rs");
 
 /// 桌面进程只保留一张可重复使用的离屏纹理。只借出画布接口，不导出帧缓冲指针。
 pub struct 动效纹理(屏幕画布);
@@ -693,10 +611,10 @@ pub fn 窗口任务号(号: u32) -> u32 {
 /* ---- 系统设置：纯用户态 ----
  * 原来由内核 `Aura内核/系统设置.c` 提供 g_sys[16] 全局区，本质是
  * "两个独立任务没有 IPC 时的补丁"。现已全部搬到应用层：
- *   · 唯一持久化载体 = `<家目录>/settings.json`（设置应用写，桌面/图形引擎读）；
+ *   · 唯一持久化载体 = `<家目录>/material-settings.json`（设置应用写，桌面/图形引擎读）；
  *   · 进程内保留一份缓存，让"设键 → 取键"在本进程立即闭环（如滚轮调音量）；
  *   · 跨进程更新靠按需重读该文件（SET_REFRESH_US 节流），设置应用一改即可见；
- *   · 壁纸版本改为对 `<家目录>/wallpaper.cfg` 内容做哈希（同样节流），
+ *   · 壁纸版本改为对 `<家目录>/material-wallpaper.cfg` 内容做哈希（同样节流），
  *     内核不再有壁纸计数器，也就不存在"键号越界导致版本号永远 0"的隐患。
  */
 
@@ -711,7 +629,7 @@ pub const 键强调色: u32 = 7;
 pub const 键壁纸: u32 = 8;
 
 const 设置键数: usize = 9;
-/// 重读 settings.json / wallpaper.cfg 的最小间隔（微秒）：300ms。
+/// 重读 material-settings.json / material-wallpaper.cfg 的最小间隔（微秒）：300ms。
 const 设置刷新微秒: u64 = 300_000;
 /// 本进程设过的键在这么久内不被文件值覆盖（避免滚轮调音量被旧文件顶回去）。
 const 设置本地保护微秒: u64 = 2_000_000;
@@ -824,7 +742,7 @@ fn 设置重载(现在: u64) {
     unsafe {
         设置时刻 = 现在;
         let mut 路径 = [0u8; 256];
-        let n = 家路径(&mut 路径, b"/settings.json");
+        let n = 家路径(&mut 路径, b"/material-settings.json");
         let mut 缓冲 = [0u8; 1024];
         let 读 = 读文件(&路径[..n], &mut 缓冲);
         if 读 == 0 {
@@ -845,7 +763,7 @@ fn 设置重载(现在: u64) {
     }
 }
 
-/// 本进程内即时生效；跨进程由设置应用改写 settings.json 后自然同步。
+/// 本进程内即时生效；跨进程由设置应用改写 material-settings.json 后自然同步。
 pub fn 设键(键: u32, 值: u32) {
     let i = 键 as usize;
     if i >= 设置键数 {
@@ -885,20 +803,20 @@ fn 哈希32(数据: &[u8]) -> u32 {
     h
 }
 
-/// 设置应用写完 `<家目录>/wallpaper.cfg` 后调用；对其它进程无副作用，
+/// 设置应用写完 `<家目录>/material-wallpaper.cfg` 后调用；对其它进程无副作用，
 /// 它们靠 300ms 的内容哈希轮询发现变化。
 pub fn 壁纸已变更() {
     unsafe { 壁纸时刻 = 0 };
 }
 
-/// 壁纸版本 = wallpaper.cfg 内容哈希（无文件时为 0，桌面据此跳过重载）。
+/// 壁纸版本 = material-wallpaper.cfg 内容哈希（无文件时为 0，桌面据此跳过重载）。
 pub fn 壁纸版本() -> u32 {
     unsafe {
         let 现在 = 微秒();
         if 壁纸时刻 == 0 || 现在.wrapping_sub(壁纸时刻) > 设置刷新微秒 {
             壁纸时刻 = 现在;
             let mut 路径 = [0u8; 256];
-            let n = 家路径(&mut 路径, b"/wallpaper.cfg");
+            let n = 家路径(&mut 路径, b"/material-wallpaper.cfg");
             let mut 缓冲 = [0u8; 256];
             let 读 = 读文件(&路径[..n], &mut 缓冲);
             壁纸哈希 = if 读 > 0 {
@@ -988,7 +906,7 @@ impl 屏幕画布 {
     /// 包围盒合并，呈现时只复制真正写过的瓦片。
     #[inline]
     fn 标待呈(&mut self, x0: i32, y0: i32, x1: i32, y1: i32) {
-        if !self.双缓冲 || self.待呈全 {
+        if self.待呈全 {
             return;
         }
         let 宽 = self.宽 as i32;
@@ -2067,87 +1985,7 @@ impl 画布 for 屏幕画布 {
 // 输入
 // ============================================================================
 
-#[path = "按键队列.rs"]
-mod 按键队列;
-static 键流: 按键队列::序列 = 按键队列::序列::新();
-#[inline]
-fn 捕获按键() {
-    let key = unsafe { mouse_get_buttons() } & 7;
-    if 键流.变化(key) {
-        let (mut x, mut y) = (0, 0);
-        unsafe { mouse_get_position(&mut x, &mut y) };
-        键流.记录(x, y, key, (微秒() / 1000) as u32);
-    }
-}
-#[inline]
-fn 读取输入包() {
-    for _ in 0..128 {
-        if unsafe { ps2_input_poll_ex() } == 0 {
-            break;
-        }
-        捕获按键();
-    }
-}
-/// 一次轮询的结果。
-pub struct 输入结果 {
-    pub 按键时刻: u32,
-    pub 位置: 点,
-    pub 移动: bool,
-    /// 本帧新按下的键位（bit0 左 / bit1 右 / bit2 中）。
-    pub 按下位: u8,
-    /// 本帧松开的键位。
-    pub 抬起位: u8,
-    /// 本圈取到的一个键盘字符（没有则 `None`）。
-    pub 字符: Option<u8>,
-    /// 本圈累计的滚轮档数（正=向下；0 = 没滚）。
-    pub 滚轮: i16,
-}
-
-/// 鼠标边沿在主循环和绘制时采集，逐个按原顺序派发。
-pub struct 输入 {
-    上次报x: i16,
-    上次报y: i16,
-    当前键: u8,
-}
-impl 输入 {
-    pub const fn 新建() -> Self {
-        Self {
-            上次报x: 0,
-            上次报y: 0,
-            当前键: 0,
-        }
-    }
-    pub fn 每圈(&mut self, 按键: bool) -> 输入结果 {
-        读取输入包();
-        unsafe { usb_xhci_poll() };
-        捕获按键();
-        let (mut x, mut y) = (0, 0);
-        let (mut down, mut up, mut ms) = (0, 0, 0);
-        if let Some(e) = if 按键 { 键流.取() } else { None } {
-            x = e.x;
-            y = e.y;
-            ms = e.ms;
-            down = e.键 & !self.当前键;
-            up = self.当前键 & !e.键;
-            self.当前键 = e.键;
-        } else {
-            unsafe { mouse_get_position(&mut x, &mut y) };
-        }
-        let moved = x != self.上次报x || y != self.上次报y;
-        self.上次报x = x;
-        self.上次报y = y;
-        let c = unsafe { kbd_read_char() };
-        输入结果 {
-            位置: 点::新(x as i32, y as i32),
-            移动: moved,
-            按键时刻: ms,
-            按下位: down,
-            抬起位: up,
-            字符: if c < 0 { None } else { Some(c as u8) },
-            滚轮: 取滚轮().clamp(i16::MIN as i32, i16::MAX as i32) as i16,
-        }
-    }
-}
+include!("输入.rs");
 
 // ============================================================================
 // 帧钟

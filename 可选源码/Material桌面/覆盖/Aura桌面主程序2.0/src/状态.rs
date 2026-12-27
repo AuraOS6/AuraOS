@@ -405,22 +405,6 @@ impl 桌面状态 {
         self.软脏 = false;
     }
 
-    pub fn 格(&self, i: usize) -> aura_graphics_engine_2::图形结构::矩形 {
-        let (宽, _) = 布局::单元格(self.图标尺寸);
-        let 高 = self.图标尺寸 + 46;
-        let 行 = (self.屏幕.高.saturating_sub(112) / 高).max(1);
-        let p = self.自定位置[i].unwrap_or(点::新(
-            self.屏幕.宽 as i32 - 24 - (i as u32 / 行 + 1) as i32 * 宽 as i32,
-            24 + (i as u32 % 行 * 高) as i32,
-        ));
-        aura_graphics_engine_2::图形结构::矩形::新(
-            p.x.clamp(0, self.屏幕.宽.saturating_sub(宽) as i32),
-            p.y.clamp(0, self.屏幕.高.saturating_sub(高 + 84) as i32),
-            宽,
-            高,
-        )
-    }
-
     /// 命中图标（按单元格，不看图标实际绘制位置 —— 拖拽中的图标仍按原槽计算）。
     pub fn 命中图标(&self, 位置: 点) -> Option<usize> {
         for i in 0..self.图标数 {
