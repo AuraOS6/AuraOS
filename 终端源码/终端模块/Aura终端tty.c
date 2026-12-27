@@ -2101,6 +2101,71 @@ static int cmd_touch(int argc, char **argv) {
 
 // ==================== 系统信息命令实现 ====================
 
+extern int aura_python_exec(const char *name, const char *source, size_t length,
+                            void *heap, size_t heap_size);
+
+void aura_python_output(const char *s, size_t len) {
+    tty_outn(s, (int)len);
+}
+
+static int cmd_python(int argc, char **argv) {
+    enum { MAX_SCRIPT = 128 * 1024, HEAP_SIZE = 512 * 1024 };
+    const char *name = "<string>";
+    const char *source;
+    char *buffer = NULL;
+    size_t length = 0;
+    if (argc == 2 && (!strcmp(argv[1], "-V") || !strcmp(argv[1], "--version"))) {
+        tty_out("MicroPython 1.25.0 (AuraOS)\n");
+        return 0;
+    }
+    if (argc == 3 && !strcmp(argv[1], "-c")) {
+        source = argv[2];
+        length = strlen(source);
+    } else if (argc == 2 && argv[1][0] != '-') {
+        name = resolve_path(argv[1]);
+        int fd = sys_open(name, 0, 0);
+        if (fd < 0) {
+            printf("python: 无法打开 %s\n", name);
+            return 2;
+        }
+        buffer = kmalloc(MAX_SCRIPT + 1, GFP_KERNEL);
+        if (!buffer) {
+            sys_close(fd);
+            tty_out("python: 内存不足\n");
+            return 1;
+        }
+        long n = 0;
+        while (length <= MAX_SCRIPT) {
+            n = sys_read(fd, buffer + length, MAX_SCRIPT + 1 - length);
+            if (n <= 0) break;
+            length += (size_t)n;
+        }
+        sys_close(fd);
+        if (n < 0 || length > MAX_SCRIPT || memchr(buffer, 0, length)) {
+            tty_out("python: 读取失败、包含空字节或脚本超过 128 KiB\n");
+            kfree(buffer);
+            return 2;
+        }
+        source = buffer;
+    } else {
+        tty_out("MicroPython 1.25.0\n  python file.py\n  python -c 'print(6 * 7)'\n");
+        return argc == 1 || (argc == 2 && (!strcmp(argv[1], "-h") ||
+               !strcmp(argv[1], "--help"))) ? 0 : 2;
+    }
+
+    void *heap = kmalloc(HEAP_SIZE, GFP_KERNEL);
+    int status = 1;
+    if (heap) {
+        status = aura_python_exec(name, source, length, heap, HEAP_SIZE);
+        kfree(heap);
+    } else {
+        tty_out("python: 内存不足\n");
+    }
+    if (buffer) kfree(buffer);
+    return status;
+}
+
+
 // 输出 - echo
 static int cmd_echo(int argc, char **argv) {
     int no_nl = 0, esc = 0;
@@ -9796,6 +9861,7 @@ static struct cmd_entry cmd_table[] = {
 
     // ========== 系统信息命令 ==========
     { "echo", "输出", "输出文本",            cmd_echo,        0, 256, 0, .cat="系统信息" },
+    { "python", "python3", "运行 Python 脚本 (MicroPython)", cmd_python, 0, 2, 0 },
     /* 内置注册 clear/reboot/shutdown */
     { "clear", "清屏", "清屏",                cmd_clear,       0, 0,   0 },
     /* 分辨率调整 */

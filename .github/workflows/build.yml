@@ -22,7 +22,7 @@ jobs:
       - name: 编译用户态应用与终端
         run: |
           make apps
-          make terminal
+          make test-python
 
       - name: 编译 Rust 桌面与内置应用
         run: |

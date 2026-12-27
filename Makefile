@@ -29,6 +29,11 @@ apps:
 terminal:
 	@bash 终端源码/build.sh
 
+.PHONY: test-python
+test-python: terminal
+	gcc -no-pie 终端源码/python/smoke.c 编译产物/用户构建/终端/python/python.o -o 编译产物/用户构建/终端/python/smoke
+	编译产物/用户构建/终端/python/smoke
+
 desktop:
 	@bash 用户源码/build_aura2.sh
 

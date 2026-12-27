@@ -50,6 +50,10 @@ rustup toolchain install nightly --component rust-src
 make            # 用户态应用 → 终端 → Rust 桌面 → 内核 → ISO
 ```
 
+文本终端内置 [MicroPython 1.25.0](https://github.com/micropython/micropython/tree/v1.25.0)。首次构建终端会下载并校验源码，离线构建可将环境变量 `AURA_MICROPYTHON_ARCHIVE` 指向 [源码压缩包](https://codeload.github.com/micropython/micropython/tar.gz/refs/tags/v1.25.0) 的绝对路径。运行 `make test-python` 可在 x86-64 Linux 上验证解释器。
+
+在 Aura 终端运行 `python -c 'print(6 * 7)'` 或 `python3 /hello.py`。每次执行使用独立的 512 KiB GC 堆，脚本文件上限为 128 KiB。支持整数、Unicode、函数、容器和内置模块。本版未启用浮点数、交互式 REPL、文件模块导入或 pip。无参数时显示用法。
+
 生成的镜像位于 `编译产物/AuraOS.iso`，中间编译产物也统一放在 `编译产物/`。根 `make` 产出的 ISO 是精简桌面集，包含文本终端、Rust 桌面及五个内置应用（任务管理器、设置、文件管理器、计算器、记事本）；`make clean` 会清理中间产物但保留最终 ISO。使用 VirtualBox 启动（需要已有名为 `AuraOS` 的虚拟机）：
 
 **直接下载最新镜像：** [AuraOS.iso（约 67 MB）](https://github.com/AuraOS6/AuraOS/raw/refs/heads/main/%E7%BC%96%E8%AF%91%E4%BA%A7%E7%89%A9/AuraOS.iso)
