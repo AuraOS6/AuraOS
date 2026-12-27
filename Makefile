@@ -5,7 +5,8 @@
 #   make apps       只构建用户态应用（.aua）
 #   make terminal   只构建终端
 #   make desktop    只构建 Rust 桌面（需要 cargo）
-#   make material-iso  生成可切换 Liquid Glass / Material 3 的双桌面镜像，依赖见 可选源码/Material桌面/README.md
+#   make engine     只构建共享图形引擎 Aura图形引擎2.0（两套桌面共用的 crate）
+#   make material-iso  生成含两套桌面的镜像（gui -1 / gui -2 选择），依赖见 可选源码/Material桌面/README.md
 #   make builtin-apps  构建任务管理器/设置/文件管理器/计算器/记事本五个 Rust 应用
 #   make kernel     只编译内核
 #   make iso        只打包 ISO（前提：应用/内核已构建）
@@ -17,7 +18,7 @@
 # 依赖：gcc / ld / make；ISO 另需 xorriso、mtools、grub-mkrescue。
 # ============================================================================
 
-.PHONY: all apps terminal desktop builtin-apps kernel iso test clean distclean help
+.PHONY: all apps terminal desktop engine builtin-apps kernel iso test clean distclean help
 
 all:
 	@bash 脚本工具/build_all.sh
@@ -30,6 +31,11 @@ terminal:
 
 desktop:
 	@bash 用户源码/build_aura2.sh
+
+# 共享图形引擎独立构建：产出 run/Aura图形引擎2.0/Aura图形引擎2.0.aua，
+# 两套桌面加载期绑定 aura_gfx_*，不再各自携带液态玻璃与光栅实现。
+engine:
+	@bash 用户源码/build_engine.sh
 
 builtin-apps: apps
 	@bash 用户源码/build_zm.sh
@@ -47,6 +53,7 @@ material-iso: builtin-apps terminal kernel
 	@python3 可选源码/Material桌面/准备.py
 	@bash 用户源码/build_aura2.sh --material
 	@MINI_GUI=1 MINI_GUI_EXTRA= AURA_MATERIAL=1 $(MAKE) -C 内核源码 iso
+	@ls -lh 编译产物/AuraOS-Material.iso
 
 test:
 	@bash 测试用例/run_scheduler.sh

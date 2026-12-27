@@ -225,7 +225,7 @@ impl 桌面 {
         let 区 = 设置主区(self.内置框[2]);
         if self.内置 == Some(2) && self.内置设置页 == 0 && 应用风格钮(区).包含(点位)
         {
-            if aura_runtime_2::风格偏好::保存(!当前材质风格) {
+            if self.保存布局() && aura_runtime_2::风格偏好::保存(!当前材质风格) {
                 aura_runtime_2::退出(0);
             }
             self.风格页 = 风格步骤::保存失败;

@@ -45,6 +45,15 @@ extern long aura_avi_frame(const void *输入, uint32_t 输入长度, uint32_t �
                            uint32_t *帧数);
 extern const char *aura_codec_version(void);
 
+/* ---- 图形引擎服务（run/Aura图形引擎2.0/Aura图形引擎2.0.aua） ---- */
+/* 目标帧缓冲为调用方线性 ARGB（跨距=每行 u32 数），服务原地绘制、零分配。 */
+extern int aura_gfx_fill_rect(void *基址, uint32_t 宽, uint32_t 高, uint32_t 跨距,
+                              int x, int y, uint32_t w, uint32_t h, uint32_t argb);
+extern int aura_gfx_liquid_glass(void *基址, uint32_t 宽, uint32_t 高, uint32_t 跨距,
+                                 int 盒x, int 盒y, uint32_t 盒宽, uint32_t 盒高,
+                                 uint32_t 圆角, uint32_t 深色);
+extern const char *aura_gfx_version(void);
+
 /* 内核侧：共享服务库装载/查询（服务共享.c 实现） */
 void 服务共享_初始化(void);
 int  服务共享_窗口数(void);

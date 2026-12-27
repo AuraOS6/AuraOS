@@ -23,16 +23,22 @@ mod 共享窗口;
 #[path = "风格偏好.rs"]
 pub mod 风格偏好;
 
-// 与默认桌面共用主线渲染器，只有显式请求该材质的节点才使用玻璃效果。
-#[path = "液态玻璃.rs"]
-mod 液态玻璃;
-pub use 液态玻璃::{画液态玻璃, 液态玻璃外扩};
+// 与默认桌面共用独立共享服务 run/Aura图形引擎2.0/Aura图形引擎2.0.aua，
+// 只有显式请求该材质的节点才使用玻璃效果。
+/// 玻璃外侧投影/辉光的外扩范围（像素），供局部分损按它纳入重绘。
+pub const 液态玻璃外扩: i32 = 16;
 
 // ============================================================================
 // 内核导出接口（g_kernel_exports）
 // ============================================================================
 
 extern "C" {
+    // Aura 图形引擎 2.0 共享服务（run/Aura图形引擎2.0/Aura图形引擎2.0.aua）
+    fn aura_gfx_fill_rect(基址: *mut u32, 宽: u32, 高: u32, 跨距: u32,
+                          x: i32, y: i32, w: u32, h: u32, argb: u32) -> i32;
+    fn aura_gfx_liquid_glass(基址: *mut u32, 宽: u32, 高: u32, 跨距: u32,
+                             盒x: i32, 盒y: i32, 盒宽: u32, 盒高: u32,
+                             圆角: u32, 深色: u32) -> i32;
     /// Ring3 下由加载器重定向到本任务堆窗；窗口像素与屏幕后备缓冲都从这里分配。
     fn kmalloc(size: usize, flags: u32) -> *mut u8;
     fn fbcon_get_fb_info(w: *mut u32, h: *mut u32, p: *mut u32, v: *mut *mut u32) -> i32;
@@ -1736,49 +1742,16 @@ impl 画布 for 屏幕画布 {
             return;
         }
         self.标待呈(x0, y0, x1, y1);
-        // 半透明必须回读底像素自己做 source-over：帧缓冲的 A 通道硬件不参与
-        // 显示，直写 ARGB 的结果就是"半透明其实不透明"（面板/描边看着实心）。
-        if 色.a < 255 {
-            let 宽 = (x1 - x0) as usize;
-            let mut y = y0;
-            while y < y1 {
-                unsafe {
-                    let 起 = self
-                        .基址
-                        .add(y as usize * self.跨距像素 as usize + x0 as usize);
-                    let mut i = 0;
-                    while i < 宽 {
-                        let p = 起.add(i);
-                        *p = 色.混合(颜色::从ARGB(*p)).到ARGB();
-                        i += 1;
-                    }
-                }
-                self.排空累计(宽 as u32);
-                y += 1;
-            }
-            return;
+        // 光栅化（实色批写 / 半透明 source-over）由共享图形引擎服务完成。
+        unsafe {
+            aura_gfx_fill_rect(self.基址, self.宽, self.高, self.跨距像素,
+                               x0, y0, (x1 - x0) as u32, (y1 - y0) as u32,
+                               色.到ARGB());
         }
-        let 值 = 色.到ARGB();
-        // 两个像素拼成一个 u64，行内一次写 2 像素；尾部单像素仍按 u32 写。
-        let 双值 = 值 as u64 | ((值 as u64) << 32);
-        let 宽 = (x1 - x0) as usize;
+        // 一行最多屏宽像素，按行排空即可保证 8042 不丢包。
         let mut y = y0;
         while y < y1 {
-            unsafe {
-                let 起 = self
-                    .基址
-                    .add(y as usize * self.跨距像素 as usize + x0 as usize);
-                let mut i = 0;
-                while i + 2 <= 宽 {
-                    core::ptr::write_unaligned(起.add(i) as *mut u64, 双值);
-                    i += 2;
-                }
-                if i < 宽 {
-                    *起.add(i) = 值;
-                }
-            }
-            // 一行最多屏宽像素，按行排空即可保证 8042 不丢包。
-            self.排空累计(宽 as u32);
+            self.排空累计((x1 - x0) as u32);
             y += 1;
         }
     }
@@ -1788,7 +1761,21 @@ impl 画布 for 屏幕画布 {
     }
 
     fn 液态玻璃(&mut self, 盒: 矩形, 圆角: u16, 深色: bool) {
-        crate::画液态玻璃(self, 盒, 圆角 as u32, 深色);
+        // 液态玻璃材质由共享图形引擎服务原地绘制，两套桌面不再各自携带实现。
+        unsafe {
+            aura_gfx_liquid_glass(self.基址, self.宽, self.高, self.跨距像素,
+                                  盒.x, 盒.y, 盒.宽, 盒.高,
+                                  圆角 as u32, 深色 as u32);
+        }
+        let x0 = (盒.x - 液态玻璃外扩).max(0);
+        let y0 = (盒.y - 液态玻璃外扩).max(0);
+        let x1 = (盒.右() + 液态玻璃外扩 as i64).min(self.宽 as i64) as i32;
+        let y1 = (盒.下() + 液态玻璃外扩 as i64).min(self.高 as i64) as i32;
+        let mut y = y0;
+        while y < y1 {
+            self.排空累计((x1 - x0).max(0) as u32);
+            y += 1;
+        }
     }
 
     fn 合成行(&mut self, x: i32, y: i32, 行: &[u32], 透明度: u32) {

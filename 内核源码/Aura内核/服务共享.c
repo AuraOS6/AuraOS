@@ -283,6 +283,8 @@ void 服务共享_初始化(void) {
     static const char *const 列表[][2] = {
         { "run/aura服务/图像解码服务.aua", "图像解码服务" },
         { "run/aura服务/视频解码服务.aua", "视频解码服务" },
+        /* 独立图形引擎：两套桌面共享同一份液态玻璃与光栅实现，不再各自静态携带。 */
+        { "run/Aura图形引擎2.0/Aura图形引擎2.0.aua", "Aura图形引擎2.0" },
     };
     g_共享窗数 = 0;
     memset(g_共享窗, 0, sizeof(g_共享窗));

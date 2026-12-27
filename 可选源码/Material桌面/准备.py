@@ -52,7 +52,7 @@ def 准备壁纸():
             预览.extend(small.tobytes('raw', 'BGRA'))
     写入(输出 / '缩略图.bgra', 预览)
     # Material 图库单独索引，保留默认桌面的所有壁纸和原有序号。
-    目录 = 输出 / 'Aura图形引擎2.0'
+    目录 = 输出 / 'Material桌面'
     目录.mkdir(exist_ok=True)
     头 = bytearray(b'AURAWAL1' + struct.pack('<I', len(原图)))
     偏移 = 12 + 8 * len(原图)

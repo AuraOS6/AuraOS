@@ -68,6 +68,13 @@ name = "aura-graphics-engine-2"
 version = "0.1.0"
 
 [[package]]
+name = "aura-graphics-engine-2-service"
+version = "0.1.0"
+dependencies = [
+ "aura-graphics-engine-2",
+]
+
+[[package]]
 name = "aura-notepad-2"
 version = "0.1.0"
 dependencies = [

@@ -106,6 +106,7 @@ declare -A AURA_RENAME=(
     ["设置.aua"]="settings.aua"
     ["图像解码服务.aua"]="svc_imgdecode.aua"
     ["视频解码服务.aua"]="svc_viddecode.aua"
+    ["Aura图形引擎2.0.aua"]="auragfx.aua"
 )
 shopt -s nullglob
 # 【用途分类 · 2026-10-04】不是所有 .aua 都该进桌面 as/。
@@ -179,21 +180,38 @@ fi
 if [ "${MINI_GUI:-0}" = 1 ]; then
     # 【2026-11-06】桌面换代为 Aura图形引擎2.0（Rust）。旧 dt HTML 引擎
     #   (Aura渲染引擎.aua) 不再参与构建与打包。
+    # 桌面与图形引擎解耦：两套桌面共用 Aura图形引擎2.0 crate，各自独立打包进
+    # run/Aura桌面2.0/ 与 run/Material桌面/，由命令行 `gui -1` / `gui -2` 选择启动。
     aura_files=()
-    DESKTOP_APP="$APP_RUN_ROOT/Aura图形引擎2.0/Aura图形引擎2.0.aua"
+    DESKTOP_APP="$APP_RUN_ROOT/Aura桌面2.0/Aura桌面2.0.aua"
     if [ "${AURA_MATERIAL:-0}" = 1 ]; then
-        DESKTOP_APP="$OUT_ROOT/Material/Aura图形引擎2.0/Aura图形引擎2.0.aua"
-        [ -f "$DESKTOP_APP" ] || { echo "缺少默认桌面包" >&2; exit 1; }
-        for part in session.aua material.aua material01.pack; do
-            f="$OUT_ROOT/Material/Aura图形引擎2.0/$part"
-            [ -f "$f" ] || { echo "缺少桌面组件 $f" >&2; exit 1; }
-            aura_files+=("$f")
-        done
+        DESKTOP_APP="$OUT_ROOT/Material/Aura桌面2.0/Aura桌面2.0.aua"
     fi
     if [ -f "$DESKTOP_APP" ]; then
         aura_files+=("$DESKTOP_APP")
     else
         echo "  [MINI_GUI] 未找到 $DESKTOP_APP —— 本次镜像不带桌面（只出终端）"
+    fi
+    # 独立图形引擎共享服务包：内核引导期装载为共享窗，两套桌面加载期绑定 aura_gfx_*。
+    ENGINE_APP="$APP_RUN_ROOT/Aura图形引擎2.0/Aura图形引擎2.0.aua"
+    if [ -f "$ENGINE_APP" ]; then
+        aura_files+=("$ENGINE_APP")
+    else
+        echo "  [MINI_GUI] 缺少 $ENGINE_APP —— 桌面将无法绑定共享图形引擎" >&2
+    fi
+    if [ "${AURA_MATERIAL:-0}" = 1 ]; then
+        # 保留主线 gui -1 / gui -2 的入口，切换由小型会话负责。
+        for part in "$DESKTOP_APP" "$ENGINE_APP" \
+            "$OUT_ROOT/Material/Aura桌面2.0/session.aua" \
+            "$OUT_ROOT/Material/Aura桌面2.0/glass.aua" \
+            "$OUT_ROOT/Material/Material桌面/Material桌面.aua" \
+            "$OUT_ROOT/Material/Material桌面/material.aua" \
+            "$OUT_ROOT/Material/Material桌面/material01.pack"; do
+            [ -s "$part" ] || { echo "缺少双桌面组件: $part" >&2; exit 1; }
+            if [ "$part" != "$DESKTOP_APP" ] && [ "$part" != "$ENGINE_APP" ]; then
+                aura_files+=("$part")
+            fi
+        done
     fi
     # 【2026-11-07 修复】终端 tty 必须常驻精简集：
     #   · GRUB 的终端菜单项 cmdline 是 init=run/Aura终端tty/Aura终端tty.aua；
@@ -290,7 +308,7 @@ fi
 HAS_DESKTOP=0
 for hf in "${aura_files[@]}"; do
     case "$(basename "$hf")" in
-        Aura图形引擎2.0.aua) HAS_DESKTOP=1 ;;
+        Aura桌面2.0.aua|Material桌面.aua) HAS_DESKTOP=1 ;;
     esac
 done
 export HAS_DESKTOP
@@ -391,6 +409,34 @@ else
     echo "   (跳过第二张终端背景: 未找到 终端源码/终端模块/背景2.bin)"
 fi
 
+# 双桌面将原版图标放入同一份 rootfs，保留 /run/aura_res 下的文件名。
+# 避免额外的会话和桌面模块挤占 Multiboot2 标签，并保持主线的壁纸分包大小。
+AURA_RES_SRC="$SCRIPT_DIR/../用户源码/Aura桌面2.0/Aura桌面资源"
+# 图标固定槽位 res00..res37。
+ICON_FILES=(
+    "用户目录文件图标/主文件夹.png" "Aura桌面图标/文件夹.png" "用户目录文件图标/文档.png"
+    "用户目录文件图标/图片.png" "用户目录文件图标/音乐.png" "用户目录文件图标/下载.png"
+    "用户目录文件图标/视频.png" "Aura桌面图标/回收站.png" "Aura桌面图标/文本文档.png"
+    "Aura桌面图标/设置里的功能的图标/主题.png" "Aura桌面图标/设置里的功能的图标/时间.png"
+    "Aura桌面图标/设置里的功能的图标/显示设置.png" "Aura桌面图标/设置里的功能的图标/睡眠与休眠.png"
+    "Aura桌面图标/设置里的功能的图标/系统.png" "Aura桌面图标/设置里的功能的图标/系统升级.png"
+    "Aura桌面图标/设置里的功能的图标/设备与打印机.png" "Aura桌面图标/设置里的功能的图标/设备与驱动 .png"
+    "Aura桌面图标/设置里的功能的图标/账户.png" "Aura桌面图标/设置里的功能的图标/辅助与功能.png"
+    "Aura桌面图标/设置里的功能的图标/键盘.png" "Aura桌面图标/设置里的功能的图标/鼠标.png"
+    "Aura桌面图标/控制中心.png" "Aura桌面图标/任务管理器.png" "Aura桌面图标/终端.png"
+    "Aura桌面图标/设置.png" "Aura桌面图标/此电脑.png" "Aura桌面图标/浏览器.png"
+    "Aura桌面图标/照片.png" "Aura桌面图标/绘图.png" "Aura桌面图标/计算器.png"
+    "Aura桌面图标/记事本.png" "Aura桌面图标/软件商店.png" "Aura桌面图标/开始菜单.png"
+    "Aura桌面图标/任务视图.png" "Aura桌面图标/搜索.png" "Aura桌面图标/通知.png"
+    "Aura桌面图标/电池.png" "Aura桌面图标/磁盘.png"
+)
+ROOTFS_ICONS=()
+if [ "${AURA_MATERIAL:-0}" = 1 ] && [ "${ROOTFS:-1}" = 1 ]; then
+    for _icon in "${ICON_FILES[@]}"; do
+        ROOTFS_ICONS+=("$AURA_RES_SRC/$_icon")
+    done
+fi
+
 # ---------- 6y. 根文件系统包 rootfs/rootfs.pack ----------
 # 【2026-11-02 单一真值源】VFS 根下的目录树全部来自这里:
 #   · 一级目录(auraos/run/usr/boot)、账户目录与标准子目录、/etc 配置
@@ -417,7 +463,7 @@ if [ "${ROOTFS:-1}" = 1 ]; then
     fi
     AURA_ACCOUNTS="$AURA_ACCOUNTS" AURA_USER_SUBDIRS="$AURA_USER_SUBDIRS" \
     ROOTFS_ITEMS="$ROOTFS_ITEMS" \
-    python3 - "$ROOTFS_PACK" "$SCRIPT_DIR" "$ROOTFS_SRC" "$EXTRA_ASSET_ROOT" "$DEB_SRC" << 'RPEOF'
+    python3 - "$ROOTFS_PACK" "$SCRIPT_DIR" "$ROOTFS_SRC" "$EXTRA_ASSET_ROOT" "$DEB_SRC" "${ROOTFS_ICONS[@]}" << 'RPEOF'
 import sys, os, re, glob
 
 out, kdir, src, extra, debsrc = sys.argv[1:6]
@@ -522,6 +568,12 @@ for rel in items:
         continue
     add_file(rel, open(full, 'rb').read())
 
+if sys.argv[6:]:
+    add_dir('run/aura_res')
+    for i, path in enumerate(sys.argv[6:]):
+        with open(path, 'rb') as icon:
+            add_file('run/aura_res/res%02d.png' % i, icon.read())
+
 # --- 6) 写包: HDPK1 + 目录行("路径/ 0") + 文件行("路径 长度") + 空行 + 数据 ---
 lines, data = [], b''
 for d in dirs:
@@ -590,7 +642,6 @@ fi
 # ---------- 6z4. Rust 桌面资源：目录发现的 PNG 壁纸 + 固定槽位图标 ----------
 # 不编译进二进制，原图作为 VFS 模块直接进 /run/Aura桌面资源；运行时用
 # 用户源码/媒体/图像解码器.c 解码，切换壁纸无需重新打包壁纸像素表。
-AURA_RES_SRC="$SCRIPT_DIR/../用户源码/Aura桌面2.0/Aura桌面资源"
 if [ -d "$AURA_RES_SRC" ]; then
     # 扁平 ASCII 文件名：避免 GRUB module2 对空格/多级中文路径解析差异。
     # 壁纸由资源目录现扫，不写死数量或文件名；顺序按自然序号，wall1..wallN。
@@ -599,24 +650,6 @@ if [ -d "$AURA_RES_SRC" ]; then
     while IFS= read -r _wf; do
         [ -n "$_wf" ] && WALL_FILES+=("$_wf")
     done < <(find "$WALL_DIR" -maxdepth 1 -type f -iname '*.png' -print | sort -V)
-    # 图标固定槽位 res00..res37。
-    ICON_FILES=(
-        "用户目录文件图标/主文件夹.png" "Aura桌面图标/文件夹.png" "用户目录文件图标/文档.png"
-        "用户目录文件图标/图片.png" "用户目录文件图标/音乐.png" "用户目录文件图标/下载.png"
-        "用户目录文件图标/视频.png" "Aura桌面图标/回收站.png" "Aura桌面图标/文本文档.png"
-        "Aura桌面图标/设置里的功能的图标/主题.png" "Aura桌面图标/设置里的功能的图标/时间.png"
-        "Aura桌面图标/设置里的功能的图标/显示设置.png" "Aura桌面图标/设置里的功能的图标/睡眠与休眠.png"
-        "Aura桌面图标/设置里的功能的图标/系统.png" "Aura桌面图标/设置里的功能的图标/系统升级.png"
-        "Aura桌面图标/设置里的功能的图标/设备与打印机.png" "Aura桌面图标/设置里的功能的图标/设备与驱动 .png"
-        "Aura桌面图标/设置里的功能的图标/账户.png" "Aura桌面图标/设置里的功能的图标/辅助与功能.png"
-        "Aura桌面图标/设置里的功能的图标/键盘.png" "Aura桌面图标/设置里的功能的图标/鼠标.png"
-        "Aura桌面图标/控制中心.png" "Aura桌面图标/任务管理器.png" "Aura桌面图标/终端.png"
-        "Aura桌面图标/设置.png" "Aura桌面图标/此电脑.png" "Aura桌面图标/浏览器.png"
-        "Aura桌面图标/照片.png" "Aura桌面图标/绘图.png" "Aura桌面图标/计算器.png"
-        "Aura桌面图标/记事本.png" "Aura桌面图标/软件商店.png" "Aura桌面图标/开始菜单.png"
-        "Aura桌面图标/任务视图.png" "Aura桌面图标/搜索.png" "Aura桌面图标/通知.png"
-        "Aura桌面图标/电池.png" "Aura桌面图标/磁盘.png"
-    )
     _dst="$ISO_DIR/run/aura_res"
     mkdir -p "$_dst"
     # GRUB 的 module2 列表在当前虚拟机只能稳定送入前 61 个。壁纸仍按原 PNG
@@ -624,14 +657,10 @@ if [ -d "$AURA_RES_SRC" ]; then
     # 原图不丢字节绝对路径信息由归档索引给出，桌面运行时读区间交同一个解码器。
     _wall_n="${#WALL_FILES[@]}"
     _pack_n=0
-    # 内核只遍历前 64 个 Multiboot2 标签。双桌面增加 3 个模块，
-    # 原有 20 张壁纸改为两个归档，给 framebuffer 和 ACPI 标签留位置。
-    _per_pack=4
-    if [ "${AURA_MATERIAL:-0}" = 1 ]; then _per_pack=10; fi
-    for ((_start=0; _start<_wall_n; _start+=_per_pack)); do
+    for ((_start=0; _start<_wall_n; _start+=4)); do
         _pack_n=$((_pack_n + 1))
         _pack_name="$(printf 'wallpapers%02d.pack' "$_pack_n")"
-        python3 - "$_dst/$_pack_name" "${WALL_FILES[@]:_start:_per_pack}" <<'PYWALL'
+        python3 - "$_dst/$_pack_name" "${WALL_FILES[@]:_start:4}" <<'PYWALL'
 import sys, struct
 out, srcs = sys.argv[1], sys.argv[2:]
 payload = bytearray()
@@ -649,14 +678,16 @@ PYWALL
         MODULE_LINES="${MODULE_LINES}    module_path: odd(1:):/run/aura_res/${_pack_name}"$'\n'
         MODULE_LINES="${MODULE_LINES}    module_string: run/aura_res/${_pack_name}"$'\n'
     done
-    for _fi in "${!ICON_FILES[@]}"; do
-        _rf="$AURA_RES_SRC/${ICON_FILES[$_fi]}"
-        [ -f "$_rf" ] || { echo "缺少资源: $_rf" >&2; exit 1; }
-        _rn="$(printf 'res%02d.png' "$_fi")"
-        cp -f "$_rf" "$_dst/$_rn"
-        MODULE_LINES="${MODULE_LINES}    module_path: odd(1:):/run/aura_res/${_rn}"$'\n'
-        MODULE_LINES="${MODULE_LINES}    module_string: run/aura_res/${_rn}"$'\n'
-    done
+    if [ "${#ROOTFS_ICONS[@]}" -eq 0 ]; then
+        for _fi in "${!ICON_FILES[@]}"; do
+            _rf="$AURA_RES_SRC/${ICON_FILES[$_fi]}"
+            [ -f "$_rf" ] || { echo "缺少资源: $_rf" >&2; exit 1; }
+            _rn="$(printf 'res%02d.png' "$_fi")"
+            cp -f "$_rf" "$_dst/$_rn"
+            MODULE_LINES="${MODULE_LINES}    module_path: odd(1:):/run/aura_res/${_rn}"$'\n'
+            MODULE_LINES="${MODULE_LINES}    module_string: run/aura_res/${_rn}"$'\n'
+        done
+    fi
     [ "$_wall_n" -gt 0 ] || { echo "Aura壁纸目录没有 PNG" >&2; exit 1; }
     echo "  Aura 桌面资源: ${_wall_n} 张壁纸原图 → ${_pack_n} 个 AURAWAL1 归档 + 38 张图标 → run/aura_res/"
 fi
@@ -760,8 +791,8 @@ if os.environ.get('CMDLINE_EXTRA'):
 #   init=<模块路径>  要加载并循环重启的用户态模块
 #   headless=1       无窗口环境(BSP 主线同步运行), 缺省则作为调度任务
 #   poweroff=1       内核执行关机(ACPI)
-# 【菜单默认项】有桌面包时终端排第一项、桌面排第二项并用 set default=1 默认高亮桌面
-#   （见下方 _default = 1）；没有桌面包时默认高亮终端项。
+# 【菜单默认项】始终默认进入终端tty（第 0 项），在命令行输入 `gui -1` 启动默认桌面、
+#   `gui -2` 启动 Material 桌面；GRUB 里的桌面项仅作直通快捷入口。
 #   标题按 UTF-8 写入 grub.cfg，中文由 unicode.pf2 显示；英文说明写在菜单项上方注释。
 _has_desktop = os.environ.get('HAS_DESKTOP') == '1'
 # 【ring3 兼容参数】所有 .aua 已固定进入 CPL3；ring3=1 / ring3path= 仅作为兼容参数
@@ -785,19 +816,22 @@ else:
     #   桌面第二项; 原 Console [dynmap](headless 同步宿主)已移除(能力被任务化项覆盖)。
     # 【2026-11-18】BRIDGE-TEST/STRICT-SMOKE/KTEST 三个内核态自检菜单项已撤下,
     #   测试源文件同步移出内核构建(用户要求: 菜单不出现、内容不编进 ISO)。
-    desktop = 'session.aua' if os.environ.get('AURA_MATERIAL') == '1' else 'Aura图形引擎2.0.aua'
     entries = [
         ('AuraOS  终端tty', 'mouse=1 init=run/Aura终端tty/Aura终端tty.aua bootlog=1 ring3=1 ring3path=Aura终端tty' + _extra,
-         'Text terminal  -  TCB task, ring3 isolated'),
-        ('AuraOS  桌面2.0', f'mouse=1 init=run/Aura图形引擎2.0/{desktop} headless=1' + _extra,
-         'Graphical desktop  -  Rust engine 2.0, window manager, applications'),
-        ('关机', 'mouse=1 poweroff=1' + _extra,
-         'Shut down the machine (ACPI)'),
+         'Text terminal  -  type gui -1 / gui -2 to choose desktop'),
+        ('AuraOS  桌面2.0', 'mouse=1 init=run/Aura桌面2.0/Aura桌面2.0.aua headless=1' + _extra,
+         'Graphical desktop  -  Aura desktop 2.0 (gui -1)'),
     ]
-    # 有桌面构建时默认高亮图形桌面：终端 tty 保留在第一项供调试，但无交互输入时
-    # 会停在文本模式/看起来黑屏，直接回车应当进入桌面。
-    # 桌面项仍带 headless=1 —— 桌面直启走 run_user_app_sync(BSP 主线同步宿主)。
-    _default = 1
+    if os.environ.get('AURA_MATERIAL') == '1':
+        entries.append(('AuraOS  Material桌面', 'mouse=1 init=run/Material桌面/Material桌面.aua headless=1' + _extra,
+                        'Graphical desktop  -  Material prototype (gui -2)'))
+        entries.append(('AuraOS  上次使用的桌面', 'mouse=1 init=run/Aura桌面2.0/session.aua headless=1' + _extra,
+                        'Resume desktop  -  default to Aura desktop 2.0 on first use'))
+    entries.append(('关机', 'mouse=1 poweroff=1' + _extra,
+                    'Shut down the machine (ACPI)'))
+    # 默认进命令行，用户输入 gui -1 / gui -2 后再启动选定的桌面与图形引擎。
+    # 桌面直启走 run_user_app_sync(BSP 主线同步宿主)，仍带 headless=1。
+    _default = 0
 
 # 生成时间写进菜单注释：磁盘上常有多个旧 ISO，看清时间才能确认读到本次构建的配置。
 stamp = time.strftime('%Y-%m-%d %H:%M:%S')
@@ -1028,7 +1062,7 @@ fi
 SW="$ISO_DIR/${SW_DIR_NAME}"
 mkdir -p "$SW"
 # 6.0 应用自描述包: 每个应用拷入 ISO 的 run/<应用名>/<应用名>.aua
-#     (内核走 run_user_app("run/Aura图形引擎2.0/Aura图形引擎2.0.aua") 按路径加载)。
+#     (内核走 run_user_app("run/Aura桌面2.0/Aura桌面2.0.aua") 或命令行 gui -1/-2 按路径加载)。
 #     K44: 内核经 multiboot2 module 把 .aua 注册进 VFS 的对应子目录。
 #     【关键】中文名 .aua 在 WSL/PowerShell 中文 locale 下经 cp 易乱码 → 先用英文名
 #     中转拷到临时目录, 再拷入 ISO, 彻底绕开中文名传输损坏问题。

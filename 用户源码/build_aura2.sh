@@ -1,6 +1,6 @@
 #!/bin/sh
 # ============================================================================
-# 构建 Aura 图形引擎 2.0（Rust 桌面）→ Aura图形引擎2.0.aua
+# 构建 Aura 桌面 2.0 或可选双桌面会话，共用独立的 Aura 图形引擎 2.0
 # ----------------------------------------------------------------------------
 # Rust 桌面是 no_std + staticlib，需要三个非默认开关才能被内核加载器接受：
 #
@@ -25,7 +25,7 @@ TARGET=x86_64-unknown-linux-gnu
 BASE=0x1800000
 OUT_ELF="$BUILD_OUT/Aura图形引擎2.0.elf"
 # 每个应用在自己的子目录：编译产物/应用产物/<应用名>/<应用名>.aua。
-OUT_AUA="$APP_OUT/Aura图形引擎2.0/Aura图形引擎2.0.aua"
+OUT_AUA="$APP_OUT/Aura桌面2.0/Aura桌面2.0.aua"
 RUST_OUT="$BUILD_OUT/Rust"
 LINK_SCRIPT=link_user.ld
 WORKSPACE="$ROOT/Aura桌面2.0"
@@ -34,16 +34,15 @@ MATERIAL_DIR="$REPO_ROOT/可选源码/Material桌面"
 MODE="${1:-}"
 if [ "$MODE" = --session-glass ]; then
     OUT_ELF="$OUT_ROOT/Material/原版桌面.elf"
-    OUT_AUA="$OUT_ROOT/Material/Aura图形引擎2.0/Aura图形引擎2.0.aua"
-    RUST_OUT="$OUT_ROOT/Material/Rust"
+    OUT_AUA="$OUT_ROOT/Material/Aura桌面2.0/glass.aua"
     LINK_SCRIPT="$MATERIAL_DIR/link.ld"
 elif [ "$MODE" = --material ]; then
-    # 单独链接原型，复用主线的 crt0 与图像解码服务，不替换默认桌面包。
+    # 覆盖工作区与原版使用相同的 crate 名，必须分开 Cargo 缓存和静态库。
     LINK_SCRIPT="$MATERIAL_DIR/link.ld"
     WORKSPACE="$OUT_ROOT/Material/Aura桌面2.0"
     RUST_OUT="$OUT_ROOT/Material/Rust"
     OUT_ELF="$OUT_ROOT/Material/桌面.elf"
-    OUT_AUA="$OUT_ROOT/Material/Aura图形引擎2.0/material.aua"
+    OUT_AUA="$OUT_ROOT/Material/Material桌面/material.aua"
 fi
 set --
 if [ "$LINK_SCRIPT" = "$MATERIAL_DIR/link.ld" ]; then
@@ -61,6 +60,10 @@ mkdir -p "$BUILD_OUT" "$RUST_OUT"
 # 的 图像解码服务/视频解码服务 目标）提供；桌面不再静态链接 媒体/图像解码器.c 与 媒体/解压.c，
 # 运行时直调 aura_img_decode（同一 CPL3/CR3 普通函数调用，不经内核）；媒体/ 源文件与内存缓冲区逻辑保留不动。
 
+# 桌面运行时从主线的独立引擎获取光栅与液态玻璃服务。
+if [ "$MODE" != --material ] || [ ! -f "$APP_OUT/Aura图形引擎2.0/Aura图形引擎2.0.aua" ]; then
+    bash "$ROOT/build_engine.sh"
+fi
 cd "$WORKSPACE"
 RUSTFLAGS="-C relocation-model=static -C code-model=large" \
 CARGO_PROFILE_RELEASE_LTO=false \
@@ -81,19 +84,27 @@ if readelf -rW "$OUT_ELF" | grep -qE 'R_X86_64_(GOTPCREL|GOTPCRELX|32S?)'; then
 fi
 
 mkdir -p "$(dirname "$OUT_AUA")"
-# heap_size 从 128MB 降到 64MB：解码器与 44MB 媒体缓冲之外的大块（单轮峰值 60+MB）
-# 已迁到 图像解码服务（heap_size=80MB）；桌面只保留输入/输出媒体缓冲（共 <=44MB）。
-./pack_aura.sh "$OUT_ELF" "$OUT_AUA" \
-    "name=AURA2;display=Aura图形引擎2.0;icon=0;color=0xFF4FC3F7;version=2.0;heap_size=$HEAP_SIZE"
+if [ "$MODE" = --material ]; then
+    _meta="name=MATERIAL;display=Material桌面;icon=0;color=0xFF4FC3F7;version=2.0;heap_size=$HEAP_SIZE"
+else
+    _meta="name=AURA2;display=Aura桌面2.0;icon=0;color=0xFF4FC3F7;version=2.0;heap_size=$HEAP_SIZE"
+fi
+./pack_aura.sh "$OUT_ELF" "$OUT_AUA" "$_meta"
 if [ "$MODE" = --material ]; then
     SESSION="$OUT_ROOT/Material"
-    gcc -ffreestanding -fno-builtin -fno-stack-protector -O2 -fno-pie -fno-PIC \
-        -mno-red-zone -m64 -mcmodel=large -mgeneral-regs-only \
-        -c "$MATERIAL_DIR/桌面会话.c" -o "$SESSION/session.o"
-    ld -nostdlib -static -T "$LINK_SCRIPT" -z max-page-size=0x1000 -e _start \
-        --unresolved-symbols=ignore-all --emit-relocs --defsym=BASE=$BASE \
-        -o "$SESSION/session.elf" "$BUILD_OUT/crt0.o" "$SESSION/session.o"
-    ./pack_aura.sh "$SESSION/session.elf" "$(dirname "$OUT_AUA")/session.aua" \
-        "name=AuraSession;display=桌面会话;icon=0;version=1.0;heap_size=0x00400000"
+    build_launcher() {
+        mkdir -p "$SESSION/$2"
+        gcc -ffreestanding -fno-builtin -fno-stack-protector -O2 -fno-pie -fno-PIC \
+            -mno-red-zone -m64 -mcmodel=large -mgeneral-regs-only -DDESKTOP_MODE="$1" \
+            -c "$MATERIAL_DIR/桌面会话.c" -o "$SESSION/$3.o"
+        ld -nostdlib -static -T "$LINK_SCRIPT" -z max-page-size=0x1000 -e _start \
+            --unresolved-symbols=ignore-all --emit-relocs --defsym=BASE=$BASE \
+            -o "$SESSION/$3.elf" "$BUILD_OUT/crt0.o" "$SESSION/$3.o"
+        ./pack_aura.sh "$SESSION/$3.elf" "$SESSION/$2/$3.aua" \
+            "name=$4;display=$2;icon=0;version=2.0;heap_size=0x00400000"
+    }
+    build_launcher 0 Aura桌面2.0 session AuraSession
+    build_launcher 1 Aura桌面2.0 Aura桌面2.0 AURA2
+    build_launcher 2 Material桌面 Material桌面 MATERIAL
 fi
 echo "[aura2] 完成: $OUT_AUA"
