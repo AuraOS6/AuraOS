@@ -24,6 +24,8 @@ void nlr_jump_fail(void *value) {
 }
 
 // Freestanding 构建不会自动把 libc 调用替换成编译器内建函数。
+// MicroPython 解析 float("nan") 时只请求默认的空 payload。
+double nan(const char *tag) { (void)tag; return __builtin_nan(""); }
 double fabs(double x) { return __builtin_fabs(x); }
 double copysign(double x, double y) { return __builtin_copysign(x, y); }
 

@@ -29,8 +29,9 @@ gcc -include "$here/libm_compat.h" -Os -DNDEBUG -ffreestanding -fno-builtin -fno
     "$here/runtime.c" "$src"/py/*.c "$src/shared/runtime/gchelper_generic.c"
 
 # Aura 的加载器允许内核符号延迟绑定，不能让宿主机 libc 掩盖缺失的数学函数。
-nm -u python.o
-missing=$(nm -u python.o | awk '{print $NF}' | grep -Ev '^(aura_python_(output|read)|mem(chr|cmp|cpy|move|set)|str(cat|chr|cmp|cpy|cspn|len|ncmp|ncpy|rchr|str)|snprintf|printf|vsnprintf)$' || true)
+nm -u python.o | awk '{print $NF}' | sort -u > required.txt
+nm --defined-only -g ../{ulib,term_kernel_stub,Aura终端tty}.o | awk 'NF == 3 {print $3}' | sort -u > provided.txt
+missing=$(comm -23 required.txt provided.txt)
 if [ -n "$missing" ]; then
     echo "MicroPython 未提供的符号: $missing" >&2
     exit 1

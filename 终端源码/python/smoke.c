@@ -49,6 +49,7 @@ int main(void) {
     check("print('你好', 2 ** 70)", 0, "你好 1180591620717411303424");
     check("print(7 / 2, 1.25 + 0.5, 2.5 ** 2)", 0, "3.5 1.75 6.25");
     check("import math\nprint(math.sqrt(2.25), math.floor(-1.2), math.sin(0.0))", 0, "1.5 -2 0.0");
+    check("import math\nprint(math.isnan(float('nan')))", 0, "True");
     check(NULL, 0, "4.5\n");
     assert(strstr(output, ">>> ") && strstr(output, "... "));
     assert(strstr(output, "2.5\n") && strstr(output, "ZeroDivisionError"));
