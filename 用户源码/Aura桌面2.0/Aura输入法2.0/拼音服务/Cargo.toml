@@ -1,0 +1,8 @@
+[package]
+name = "aura-ime-service"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+name = "aura_ime_service"
+crate-type = ["staticlib"]

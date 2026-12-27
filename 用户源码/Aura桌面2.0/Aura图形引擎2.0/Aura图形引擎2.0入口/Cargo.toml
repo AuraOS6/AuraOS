@@ -13,3 +13,6 @@ crate-type = ["staticlib"]
 aura-desktop-2 = { path = "../../Aura桌面主程序2.0" }
 aura-graphics-engine-2 = { path = ".." }
 aura-runtime-2 = { path = "../../Aura运行时2.0" }
+
+[features]
+legacy-input = []

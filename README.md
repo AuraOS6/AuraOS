@@ -50,7 +50,7 @@ rustup toolchain install nightly --component rust-src
 make            # 用户态应用 → 终端 → Rust 桌面 → 内核 → ISO
 ```
 
-生成的镜像位于 `编译产物/AuraOS.iso`，中间编译产物也统一放在 `编译产物/`。根 `make` 产出的 ISO 是精简桌面集，包含文本终端、Rust 桌面及五个内置应用（任务管理器、设置、文件管理器、计算器、记事本）；`make clean` 会清理中间产物但保留最终 ISO。使用 VirtualBox 启动（需要已有名为 `AuraOS` 的虚拟机）：
+生成的镜像位于 `编译产物/AuraOS.iso`，中间编译产物也统一放在 `编译产物/`。根 `make` 产出的 ISO 是精简桌面集，包含文本终端、Rust 桌面及六个应用包（任务管理器、设置、文件管理器、计算器、记事本、输入法）；`make clean` 会清理中间产物但保留最终 ISO。使用 VirtualBox 启动（需要已有名为 `AuraOS` 的虚拟机）：
 
 **直接下载最新镜像：** [AuraOS.iso（约 67 MB）](https://github.com/AuraOS6/AuraOS/raw/refs/heads/main/%E7%BC%96%E8%AF%91%E4%BA%A7%E7%89%A9/AuraOS.iso)
 
@@ -96,7 +96,7 @@ AuraOS 仍处于早期开发阶段，接口与行为会持续演进。当前版�
 - **AHCI 只读**：块设备层的 AHCI 后端目前只登记了读路径，暂不支持经 AHCI 写盘；NVMe 与 virtio-blk 支持读写。
 - **VFS 持久化仅支持显式回写**：普通 VFS 写入只修改内存 inode；只有通过 `sys_mount_fat` 投影的普通文件，在调用 `fsync` 时才会把当前内容写回 FAT。其他 VFS inode 的 `fsync` 返回 `EOPNOTSUPP`，`close` 也不保证落盘。
 - **自动化测试覆盖有限**：目前只有调度器的阻塞/唤醒与定时睡眠两个用户态探针接入 `make test`，尚无自动化的文件系统、网络和虚拟机启动测试。
-- **默认镜像**：包含终端、Rust 桌面，以及可直接打开的 Aura 任务管理器、设置、文件管理器、计算器和记事本；debin、软件包服务等开发与服务工具仍可按需单独构建。
+- **默认镜像**：包含终端、Rust 桌面，以及可直接打开的 Aura 任务管理器、设置、文件管理器、计算器、记事本和输入法；debin、软件包服务等开发与服务工具仍可按需单独构建。
 
 ## 参与贡献
 

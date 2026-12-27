@@ -905,6 +905,26 @@ fn 送事件(
     }
 }
 
+// 原来的逐字直送只用于英文和未被输入法消费的键。可用 --features legacy-input 回退。
+fn 输入字符(桌面: &mut 桌面, 宿主: &mut dyn 宿主接口, 窗口: &mut 窗口层类型, 屏: 尺寸, c: u8) {
+    use aura_desktop_2::桌面::拼音::结果;
+    let 原区 = 桌面.拼音.区域(屏);
+    let 组字中 = !桌面.拼音.编码().is_empty();
+    let 处理 = if cfg!(feature = "legacy-input") { 结果::直通 } else { 桌面.拼音.输入(c) };
+    if 组字中 || 处理 != 结果::直通 {
+        桌面.标窗口内容脏(原区);
+        桌面.标窗口内容脏(桌面.拼音.区域(屏));
+    }
+    let mut 送 = |码| 送事件(桌面, 宿主, 窗口, 屏, &事件::键盘 {
+        码, 按下: true, 修饰: 修饰键::无, 重复: false,
+    });
+    match 处理 {
+        结果::直通 => 送(c as u32),
+        结果::刷新 => (),
+        结果::上屏(词) => { for 字 in 词.chars() { 送(字 as u32); } }
+    }
+}
+
 #[no_mangle]
 pub extern "C" fn main(_argc: i32, _argv: *const *const u8) -> i32 {
     // 启动时应用上次保存的显示配置（分辨率 + 界面缩放）。
@@ -935,6 +955,8 @@ pub extern "C" fn main(_argc: i32, _argv: *const *const u8) -> i32 {
     // 左键双击配对（位置 + 毫秒），桌面图标与窗口客户区共用同一份判定。
     let mut 上次按下: Option<(点, u32)> = None;
     let mut 已通知 = false;
+    let mut 候选按下 = false;
+    let mut 输入焦点 = (窗口.焦点(), 桌面.捕获键盘());
     let mut 上次屏 = 尺寸::新(运行时::屏宽(), 运行时::屏高());
 
     loop {
@@ -972,19 +994,15 @@ pub extern "C" fn main(_argc: i32, _argv: *const *const u8) -> i32 {
             送事件(&mut 桌面, &mut 宿主, &mut 窗口, 屏, &事件::移动(位置逻辑));
             最近移动 = 运行时::微秒();
         }
+        let 焦点 = (窗口.焦点(), 桌面.捕获键盘());
+        if 焦点 != 输入焦点 {
+            输入焦点 = 焦点;
+            if !桌面.拼音.编码().is_empty() {
+                输入字符(&mut 桌面, &mut 宿主, &mut 窗口, 屏, 27);
+            }
+        }
         if let Some(c) = 结果.字符 {
-            送事件(
-                &mut 桌面,
-                &mut 宿主,
-                &mut 窗口,
-                屏,
-                &事件::键盘 {
-                    码: c as u32,
-                    按下: true,
-                    修饰: 修饰键::无,
-                    重复: false,
-                },
-            );
+            输入字符(&mut 桌面, &mut 宿主, &mut 窗口, 屏, c);
         }
 
         if 结果.滚轮 != 0 {
@@ -1013,7 +1031,21 @@ pub extern "C" fn main(_argc: i32, _argv: *const *const u8) -> i32 {
 
         // ---- 鼠标按键（帧边界 + 去抖，判定在 运行时::输入 内）----
         for (位, 语义) in [(1u8, 按键::左), (2, 按键::右), (4, 按键::中)] {
+            if 位 == 1 && 候选按下 && 结果.抬起位 & 位 != 0 {
+                候选按下 = false;
+                continue;
+            }
             if 结果.按下位 & 位 != 0 {
+                if 位 == 1 {
+                    if let Some(c) = 桌面.拼音.点击(屏, 位置逻辑) {
+                        候选按下 = 结果.抬起位 & 位 == 0;
+                        if c != 0 { 输入字符(&mut 桌面, &mut 宿主, &mut 窗口, 屏, c); }
+                        continue;
+                    }
+                }
+                if !桌面.拼音.编码().is_empty() {
+                    输入字符(&mut 桌面, &mut 宿主, &mut 窗口, 屏, 27);
+                }
                 let 现在 = (运行时::微秒() / 1000) as u32;
                 let 双击 = matches!(
                     上次按下,
