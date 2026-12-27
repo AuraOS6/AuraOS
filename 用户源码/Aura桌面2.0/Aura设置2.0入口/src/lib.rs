@@ -467,9 +467,9 @@ impl 宿主 for 设置宿主 {
         运行时::写文件(配置路径(), 内容.as_bytes())
     }
 
-    fn 应用主题(&mut self, 深色: bool) {
+    fn 应用主题(&mut self, 主题号: u8) {
         // 桌面 2.0 的主题通道与旧 dt 桌面共用 `desktop_set_theme`。
-        unsafe { desktop_set_theme(if 深色 { 1 } else { 0 }) };
+        unsafe { desktop_set_theme(if 主题号 == 0 { 0 } else { 1 }) };
     }
 
     fn 系统信息(&self) -> 系统信息 {
@@ -529,10 +529,10 @@ impl 应用接口 for 壳 {
         let 动 = self.应.事件(&mut self.宿, 输入);
         match 动 {
             动作::无 => {}
-            动作::主题(深) => {
-                self.宿.应用主题(深);
+            动作::主题(号) => {
+                self.宿.应用主题(号);
                 // 2.0 桌面不读旧 dt 主题通道，必须同时写内核全局设置。
-                运行时::设键(运行时::键主题, 深 as u32);
+                运行时::设键(运行时::键主题, 号 as u32);
             }
             动作::选择壁纸 => self.壁纸框.打开(),
             动作::关机 => 运行时::关机(),

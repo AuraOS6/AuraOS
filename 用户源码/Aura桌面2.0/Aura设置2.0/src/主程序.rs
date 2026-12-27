@@ -43,8 +43,8 @@ pub const 默认高: u32 = 568;
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum 动作 {
     无,
-    /// 主题切换（`true` = 深色）。
-    主题(bool),
+    /// 主题切换：0=浅色，1=深色，2=液态玻璃。
+    主题(u8),
     /// 打开壁纸选择器。
     选择壁纸,
     关机,
@@ -81,7 +81,7 @@ pub struct 状态 {
     悬停: Option<u8>,
     宽: u32,
     高: u32,
-    深色: bool,
+    主题号: u8,
     脏: bool,
 }
 
@@ -101,7 +101,7 @@ impl 状态 {
             悬停: None,
             宽: 默认宽,
             高: 默认高,
-            深色: false,
+            主题号: 2,
             脏: true,
         }
     }
@@ -192,9 +192,9 @@ impl 设置 {
         }
         let 源 = 原文.取();
         if let Some(v) = 取键(源, "theme") {
-            let 深 = 取数(v) != 0;
-            self.状态.深色 = 深;
-            self.状态.设(外观页, 0, 深 as u8);
+            let 号 = 取数(v).min(2) as u8;
+            self.状态.主题号 = 号;
+            self.状态.设(外观页, 0, 号);
         }
         if let Some(v) = 取键(源, "volume") {
             self.状态.设(声音页, 0, 取数(v).min(100) as u8);
@@ -234,7 +234,7 @@ impl 设置 {
         let mut 出: 文本<512> = 文本::空();
         出.追加_str("{\n");
         出.追加_str("  \"theme\": ");
-        写数(&mut 出, self.状态.深色 as u64);
+        写数(&mut 出, self.状态.主题号 as u64);
         出.追加_str(",\n  \"volume\": ");
         写数(&mut 出, self.状态.取(声音页, 0) as u64);
         出.追加_str(",\n  \"brightness\": ");
@@ -620,9 +620,9 @@ impl 设置 {
                 self.保存(宿主);
                 // 外观页第 0 行 = 主题：立即通知宿主生效。
                 if 页 == 外观页 && 行 == 0 {
-                    let 深 = 新 != 0;
-                    self.状态.深色 = 深;
-                    return 动作::主题(深);
+                    let 号 = 新 as u8;
+                    self.状态.主题号 = 号;
+                    return 动作::主题(号);
                 }
                 动作::无
             }

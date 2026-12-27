@@ -45,8 +45,8 @@ pub trait 宿主 {
     /// 写设置文件。返回 `false` = 写入失败（磁盘只读/未挂载）。
     fn 写配置(&mut self, 内容: &str) -> bool;
 
-    /// 主题真实生效（第 1 代 `desktop_set_theme`）。
-    fn 应用主题(&mut self, 深色: bool);
+    /// 主题真实生效：0=浅色，1=深色，2=液态玻璃。
+    fn 应用主题(&mut self, 主题号: u8);
 
     /// 系统信息（第 1 代 `g_boot_info`）。
     fn 系统信息(&self) -> 系统信息;

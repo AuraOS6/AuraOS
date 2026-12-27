@@ -45,104 +45,151 @@ impl 运行窗口项 {
 // 主题
 // ============================================================================
 
-/// 深色 / 浅色。色值照搬第 1 代 `th_*` 系列。
+/// 浅色 / 深色 / 液态玻璃。色值照搬第 1 代 `th_*` 系列。
+/// 浅色、深色为实色界面；液态玻璃沿用深色观感并启用液态玻璃面板材质。
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum 主题 {
-    深色,
     浅色,
+    深色,
+    液态玻璃,
 }
 
 impl 主题 {
+    /// 持久化到 settings.json 的数字：0=浅色，1=深色，2=液态玻璃。
+    pub const fn 号(self) -> u32 {
+        match self {
+            self::主题::浅色 => 0,
+            self::主题::深色 => 1,
+            self::主题::液态玻璃 => 2,
+        }
+    }
+
+    /// 外观主题子页的行下标：0=浅色，1=深色，2=液态玻璃。
+    pub const fn 匹配下标(下标: usize) -> Self {
+        match 下标 {
+            0 => self::主题::浅色,
+            1 => self::主题::深色,
+            _ => self::主题::液态玻璃,
+        }
+    }
+
+    pub const fn 从号(号: u32) -> Self {
+        match 号 {
+            0 => self::主题::浅色,
+            1 => self::主题::深色,
+            _ => self::主题::液态玻璃,
+        }
+    }
+
+    /// 是否启用液态玻璃材质。
+    pub const fn 是液态玻璃(self) -> bool {
+        matches!(self, self::主题::液态玻璃)
+    }
+
+    /// 是否采用深色配色（深色与液态玻璃共用同一套深色底）。
+    pub const fn 是深色(self) -> bool {
+        matches!(self, self::主题::深色 | self::主题::液态玻璃)
+    }
+
+    pub const fn 名称(self) -> &'static str {
+        match self {
+            self::主题::浅色 => "浅色",
+            self::主题::深色 => "深色",
+            self::主题::液态玻璃 => "液态玻璃",
+        }
+    }
+
     pub const fn 切换(self) -> Self {
         match self {
-            主题::深色 => 主题::浅色,
-            主题::浅色 => 主题::深色,
+            self::主题::浅色 => self::主题::深色,
+            self::主题::深色 => self::主题::液态玻璃,
+            self::主题::液态玻璃 => self::主题::浅色,
         }
     }
 
     /// 桌面底色：第 1 代用户指定的深红（旧壁纸平均色 0xFF7E1438）。
     pub const fn 桌面底(self) -> 颜色 {
         match self {
-            主题::深色 => 颜色::从ARGB(0xFF6E1230),
-            主题::浅色 => 颜色::从ARGB(0xFFE8DDE2),
+            self::主题::浅色 => 颜色::从ARGB(0xFFE8DDE2),
+            _ => 颜色::从ARGB(0xFF6E1230),
         }
     }
 
     pub const fn 任务栏(self) -> 颜色 {
         match self {
-            主题::深色 => 颜色::从ARGB(0xFF1F1F1F),
-            主题::浅色 => 颜色::从ARGB(0xFFF0F0F0),
+            self::主题::浅色 => 颜色::从ARGB(0xFFF0F0F0),
+            _ => 颜色::从ARGB(0xFF1F1F1F),
         }
     }
 
     pub const fn 文字(self) -> 颜色 {
         match self {
-            主题::深色 => 颜色::从ARGB(0xFFFFFFFF),
-            主题::浅色 => 颜色::从ARGB(0xFF1F1F1F),
+            self::主题::浅色 => 颜色::从ARGB(0xFF1F1F1F),
+            _ => 颜色::从ARGB(0xFFFFFFFF),
         }
     }
 
     pub const fn 次要文字(self) -> 颜色 {
         match self {
-            主题::深色 => 颜色::从ARGB(0xFFB0B0B0),
-            主题::浅色 => 颜色::从ARGB(0xFF707070),
+            self::主题::浅色 => 颜色::从ARGB(0xFF707070),
+            _ => 颜色::从ARGB(0xFFB0B0B0),
         }
     }
 
     pub const fn 按钮(self) -> 颜色 {
         match self {
-            主题::深色 => 颜色::从ARGB(0xFF3A3A3A),
-            主题::浅色 => 颜色::从ARGB(0xFFE0E0E0),
+            self::主题::浅色 => 颜色::从ARGB(0xFFE0E0E0),
+            _ => 颜色::从ARGB(0xFF3A3A3A),
         }
     }
 
     pub const fn 线(self) -> 颜色 {
         match self {
-            主题::深色 => 颜色::从ARGB(0xFF404040),
-            主题::浅色 => 颜色::从ARGB(0xFFC8C8C8),
+            self::主题::浅色 => 颜色::从ARGB(0xFFC8C8C8),
+            _ => 颜色::从ARGB(0xFF404040),
         }
     }
 
     pub const fn 菜单底(self) -> 颜色 {
         match self {
-            主题::深色 => 颜色::从ARGB(0xFF282828),
-            主题::浅色 => 颜色::从ARGB(0xFFF5F5F5),
+            self::主题::浅色 => 颜色::从ARGB(0xFFF5F5F5),
+            _ => 颜色::从ARGB(0xFF282828),
         }
     }
 
     pub const fn 悬停(self) -> 颜色 {
         match self {
-            主题::深色 => 颜色::从ARGB(0xFF3D3D3D),
-            主题::浅色 => 颜色::从ARGB(0xFFDCDCDC),
+            self::主题::浅色 => 颜色::从ARGB(0xFFDCDCDC),
+            _ => 颜色::从ARGB(0xFF3D3D3D),
         }
     }
 
     pub const fn 磁贴(self) -> 颜色 {
         match self {
-            主题::深色 => 颜色::从ARGB(0xFF282828),
-            主题::浅色 => 颜色::从ARGB(0xFFEAEAEA),
+            self::主题::浅色 => 颜色::从ARGB(0xFFEAEAEA),
+            _ => 颜色::从ARGB(0xFF282828),
         }
     }
 
     pub const fn 磁贴边(self) -> 颜色 {
         match self {
-            主题::深色 => 颜色::从ARGB(0xFF333333),
-            主题::浅色 => 颜色::从ARGB(0xFFD5D5D5),
+            self::主题::浅色 => 颜色::从ARGB(0xFFD5D5D5),
+            _ => 颜色::从ARGB(0xFF333333),
         }
     }
 
     /// 图标文字：深色底白字，浅色底黑字。
     pub const fn 图标文字(self) -> 颜色 {
         match self {
-            主题::深色 => 颜色::从ARGB(0xFFFFFFFF),
-            主题::浅色 => 颜色::从ARGB(0xFF1F1F1F),
+            self::主题::浅色 => 颜色::从ARGB(0xFF1F1F1F),
+            _ => 颜色::从ARGB(0xFFFFFFFF),
         }
     }
 }
 
 impl Default for 主题 {
     fn default() -> Self {
-        主题::深色
+        主题::液态玻璃
     }
 }
 
@@ -316,7 +363,7 @@ impl 桌面状态 {
     pub const fn 新建(屏幕: 尺寸) -> Self {
         Self {
             屏幕,
-            主题: 主题::深色,
+            主题: 主题::液态玻璃,
             图标: [桌面项::空(); 桌面项最多],
             图标数: 0,
             图标尺寸: 布局::图标尺寸中,

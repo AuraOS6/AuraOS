@@ -537,8 +537,8 @@ impl 宿主接口 for 内核宿主 {
         运行时::设键(运行时::键静音, 静音 as u32);
     }
 
-    fn 设置主题(&mut self, 深色: bool) {
-        运行时::设键(运行时::键主题, if 深色 { 1 } else { 0 });
+    fn 设置主题(&mut self, 主题号: u32) {
+        运行时::设键(运行时::键主题, 主题号);
     }
 
     fn 设置亮度(&mut self, 亮度: u8) {
@@ -668,11 +668,11 @@ impl 宿主接口 for 内核宿主 {
         运行时::写文件(&路径[..长], 路径文本.as_bytes())
     }
 
-    fn 保存设置(&mut self, 深色: bool, 音量: u8, 静音: bool, 亮度: u8) -> bool {
+    fn 保存设置(&mut self, 主题号: u32, 音量: u8, 静音: bool, 亮度: u8) -> bool {
         use aura_graphics_engine_2::文本;
         let mut 出: 文本<512> = 文本::空();
         出.追加_str("{\n  \"theme\": ");
-        追加数值(&mut 出, if 深色 { 1 } else { 0 });
+        追加数值(&mut 出, 主题号);
         出.追加_str(",\n  \"volume\": ");
         追加数值(&mut 出, 音量 as u32);
         出.追加_str(",\n  \"brightness\": ");

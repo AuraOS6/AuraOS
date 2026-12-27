@@ -11,12 +11,26 @@ use aura_graphics_engine_2::图形样式::颜色;
 /// 玻璃外侧投影/辉光的外扩范围（像素）。局部分损需按它把整块面板纳入重绘。
 pub const 液态玻璃外扩: i32 = 16;
 
-/// 像素暂存上限：覆盖开始菜单 560×560、默认内置窗口 1000×680 与常见缩放尺寸。
-const 液态玻璃像素上限: usize = 1_200_000;
+/// 柔焦半径（当前 2~3px 清澈透射）与滑动窗口采样数。
+const 模糊半径: i32 = 3;
+const 采样数: i32 = 模糊半径 * 2 + 1;
+/// 流式模糊的行环大小：输出第 y 行时需保留模糊行 y-7..y+7 共 15 行，
+/// 再给横向模糊预取留出余量，16 行环足够且不会覆盖仍在使用的行。
+const 行环: usize = 16;
+/// 单行最大宽度：覆盖当前最高分辨率 2560 并留足余量。
+const 单行上限: usize = 4096;
 #[allow(unsafe_code)]
-static mut 液态原像素: [u32; 液态玻璃像素上限] = [0; 液态玻璃像素上限];
+static mut 横环: [u32; 单行上限 * 行环] = [0; 单行上限 * 行环];
 #[allow(unsafe_code)]
-static mut 液态横糊: [u32; 液态玻璃像素上限] = [0; 液态玻璃像素上限];
+static mut 糊环: [u32; 单行上限 * 行环] = [0; 单行上限 * 行环];
+#[allow(unsafe_code)]
+static mut 横标: [i32; 行环] = [-1; 行环];
+#[allow(unsafe_code)]
+static mut 糊标: [i32; 行环] = [-1; 行环];
+#[allow(unsafe_code)]
+static mut 列和: [[i32; 单行上限]; 3] = [[0; 单行上限]; 3];
+#[allow(unsafe_code)]
+static mut 下一糊行: usize = 0;
 
 #[allow(unsafe_code)]
 fn 液态整数根(v: u64) -> i64 {
@@ -148,6 +162,131 @@ fn 液态回退<C: 画布 + ?Sized>(目标: &mut C, 盒: 矩形, 圆角: u32, �
     目标.毛玻璃(盒, 圆角.min(u16::MAX as u32) as u16, 20, 色调);
 }
 
+/// 读取盒内第 `r` 行原始像素并做横向 7 点盒式模糊，写入横环缓存。
+/// 流式顺序保证：只在原始行尚未被本帧玻璃覆盖时读取它。
+#[allow(unsafe_code)]
+unsafe fn 取横糊行<C: 画布 + ?Sized>(
+    目标: &C,
+    盒x: i32,
+    盒y: i32,
+    w: usize,
+    r: usize,
+) -> Option<usize> {
+    let 槽 = r % 行环;
+    let 标 = core::ptr::addr_of_mut!(横标) as *mut i32;
+    if *标.add(槽) == r as i32 {
+        return Some(槽);
+    }
+    let 基 = 槽 * 单行上限;
+    let 环 = core::ptr::addr_of_mut!(横环) as *mut u32;
+    let wm = w as i32 - 1;
+    let 读 = |x: usize| -> Option<u32> {
+        目标
+            .读像素(盒x + x as i32, 盒y + r as i32)
+            .map(|c| c.到ARGB() & 0x00FF_FFFF)
+    };
+    let mut sr = 0i32;
+    let mut sg = 0i32;
+    let mut sb = 0i32;
+    let mut k = -模糊半径;
+    while k <= 模糊半径 {
+        let sx = k.clamp(0, wm) as usize;
+        let v = 读(sx)?;
+        sr += ((v >> 16) & 0xFF) as i32;
+        sg += ((v >> 8) & 0xFF) as i32;
+        sb += (v & 0xFF) as i32;
+        k += 1;
+    }
+    let mut x = 0usize;
+    while x < w {
+        if x > 0 {
+            let 出 = (x as i32 - 1 - 模糊半径).clamp(0, wm) as usize;
+            let 入 = (x as i32 + 模糊半径).clamp(0, wm) as usize;
+            let vo = 读(出)?;
+            let vi = 读(入)?;
+            sr += ((vi >> 16) & 0xFF) as i32 - ((vo >> 16) & 0xFF) as i32;
+            sg += ((vi >> 8) & 0xFF) as i32 - ((vo >> 8) & 0xFF) as i32;
+            sb += (vi & 0xFF) as i32 - (vo & 0xFF) as i32;
+        }
+        *环.add(基 + x) = 0xFF00_0000
+            | (((sr / 采样数) as u32) << 16)
+            | (((sg / 采样数) as u32) << 8)
+            | ((sb / 采样数) as u32);
+        x += 1;
+    }
+    *标.add(槽) = r as i32;
+    Some(槽)
+}
+
+/// 顺序生成盒内 0..=目标行 的纵向模糊结果行，写入糊环缓存。
+/// 使用按列维护的滑动和，整盒 O(w*h)，内存只占固定行环（与窗口面积无关）。
+#[allow(unsafe_code)]
+unsafe fn 确保糊到<C: 画布 + ?Sized>(
+    目标: &C,
+    盒x: i32,
+    盒y: i32,
+    w: usize,
+    h: usize,
+    目标行: usize,
+) -> Option<()> {
+    let hm = h as i32 - 1;
+    let 横基 = core::ptr::addr_of_mut!(横环) as *const u32;
+    let 糊基 = core::ptr::addr_of_mut!(糊环) as *mut u32;
+    let 糊标基 = core::ptr::addr_of_mut!(糊标) as *mut i32;
+    let 列和基 = core::ptr::addr_of_mut!(列和) as *mut i32;
+    let 下一 = core::ptr::addr_of_mut!(下一糊行);
+    while *下一 <= 目标行 && *下一 < h {
+        let r = *下一;
+        if r == 0 {
+            let mut k = -模糊半径;
+            while k <= 模糊半径 {
+                let sy = k.clamp(0, hm) as usize;
+                let 横槽 = 取横糊行(目标, 盒x, 盒y, w, sy)?;
+                let 源 = 横基.add(横槽 * 单行上限);
+                let mut x = 0usize;
+                while x < w {
+                    let v = *源.add(x);
+                    *列和基.add(x) += ((v >> 16) & 0xFF) as i32;
+                    *列和基.add(单行上限 + x) += ((v >> 8) & 0xFF) as i32;
+                    *列和基.add(单行上限 * 2 + x) += (v & 0xFF) as i32;
+                    x += 1;
+                }
+                k += 1;
+            }
+        } else {
+            let 出行 = (r as i32 - 4).clamp(0, hm) as usize;
+            let 入行 = (r as i32 + 3).clamp(0, hm) as usize;
+            let 出槽 = 取横糊行(目标, 盒x, 盒y, w, 出行)?;
+            let 入槽 = 取横糊行(目标, 盒x, 盒y, w, 入行)?;
+            let 出源 = 横基.add(出槽 * 单行上限);
+            let 入源 = 横基.add(入槽 * 单行上限);
+            let mut x = 0usize;
+            while x < w {
+                let vo = *出源.add(x);
+                let vi = *入源.add(x);
+                *列和基.add(x) += ((vi >> 16) & 0xFF) as i32 - ((vo >> 16) & 0xFF) as i32;
+                *列和基.add(单行上限 + x) +=
+                    ((vi >> 8) & 0xFF) as i32 - ((vo >> 8) & 0xFF) as i32;
+                *列和基.add(单行上限 * 2 + x) += (vi & 0xFF) as i32 - (vo & 0xFF) as i32;
+                x += 1;
+            }
+        }
+        let 槽 = r % 行环;
+        let 目标行基 = 糊基.add(槽 * 单行上限);
+        let mut x = 0usize;
+        while x < w {
+            let rr = (*列和基.add(x) / 采样数) as u32;
+            let gg = (*列和基.add(单行上限 + x) / 采样数) as u32;
+            let bb = (*列和基.add(单行上限 * 2 + x) / 采样数) as u32;
+            *目标行基.add(x) = 0xFF00_0000 | (rr << 16) | (gg << 8) | bb;
+            x += 1;
+        }
+        *糊标基.add(槽) = r as i32;
+        *下一 = r + 1;
+    }
+    Some(())
+}
+
 /// 在 `盒` 内绘制一块公共参数的液态玻璃面板。`圆角` 为像素半径，`深色`
 /// 为当前主题。调用方负责保证 `盒` 与 `盒` 外扩 [`液态玻璃外扩`] 像素的
 /// 底图是本帧重新铺好的（没有上一帧玻璃残留）。
@@ -158,16 +297,13 @@ pub fn 画液态玻璃<C: 画布 + ?Sized>(目标: &mut C, 盒: 矩形, 圆角: 
     }
     let w = 盒.宽 as i32;
     let h = 盒.高 as i32;
-    if w <= 0 || h <= 0 || (w as usize) * (h as usize) > 液态玻璃像素上限 {
+    if w <= 0 || h <= 0 || w as usize > 单行上限 {
         液态回退(目标, 盒, 圆角, 深色);
         return;
     }
     let r = (圆角 as i32).min(w / 2).min(h / 2);
     let ww = w as usize;
     let hh = h as usize;
-    /* 清澈透射为主：约 2~3px 柔焦，不把壁纸纹理和星点糊成一片灰雾。 */
-    const 模糊半径: i32 = 3;
-    let 采样数 = (模糊半径 * 2 + 1) as i32;
     let 玻璃外 = 矩形::新(
         盒.x - 液态玻璃外扩,
         盒.y - 液态玻璃外扩,
@@ -180,96 +316,26 @@ pub fn 画液态玻璃<C: 画布 + ?Sized>(目标: &mut C, 盒: 矩形, 圆角: 
         None => return,
     };
 
-    // 1. 暂存面板下的原始像素，并做两次可分离盒式模糊（滑动窗口 O(N)）。
-    //    横向结果放「横糊」，纵向结果写回「原像素」作为最终模糊底图。
+    // 1. 流式可分离盒式模糊：按输出行顺序生成模糊行写入固定行环，
+    //    不再按整块窗口面积分配静态缓冲；窗口最大化到任意分辨率都不再走回退。
     unsafe {
-        let 原 = core::ptr::addr_of_mut!(液态原像素) as *mut u32;
-        let 横 = core::ptr::addr_of_mut!(液态横糊) as *mut u32;
-        let mut y = 0usize;
-        while y < hh {
-            let mut x = 0usize;
-            while x < ww {
-                match 目标.读像素(盒.x + x as i32, 盒.y + y as i32) {
-                    Some(c) => *原.add(y * ww + x) = c.到ARGB() & 0x00FF_FFFF,
-                    None => {
-                        液态回退(目标, 盒, 圆角, 深色);
-                        return;
-                    }
-                }
-                x += 1;
-            }
-            y += 1;
+        let 横标基 = core::ptr::addr_of_mut!(横标) as *mut i32;
+        let 糊标基 = core::ptr::addr_of_mut!(糊标) as *mut i32;
+        let 列和基 = core::ptr::addr_of_mut!(列和) as *mut i32;
+        let mut i = 0usize;
+        while i < 行环 {
+            *横标基.add(i) = -1;
+            *糊标基.add(i) = -1;
+            i += 1;
         }
-        /* ---- 横向滑动平均：每个输出像素只做一次减法/加法，不再采样 7 次 ---- */
-        let mut y = 0usize;
-        while y < hh {
-            let 行 = y * ww;
-            let mut sr = 0i32;
-            let mut sg = 0i32;
-            let mut sb = 0i32;
-            let mut k = -模糊半径;
-            while k <= 模糊半径 {
-                let sx = k.clamp(0, w - 1) as usize;
-                let v = *原.add(行 + sx);
-                sr += ((v >> 16) & 0xFF) as i32;
-                sg += ((v >> 8) & 0xFF) as i32;
-                sb += (v & 0xFF) as i32;
-                k += 1;
-            }
-            let mut x = 0usize;
-            while x < ww {
-                if x > 0 {
-                    let 出 = (x as i32 - 1 - 模糊半径).clamp(0, w - 1) as usize;
-                    let 入 = (x as i32 + 模糊半径).clamp(0, w - 1) as usize;
-                    let vo = *原.add(行 + 出);
-                    let vi = *原.add(行 + 入);
-                    sr += ((vi >> 16) & 0xFF) as i32 - ((vo >> 16) & 0xFF) as i32;
-                    sg += ((vi >> 8) & 0xFF) as i32 - ((vo >> 8) & 0xFF) as i32;
-                    sb += (vi & 0xFF) as i32 - (vo & 0xFF) as i32;
-                }
-                *横.add(行 + x) = 0xFF00_0000
-                    | (((sr / 采样数) as u32) << 16)
-                    | (((sg / 采样数) as u32) << 8)
-                    | ((sb / 采样数) as u32);
-                x += 1;
-            }
-            y += 1;
+        let mut j = 0usize;
+        while j < 单行上限 * 3 {
+            *列和基.add(j) = 0;
+            j += 1;
         }
-        /* ---- 纵向滑动平均：结果写回「原像素」，随后不再需要未模糊原图 ---- */
-        let mut x = 0usize;
-        while x < ww {
-            let mut sr = 0i32;
-            let mut sg = 0i32;
-            let mut sb = 0i32;
-            let mut k = -模糊半径;
-            while k <= 模糊半径 {
-                let sy = k.clamp(0, h - 1) as usize;
-                let v = *横.add(sy * ww + x);
-                sr += ((v >> 16) & 0xFF) as i32;
-                sg += ((v >> 8) & 0xFF) as i32;
-                sb += (v & 0xFF) as i32;
-                k += 1;
-            }
-            let mut y = 0usize;
-            while y < hh {
-                if y > 0 {
-                    let 出 = (y as i32 - 1 - 模糊半径).clamp(0, h - 1) as usize;
-                    let 入 = (y as i32 + 模糊半径).clamp(0, h - 1) as usize;
-                    let vo = *横.add(出 * ww + x);
-                    let vi = *横.add(入 * ww + x);
-                    sr += ((vi >> 16) & 0xFF) as i32 - ((vo >> 16) & 0xFF) as i32;
-                    sg += ((vi >> 8) & 0xFF) as i32 - ((vo >> 8) & 0xFF) as i32;
-                    sb += (vi & 0xFF) as i32 - (vo & 0xFF) as i32;
-                }
-                *原.add(y * ww + x) = 0xFF00_0000
-                    | (((sr / 采样数) as u32) << 16)
-                    | (((sg / 采样数) as u32) << 8)
-                    | ((sb / 采样数) as u32);
-                y += 1;
-            }
-            x += 1;
-        }
+        *core::ptr::addr_of_mut!(下一糊行) = 0;
     }
+    let 糊基 = core::ptr::addr_of_mut!(糊环) as *const u32;
 
     // 2. 逐像素合成。轮廓距离用 1/16 像素定点计算，弧线边界再做 8×8 颜色超采样。
     const 亚: i64 = 16;
@@ -287,6 +353,11 @@ pub fn 画液态玻璃<C: 画布 + ?Sized>(目标: &mut C, 盒: 矩形, 圆角: 
     let mut y = 范围.y;
     while y < 范围.y + 范围.高 as i32 {
         let ly = y - 盒.y;
+        let 需行 = (ly + 7).clamp(0, h - 1) as usize;
+        if unsafe { 确保糊到(目标, 盒.x, 盒.y, ww, hh, 需行) }.is_none() {
+            液态回退(目标, 盒, 圆角, 深色);
+            return;
+        }
         let y定 = ly as i64 * 亚 + 亚 / 2;
         let mut x = 范围.x;
         while x < 范围.x + 范围.宽 as i32 {
@@ -326,8 +397,7 @@ pub fn 画液态玻璃<C: 画布 + ?Sized>(目标: &mut C, 盒: 矩形, 圆角: 
                     采y = (spy / 亚).clamp(0, (h - 1) as i64) as i32;
                 }
                 let v = unsafe {
-                    *(core::ptr::addr_of!(液态原像素) as *const u32)
-                        .add(采y as usize * ww + 采x as usize)
+                    *糊基.add((采y as usize % 行环) * 单行上限 + 采x as usize)
                 };
                 let c = 液态调色(
                     ((v >> 16) & 0xFF) as i32,
@@ -358,8 +428,7 @@ pub fn 画液态玻璃<C: 画布 + ?Sized>(目标: &mut C, 盒: 矩形, 圆角: 
                 }
             } else {
                 // ---- 压在弧线轮廓上的边界像素：8×8 颜色超采样 ----
-                let ux = lx as usize;
-                /* 「原像素」现在是模糊底图；边界混色用的原始底色直接读当前帧
+                /* 「糊环」里是模糊底图；边界混色用的原始底色直接读当前帧
                    （此像素还没写入，仍是引擎刚铺好的真实背景）。 */
                 let 原色 = 目标.读像素(x, y).map(|c| c.到ARGB() & 0x00FF_FFFF).unwrap_or(0);
                 let (or, og, ob) = (
@@ -368,8 +437,8 @@ pub fn 画液态玻璃<C: 画布 + ?Sized>(目标: &mut C, 盒: 矩形, 圆角: 
                     (原色 & 0xFF) as i32,
                 );
                 let 深 = -外边;
-                let mut 采x = ux as i32;
-                let mut 采y = ly;
+                let mut 采x = lx.clamp(0, w - 1);
+                let mut 采y = ly.clamp(0, h - 1);
                 if root > 0 && 深 > 0 && 深 < 折射带 {
                     let 余 = 折射带 - 深;
                     let 偏 = 折射位移 * 余 * 余 / (折射带 * 折射带);
@@ -379,8 +448,7 @@ pub fn 画液态玻璃<C: 画布 + ?Sized>(目标: &mut C, 盒: 矩形, 圆角: 
                     采y = (spy / 亚).clamp(0, (h - 1) as i64) as i32;
                 }
                 let bv = unsafe {
-                    *(core::ptr::addr_of!(液态原像素) as *const u32)
-                        .add(采y as usize * ww + 采x as usize)
+                    *糊基.add((采y as usize % 行环) * 单行上限 + 采x as usize)
                 };
                 let br = ((bv >> 16) & 0xFF) as i32;
                 let bg = ((bv >> 8) & 0xFF) as i32;
