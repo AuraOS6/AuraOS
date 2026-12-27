@@ -24,20 +24,40 @@ fn 恐慌(_: &core::panic::PanicInfo) -> ! {
 }
 
 // 共享服务必须自包含（elf_relocate_shared 不绑内核符号）：core 生成的
-// memcpy/memcmp/memset/bcmp 由这里就地提供，不依赖外部 libc。
+// 内存函数由这里就地提供。copy_nonoverlapping、copy 和 write_bytes 在 release
+// 下会降为对这些同名函数的调用，形成自跳转。直接使用 x86_64 字符串指令。
+// SysV ABI 入口的方向标志为 0，反向重叠另行处理，始终不改变方向标志。
 #[no_mangle]
 pub unsafe extern "C" fn memcpy(目: *mut core::ffi::c_void, 源: *const core::ffi::c_void, 长: usize) -> *mut core::ffi::c_void {
-    core::ptr::copy_nonoverlapping(源 as *const u8, 目 as *mut u8, 长);
+    core::arch::asm!(
+        "rep movsb",
+        inout("rdi") 目 => _, inout("rsi") 源 => _, inout("rcx") 长 => _,
+        options(nostack, preserves_flags),
+    );
     目
 }
 #[no_mangle]
 pub unsafe extern "C" fn memmove(目: *mut core::ffi::c_void, 源: *const core::ffi::c_void, 长: usize) -> *mut core::ffi::c_void {
-    core::ptr::copy(源 as *const u8, 目 as *mut u8, 长);
+    let 距离 = (目 as usize).wrapping_sub(源 as usize);
+    if 距离 >= 长 {
+        return memcpy(目, 源, 长);
+    }
+    if 距离 != 0 {
+        // 目标在源区间内部且偏右，须从尾部拷贝。volatile 防止被折回 memmove。
+        for i in (0..长).rev() {
+            let 字节 = (源 as *const u8).add(i).read_volatile();
+            (目 as *mut u8).add(i).write_volatile(字节);
+        }
+    }
     目
 }
 #[no_mangle]
 pub unsafe extern "C" fn memset(目: *mut core::ffi::c_void, 值: i32, 长: usize) -> *mut core::ffi::c_void {
-    core::ptr::write_bytes(目 as *mut u8, 值 as u8, 长);
+    core::arch::asm!(
+        "rep stosb",
+        inout("rdi") 目 => _, in("al") 值 as u8, inout("rcx") 长 => _,
+        options(nostack, preserves_flags),
+    );
     目
 }
 #[no_mangle]
