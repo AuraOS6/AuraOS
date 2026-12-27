@@ -208,6 +208,11 @@ impl 窗口层 {
         self.用量
     }
 
+    /// 仅可见的最大化窗口触发底栏自动隐藏。
+    pub fn 有最大化(&self) -> bool {
+        self.项[..self.用量].iter().any(|窗| 窗.最大化 && !窗.最小化)
+    }
+
     /// 任务栏/任务管理器用的窗口摘要（不暴露内部数组）。
     pub fn 摘要(&self, 序: usize) -> Option<(u32, &str, bool, bool)> {
         if 序 >= self.用量 {
