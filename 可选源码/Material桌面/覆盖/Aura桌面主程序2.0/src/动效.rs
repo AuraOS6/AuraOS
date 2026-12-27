@@ -474,7 +474,10 @@ impl 桌面 {
         if !self.材质.尝试 {
             self.材质.尝试 = true;
             let s = self.状态.屏幕;
-            self.材质.纹理 = aura_runtime_2::动效纹理::新(s.宽, s.高);
+            // 在小屏打开的窗口也可能稍后切到最高档。纹理只申请一次，
+            // 坐标按屏幕绝对位置索引，必须同时容纳最大宽和最大高。
+            self.材质.纹理 = aura_runtime_2::动效纹理::新(s.宽.max(2560), s.高.max(1600))
+                .or_else(|| aura_runtime_2::动效纹理::新(s.宽, s.高));
         }
         self.材质.纹理.take()
     }

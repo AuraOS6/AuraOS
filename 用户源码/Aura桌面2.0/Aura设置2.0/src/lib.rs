@@ -40,3 +40,6 @@ pub mod 主程序;
 
 pub use 宿主::{系统信息, 宿主 as 宿主接口};
 pub use 主程序::{动作, 设置, 设置快照};
+
+#[path = "显示.rs"]
+pub mod 显示;

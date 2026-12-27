@@ -326,6 +326,11 @@ impl 桌面 {
                 n += 1;
             }
         }
+        self.整理图标();
+    }
+
+    fn 整理图标(&mut self) {
+        let s = &mut self.状态;
         for i in 0..s.图标数 {
             for k in 0..=桌面项最多 * 2 {
                 let r = s.格(i);

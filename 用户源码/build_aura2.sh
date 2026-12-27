@@ -29,7 +29,9 @@ OUT_AUA="$APP_OUT/Aura桌面2.0/Aura桌面2.0.aua"
 RUST_OUT="$BUILD_OUT/Rust"
 LINK_SCRIPT=link_user.ld
 WORKSPACE="$ROOT/Aura桌面2.0"
-HEAP_SIZE=0x04000000
+# 单桌面也需要同时容纳 40 MiB 媒体缓冲和物理、逻辑画布（各 2560×1600×4）。
+# 64 MiB 堆在加载壁纸后无法再创建缩放画布，切换到 125% 时会退回 100%。
+HEAP_SIZE=0x06000000
 MATERIAL_DIR="$REPO_ROOT/可选源码/Material桌面"
 MODE="${1:-}"
 if [ "$MODE" = --session-glass ]; then
@@ -86,10 +88,10 @@ fi
 mkdir -p "$(dirname "$OUT_AUA")"
 if [ "$MODE" = --material ]; then
     _style=material-3
-    _meta="name=MATERIAL;display=Material桌面;icon=0;color=0xFF4FC3F7;version=2.0;heap_size=$HEAP_SIZE"
+    _meta="name=MATERIAL;display=Material桌面;icon=0;color=0xFF4FC3F7;version=2.0;hidden=1;heap_size=$HEAP_SIZE"
 else
     _style=aura-glass
-    _meta="name=AURA2;display=Aura桌面2.0;icon=0;color=0xFF4FC3F7;version=2.0;heap_size=$HEAP_SIZE"
+    _meta="name=AURA2;display=Aura桌面2.0;icon=0;color=0xFF4FC3F7;version=2.0;hidden=1;heap_size=$HEAP_SIZE"
 fi
 # 两个工作区有同名的 Rust 静态库。由桌面自己提供标记，不能只检查包名。
 if ! LC_ALL=C grep -aFq "[desktop] $_style" "$OUT_ELF"; then
@@ -108,7 +110,7 @@ if [ "$MODE" = --material ]; then
             --unresolved-symbols=ignore-all --emit-relocs --defsym=BASE=$BASE \
             -o "$SESSION/$3.elf" "$BUILD_OUT/crt0.o" "$SESSION/$3.o"
         ./pack_aura.sh "$SESSION/$3.elf" "$SESSION/$2/$3.aua" \
-            "name=$4;display=$2;icon=0;version=2.0;heap_size=0x00400000"
+            "name=$4;display=$2;icon=0;version=2.0;hidden=1;heap_size=0x00400000"
     }
     build_launcher 0 Aura桌面2.0 session AuraSession
     build_launcher 1 Aura桌面2.0 start-glass AuraStart

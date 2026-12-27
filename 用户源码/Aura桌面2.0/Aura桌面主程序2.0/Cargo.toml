@@ -15,3 +15,4 @@ aura-runtime-2 = { path = "../Aura运行时2.0" }
 aura-calculator-2 = { path = "../Aura计算器2.0" }
 aura-notepad-2 = { path = "../Aura记事本2.0" }
 aura-file-picker-2 = { path = "../Aura文件选择器2.0" }
+aura-settings-2 = { path = "../Aura设置2.0" }

@@ -25,7 +25,7 @@ use aura_graphics_engine_2::图形结构::{尺寸, 点};
 use aura_graphics_engine_2::图形行为::{事件, 修饰键, 按键};
 
 use aura_runtime_2 as 运行时;
-use aura_runtime_2::输入;
+use aura_runtime_2::{输入, 屏幕画布};
 
 #[path = "窗口层.rs"]
 mod 窗口层;
@@ -115,7 +115,7 @@ fn 写Nul(缓冲: &mut [u8], 文本: &str) -> usize {
     长
 }
 
-fn 追加数值(出: &mut aura_graphics_engine_2::文本<512>, mut n: u32) {
+fn 追加数值<const N: usize>(出: &mut aura_graphics_engine_2::文本<N>, mut n: u32) {
     let mut 数 = [0u8; 10];
     let mut i = 0usize;
     if n == 0 {
@@ -139,6 +139,8 @@ fn 追加数值(出: &mut aura_graphics_engine_2::文本<512>, mut n: u32) {
         出.追加_str(s);
     }
 }
+
+include!("显示.rs");
 
 struct 内核宿主;
 
@@ -263,6 +265,111 @@ impl 宿主接口 for 内核宿主 {
 
     fn 设置亮度(&mut self, 亮度: u8) {
         运行时::设键(运行时::键亮度, 亮度 as u32);
+    }
+
+    fn 显示模式(&self) -> (u32, u32, u32) {
+        (运行时::物理屏宽(), 运行时::物理屏高(), 运行时::界面缩放())
+    }
+
+    fn 分辨率档数(&self) -> u32 {
+        运行时::分辨率档数()
+    }
+
+    fn 分辨率档(&self, i: u32) -> Option<(u32, u32)> {
+        运行时::分辨率档(i)
+    }
+
+    fn 缩放档数(&self) -> u32 {
+        运行时::缩放档数()
+    }
+
+    fn 缩放档(&self, i: u32) -> Option<u32> {
+        运行时::缩放档(i)
+    }
+
+    fn 设置分辨率(&mut self, 宽: u32, 高: u32) -> i32 {
+        let rc = 运行时::设分辨率(宽, 高);
+        if rc == 0 {
+            let (w, h) = 运行时::当前物理尺寸();
+            let _ = 运行时::设界面缩放(合适缩放(w, h, 运行时::界面缩放()));
+            let _ = 保存显示配置();
+        }
+        rc
+    }
+
+    fn 设置缩放(&mut self, 百分比: u32) -> i32 {
+        let rc = 运行时::设界面缩放(百分比);
+        if rc == 0 {
+            let _ = 保存显示配置();
+        }
+        rc
+    }
+
+
+    /// 桌面强调色独立存 `<家目录>/aura_color.cfg`（十进制 ARGB），
+    /// 与设置 2.0 外观页的 accent 键互不干扰。
+    fn 读强调色(&mut self) -> u32 {
+        let 路径 = unsafe { &mut *core::ptr::addr_of_mut!(壁纸配置缓冲) };
+        let mut 长 = 0usize;
+        let 家 = 运行时::家目录();
+        unsafe {
+            if !家.is_null() {
+                while 长 + 1 < 路径.len() && *家.add(长) != 0 {
+                    路径[长] = *家.add(长);
+                    长 += 1;
+                }
+            }
+            for b in b"/aura_color.cfg\0" {
+                if 长 < 路径.len() {
+                    路径[长] = *b;
+                    长 += 1;
+                }
+            }
+        }
+        let mut 缓冲 = [0u8; 24];
+        let 读 = 运行时::读文件(&路径[..长], &mut 缓冲);
+        if 读 == 0 {
+            return 0;
+        }
+        let mut 值: u32 = 0;
+        let mut 有 = false;
+        let 长读 = 读.min(缓冲.len());
+        let mut i = 0usize;
+        while i < 长读 {
+            let c = 缓冲[i];
+            if c.is_ascii_digit() {
+                值 = 值.wrapping_mul(10).wrapping_add((c - b'0') as u32);
+                有 = true;
+            } else if 有 {
+                break;
+            }
+            i += 1;
+        }
+        if 有 && 值 != 0 { 值 } else { 0 }
+    }
+
+    fn 保存强调色(&mut self, 值: u32) -> bool {
+        let 路径 = unsafe { &mut *core::ptr::addr_of_mut!(壁纸配置缓冲) };
+        let mut 长 = 0usize;
+        let 家 = 运行时::家目录();
+        unsafe {
+            if !家.is_null() {
+                while 长 + 1 < 路径.len() && *家.add(长) != 0 {
+                    路径[长] = *家.add(长);
+                    长 += 1;
+                }
+            }
+            for b in b"/aura_color.cfg\0" {
+                if 长 < 路径.len() {
+                    路径[长] = *b;
+                    长 += 1;
+                }
+            }
+        }
+        let mut 出: aura_graphics_engine_2::文本<24> = aura_graphics_engine_2::文本::空();
+        追加数值(&mut 出, 值);
+        出.追加_str("\n");
+        运行时::写文件(&路径[..长], 出.取().as_bytes())
     }
 
     fn 设置壁纸(&mut self, 路径文本: &str) -> bool {
@@ -525,10 +632,13 @@ fn 送事件(
 
 #[no_mangle]
 pub extern "C" fn main(_argc: i32, _argv: *const *const u8) -> i32 {
-    let mut 画布 = match 运行时::打开屏幕() {
+    let mut 物理画布 = match 打开显示() {
         Some(c) => c,
         None => return 1,
     };
+    let mut 逻辑画布: Option<屏幕画布> = None;
+    let mut 已同步代数 = 运行时::屏幕代数();
+    同步显示(&mut 逻辑画布, &mut 物理画布, &mut 已同步代数);
     let mut 宿主 = 内核宿主;
     let mut 桌面 = 桌面::新建(&mut 宿主);
     let mut 窗口 = 窗口层类型::新建();
@@ -545,8 +655,20 @@ pub extern "C" fn main(_argc: i32, _argv: *const *const u8) -> i32 {
     let mut 自上帧按键 = 0u8;
     let mut 有移动 = false;
 
+    let mut 上次屏 = 尺寸::新(运行时::屏宽(), 运行时::屏高());
+
     loop {
-        let 屏 = 尺寸::新(画布.宽(), 画布.高());
+        if !同步显示(&mut 逻辑画布, &mut 物理画布, &mut 已同步代数) {
+            运行时::泵调度(10);
+            continue;
+        }
+        let 屏 = 尺寸::新(运行时::屏宽(), 运行时::屏高());
+        if 屏 != 上次屏 {
+            上次屏 = 屏;
+            已首绘 = false;
+            上次按下 = None;
+            窗口.适配屏幕(屏);
+        }
         let 帧 = 帧钟.到点();
         // 有窗口时把应用任务泵起来。两种宿主模式都要照顾：
         //   · 桌面是调度任务 → sched_yield 有效；
@@ -559,10 +681,11 @@ pub extern "C" fn main(_argc: i32, _argv: *const *const u8) -> i32 {
             运行时::泵调度(2);
         }
         let 结果 = 输入.每圈(true);
+        let 位置逻辑 = 映射位置(结果.位置);
 
-        if 结果.移动 {
-            有移动 = true;
-            送事件(&mut 桌面, &mut 宿主, &mut 窗口, 屏, &事件::移动(结果.位置));
+        if 结果.移动 || !已首绘 {
+            有移动 |= 结果.移动;
+            送事件(&mut 桌面, &mut 宿主, &mut 窗口, 屏, &事件::移动(位置逻辑));
             最近移动 = 运行时::微秒();
         }
         if let Some(c) = 结果.字符 {
@@ -587,7 +710,7 @@ pub extern "C" fn main(_argc: i32, _argv: *const *const u8) -> i32 {
                 &mut 窗口,
                 屏,
                 &事件::滚轮 {
-                    位置: 结果.位置,
+                    位置: 位置逻辑,
                     增量: 结果.滚轮,
                     修饰: 修饰键::无,
                 },
@@ -602,14 +725,14 @@ pub extern "C" fn main(_argc: i32, _argv: *const *const u8) -> i32 {
                     && matches!(
                         上次按下,
                         Some((q, t)) if 现在.wrapping_sub(t) <= 500
-                            && (q.x - 结果.位置.x).abs() < 8
-                            && (q.y - 结果.位置.y).abs() < 8
+                            && (q.x - 位置逻辑.x).abs() < 8
+                            && (q.y - 位置逻辑.y).abs() < 8
                     );
                 if 位 == 1 {
                     上次按下 = if 双击 {
                         None
                     } else {
-                        Some((结果.位置, 现在))
+                        Some((位置逻辑, 现在))
                     };
                 }
                 送事件(
@@ -618,7 +741,7 @@ pub extern "C" fn main(_argc: i32, _argv: *const *const u8) -> i32 {
                     &mut 窗口,
                     屏,
                     &事件::按下 {
-                        位置: 结果.位置,
+                        位置: 位置逻辑,
                         键: 语义,
                         双击,
                         修饰: 修饰键::无,
@@ -632,7 +755,7 @@ pub extern "C" fn main(_argc: i32, _argv: *const *const u8) -> i32 {
                     &mut 窗口,
                     屏,
                     &事件::抬起 {
-                        位置: 结果.位置,
+                        位置: 位置逻辑,
                         键: 语义,
                         修饰: 修饰键::无,
                     },
@@ -642,12 +765,20 @@ pub extern "C" fn main(_argc: i32, _argv: *const *const u8) -> i32 {
 
         自上帧按键 |= 持键 | 结果.按下位 | 结果.抬起位;
         持键 = (持键 | 结果.按下位) & !结果.抬起位;
+        // Material 在非帧轮次也派发按下事件，旧画布此时可能已失效。
+        if 已同步代数 != 运行时::屏幕代数()
+            || 屏 != 尺寸::新(运行时::屏宽(), 运行时::屏高()) {
+            已首绘 = false;
+            上次按下 = None;
+            有移动 = false;
+            continue;
+        }
         if !帧 {
             // 非帧轮次只落光标（内部已就位直接返回）；内容仍按原帧钟画。
             if 已首绘 {
-                let _ = 桌面.光标增量(&mut 画布);
+                let _ = 桌面.光标增量(取画布(&mut 逻辑画布, &mut 物理画布));
                 // 光标也是后备缓冲的一层；移动后同样要等整帧完成再提交到 LFB。
-                画布.呈现();
+                呈现画面(&mut 逻辑画布, &mut 物理画布);
             }
             continue;
         }
@@ -655,7 +786,7 @@ pub extern "C" fn main(_argc: i32, _argv: *const *const u8) -> i32 {
         // ---- 一帧 ----
         let 曾按键 = 自上帧按键;
         自上帧按键 = 0;
-        桌面.材质帧(宿主.毫秒(), 结果.位置, 窗口.有最大化(), 有移动, 曾按键 != 0);
+        桌面.材质帧(宿主.毫秒(), 位置逻辑, 窗口.有最大化(), 有移动, 曾按键 != 0);
         有移动 = false;
         桌面.更新(&mut 宿主);
         窗口.清理已退出();
@@ -690,21 +821,21 @@ pub extern "C" fn main(_argc: i32, _argv: *const *const u8) -> i32 {
                 // 顺序必须是「桌面层 → 图标 → 窗口合成 → 光标盖章」。
                 // 桌面.绘制含 会把引擎脏区的包围盒设为即时层的 clip，
                 // 只有真正损伤的区域会被窗口层重放。
-                桌面.绘制含(&mut 画布, &mut |c| 窗口.合成(c));
+                桌面.绘制含(取画布(&mut 逻辑画布, &mut 物理画布), &mut |c| 窗口.合成(c));
             } else {
-                桌面.绘制(&mut 画布);
+                桌面.绘制(取画布(&mut 逻辑画布, &mut 物理画布));
             }
-            画布.呈现();
-        } else if !桌面.光标增量(&mut 画布) {
+            呈现画面(&mut 逻辑画布, &mut 物理画布);
+        } else if !桌面.光标增量(取画布(&mut 逻辑画布, &mut 物理画布)) {
             // 后端不支持备份光标时整帧重画一次，保证指针跟手。
             if 窗口.用量() > 0 {
-                桌面.绘制含(&mut 画布, &mut |c| 窗口.合成(c));
+                桌面.绘制含(取画布(&mut 逻辑画布, &mut 物理画布), &mut |c| 窗口.合成(c));
             } else {
-                桌面.绘制(&mut 画布);
+                桌面.绘制(取画布(&mut 逻辑画布, &mut 物理画布));
             }
-            画布.呈现();
+            呈现画面(&mut 逻辑画布, &mut 物理画布);
         } else {
-            画布.呈现();
+            呈现画面(&mut 逻辑画布, &mut 物理画布);
         }
         已首绘 = true;
     }
