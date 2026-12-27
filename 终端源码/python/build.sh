@@ -22,7 +22,7 @@ make MICROPYTHON_TOP=micropython-1.25.0
 src=micropython_embed
 # 仅解释器和数学库使用 x86-64 基线 SSE2，终端其余部分仍按原选项编译。
 math=micropython-1.25.0/lib/libm_dbl
-gcc -Os -DNDEBUG -ffreestanding -fno-builtin -fno-stack-protector -mno-red-zone \
+gcc -include "$here/libm_compat.h" -Os -DNDEBUG -ffreestanding -fno-builtin -fno-stack-protector -mno-red-zone \
     -m64 -fno-pic -fno-pie -fno-asynchronous-unwind-tables -msse2 -mfpmath=sse -mno-avx -fno-math-errno \
     -mcmodel=large -I. -I"$src" -I"$src/port" -r -nostdlib -o python.o \
     "$math"/{__cos,__expo2,__rem_pio2,__rem_pio2_large,__sin,__tan,acos,acosh,asin,asinh,atan,atan2,atanh,ceil,cos,cosh,exp,expm1,floor,fmod,frexp,ldexp,log,log10,log1p,modf,nearbyint,pow,rint,round,scalbn,sin,sinh,sqrt,tan,tanh,trunc}.c \
