@@ -81,6 +81,8 @@ impl 画布 for Canvas {
 }
 #[path = "mod.rs"]
 mod 拼音;
+#[path = "查询.rs"]
+mod 查询;
 fn main() {
     println!("<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 388 184' width='388' height='184' font-family='Microsoft YaHei, sans-serif'><rect width='388' height='92' fill='#fffbfe'/><rect y='92' width='388' height='92' fill='#141218'/>");
     for dy in [0, 92] {

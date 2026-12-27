@@ -105,6 +105,7 @@ declare -A AURA_RENAME=(
     ["视频播放器.aua"]="videoplayer.aua"
     ["设置.aua"]="settings.aua"
     ["图像解码服务.aua"]="svc_imgdecode.aua"
+    ["拼音服务.aua"]="svc_pinyin.aua"
     ["视频解码服务.aua"]="svc_viddecode.aua"
     ["Aura图形引擎2.0.aua"]="auragfx.aua"
 )
@@ -237,7 +238,14 @@ fi
 # 【系统服务】/run/aura服务/*.aua：图像/视频解码等用户态共享服务库。
 #   MINI_GUI / CONSOLE_ONLY 会清空 aura_files，故在两段之后、MODULE_LINES 之前
 #   统一追加（带去重，默认模式收集循环已包含时不重复）。
-for _svc in 图像解码服务 视频解码服务; do
+# 桌面与试打窗口加载时直接绑定查词接口，缺包时应在构建阶段给出提示。
+if [ "$CONSOLE_ONLY" != 1 ] && [ ! -f "$APP_RUN_ROOT/aura服务/拼音服务.aua" ] &&
+   { [ -f "$APP_RUN_ROOT/Aura桌面2.0/Aura桌面2.0.aua" ] || [ -f "$APP_RUN_ROOT/输入法/输入法.aua" ]; }; then
+    echo "缺少拼音服务，请先执行 make builtin-apps" >&2
+    exit 1
+fi
+for _svc in 图像解码服务 视频解码服务 拼音服务; do
+    if [ "$_svc" = 拼音服务 ] && [ "$CONSOLE_ONLY" = 1 ]; then continue; fi
     _f="$APP_RUN_ROOT/aura服务/$_svc.aua"
     [ -f "$_f" ] || continue
     _have=0

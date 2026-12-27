@@ -30,9 +30,21 @@ CARGO_PROFILE_RELEASE_LTO=false \
 CARGO_TARGET_DIR="$RUST_OUT" \
     "$CARGO" +nightly build -Z build-std=core \
     --target "$TARGET" --release \
-    -p aura-taskman-2-entry -p aura-settings-2-entry -p aura-files-2-entry -p aura-calculator-2-entry -p aura-notepad-2-entry -p aura-ime-2-entry
+    -p aura-taskman-2-entry -p aura-settings-2-entry -p aura-files-2-entry -p aura-calculator-2-entry -p aura-notepad-2-entry -p aura-ime-2-entry -p aura-ime-service
 
 cd "$ROOT"
+
+# 服务仅导出只读查词接口，无应用启动桩；与图形引擎使用相同的共享窗链接模型。
+SVC_ELF="$BUILD_OUT/拼音服务.elf"
+ld -nostdlib -static -T link_user.ld -z max-page-size=0x1000 --gc-sections -e aura_ime_lookup \
+    -q --emit-relocs --defsym=BASE=$BASE -o "$SVC_ELF" "$LIBDIR/libaura_ime_service.a"
+if readelf -rW "$SVC_ELF" | grep -qE 'R_X86_64_(GOTPCREL|GOTPCRELX|32S?)'; then
+    echo "[zm] 拼音服务含不支持的重定位" >&2
+    exit 1
+fi
+mkdir -p "$APP_OUT/aura服务"
+./pack_aura.sh "$SVC_ELF" "$APP_OUT/aura服务/拼音服务.aua" \
+    "name=PINYIN;display=拼音服务;icon=0;color=0xFF6750A4;version=1.0;hidden=1"
 
 # pack <入口静态库名> <ELF 名> <aua 相对路径> <包元信息> [图标.bgra]
 pack() {

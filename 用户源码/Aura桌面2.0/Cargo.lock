@@ -93,6 +93,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "aura-ime-service"
+version = "0.1.0"
+
+[[package]]
 name = "aura-notepad-2"
 version = "0.1.0"
 dependencies = [

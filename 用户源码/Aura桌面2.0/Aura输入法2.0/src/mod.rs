@@ -2,35 +2,25 @@
 //! 改用有序 UTF-8 字典，优先整词，再逐段提交。来源见 LICENSES.txt。
 #[path = "面板.rs"]
 mod 面板;
-include!("词典.rs");
-const 每页: usize = 5;
-
-// 在行首做二分，避免构建指针表。只在 ASCII 换行处分割 UTF-8。
-fn 查找(码: &str) -> Option<(&'static str, &'static str)> {
-    let mut 表 = 字典;
-    let mut 最接近 = None;
-    while !表.is_empty() {
-        let 中 = 表.len() / 2;
-        let 首 = 表.as_bytes()[..中]
-            .iter()
-            .rposition(|&b| b == 10)
-            .map_or(0, |i| i + 1);
-        let (行, 后) = 表[首..].split_once('\n').unwrap_or((&表[首..], ""));
-        let (键, 值) = 行.trim_end().split_once(' ')?;
-        if 键 < 码 {
-            表 = 后;
-        } else {
-            if 键.starts_with(码) {
-                最接近 = Some((键, 值));
-            }
-            if 键 == 码 {
-                break;
-            }
-            表 = &表[..首];
-        }
-    }
-    最接近
+extern "C" {
+    fn aura_ime_lookup(
+        输入: *const u8, 长: u32, 键长: *mut u32, 字节数: *mut u32
+    ) -> *const u8;
 }
+
+fn 查找(码: &str) -> Option<(usize, &'static str)> {
+    let (mut 键长, mut 长) = (0, 0);
+    // 共享库返回驻留在只读词典中的切片。调用期间不保存用户输入。
+    unsafe {
+        let p = aura_ime_lookup(码.as_ptr(), 码.len() as u32, &mut 键长, &mut 长);
+        if p.is_null() {
+            return None;
+        }
+        let 词 = core::str::from_utf8(core::slice::from_raw_parts(p, 长 as usize)).ok()?;
+        Some((键长 as usize, 词))
+    }
+}
+const 每页: usize = 5;
 
 #[derive(Default)]
 pub struct 输入法 {
@@ -63,7 +53,7 @@ impl 输入法 {
         self.消耗 = 0;
         for n in (1..=self.长).rev() {
             if let Some((键, 值)) = 查找(&self.编码()[..n]) {
-                if 键.len() == n || n == self.长 {
+                if 键 == n || n == self.长 {
                     self.候选 = 值;
                     self.消耗 = n;
                     break;
@@ -140,6 +130,7 @@ impl 输入法 {
 
 #[cfg(test)]
 mod tests {
+    include!("词典.rs");
     use super::{结果::*, 输入法};
     fn 拼(s: &str) -> 输入法 {
         let mut ime = 输入法::default();
@@ -206,9 +197,9 @@ mod tests {
     }
     #[test]
     fn 词典完整() {
-        for row in super::字典.lines() {
+        for row in 字典.lines() {
             let (key, list) = row.split_once(' ').unwrap();
-            assert_eq!(super::查找(key), Some((key, list)));
+            assert_eq!(super::查找(key), Some((key.len(), list)));
             assert!(key.len() <= 24 && key.bytes().all(|b| b.is_ascii_lowercase()));
             assert!(list
                 .split_whitespace()

@@ -9,7 +9,7 @@
 
 ## 构建与验证
 
-使用 make desktop 和 make builtin-apps 构建桌面和独立包。镜像将输入法安装到 /run/输入法/输入法.aua，独立窗口用于试打，桌面直接复用同一输入法库，不需要后台进程。宿主机可在此目录执行以下命令。preview.rs 用简化画布记录实际面板的绘制调用，字体和光栅效果以系统内显示为准。
+使用 make desktop 和 make builtin-apps 构建桌面和独立包。镜像将输入法安装到 /run/输入法/输入法.aua，独立窗口用于试打，桌面直接复用同一输入法库，不需要后台进程。查词依赖同一次构建生成的 /run/aura服务/拼音服务.aua，须与新版内核一起部署。宿主机可在此目录执行以下命令。preview.rs 用简化画布记录实际面板的绘制调用，字体和光栅效果以系统内显示为准。
 
 ```sh
 rustc --edition 2021 --test preview.rs -o ime-tests

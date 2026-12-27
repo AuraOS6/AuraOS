@@ -54,6 +54,12 @@ extern int aura_gfx_liquid_glass(void *基址, uint32_t 宽, uint32_t 高, uint3
                                  uint32_t 圆角, uint32_t 深色);
 extern const char *aura_gfx_version(void);
 
+/* /run/aura服务/拼音服务.aua。输入 1–24 个小写 ASCII 字母，优先精确匹配，
+ * 否则返回首个前缀匹配。成功时返回常驻只读 UTF-8 候选串（空格分隔，无 NUL），
+ * 并写入匹配键长度和候选串字节数。失败返回 NULL，两个输出无效。 */
+extern const uint8_t *aura_ime_lookup(const uint8_t *输入, uint32_t 长,
+                                      uint32_t *键长, uint32_t *字节数);
+
 /* 内核侧：共享服务库装载/查询（服务共享.c 实现） */
 void 服务共享_初始化(void);
 int  服务共享_窗口数(void);
