@@ -2108,6 +2108,12 @@ void aura_python_output(const char *s, size_t len) {
     tty_outn(s, (int)len);
 }
 
+static int sh_getline(char *buf, int cap);
+
+int aura_python_read(char *line, int capacity) {
+    return sh_getline(line, capacity);
+}
+
 static int cmd_python(int argc, char **argv) {
     enum { MAX_SCRIPT = 128 * 1024, HEAP_SIZE = 512 * 1024 };
     const char *name = "<string>";
@@ -2118,7 +2124,9 @@ static int cmd_python(int argc, char **argv) {
         tty_out("MicroPython 1.25.0 (AuraOS)\n");
         return 0;
     }
-    if (argc == 3 && !strcmp(argv[1], "-c")) {
+    if (argc == 1) {
+        source = NULL;  // 无参数进入交互模式
+    } else if (argc == 3 && !strcmp(argv[1], "-c")) {
         source = argv[2];
         length = strlen(source);
     } else if (argc == 2 && argv[1][0] != '-') {
@@ -2148,8 +2156,8 @@ static int cmd_python(int argc, char **argv) {
         }
         source = buffer;
     } else {
-        tty_out("MicroPython 1.25.0\n  python file.py\n  python -c 'print(6 * 7)'\n");
-        return argc == 1 || (argc == 2 && (!strcmp(argv[1], "-h") ||
+        tty_out("MicroPython 1.25.0\n  python  (REPL)\n  python file.py\n  python -c 'print(6 * 7)'\n");
+        return (argc == 2 && (!strcmp(argv[1], "-h") ||
                !strcmp(argv[1], "--help"))) ? 0 : 2;
     }
 

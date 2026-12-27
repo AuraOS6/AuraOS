@@ -16,11 +16,22 @@ fi
 echo "$hash  $archive" | sha256sum -c -
 archive=$(realpath "$archive")
 cd "$1"
-tar xzf "$archive" micropython-1.25.0/{py,ports/embed,shared/runtime,extmod,tools,LICENSE}
+tar xzf "$archive" micropython-1.25.0/{py,ports/embed,shared/runtime,extmod,tools,lib/libm_dbl,LICENSE}
 cp "$here"/{Makefile,mpconfigport.h} .
 make MICROPYTHON_TOP=micropython-1.25.0
 src=micropython_embed
+# 仅解释器和数学库使用 x86-64 基线 SSE2，终端其余部分仍按原选项编译。
+math=micropython-1.25.0/lib/libm_dbl
 gcc -Os -DNDEBUG -ffreestanding -fno-builtin -fno-stack-protector -mno-red-zone \
-    -m64 -fno-pic -fno-pie -fno-asynchronous-unwind-tables -mgeneral-regs-only \
+    -m64 -fno-pic -fno-pie -fno-asynchronous-unwind-tables -msse2 -mfpmath=sse -mno-avx -fno-math-errno \
     -mcmodel=large -I. -I"$src" -I"$src/port" -r -nostdlib -o python.o \
+    "$math"/{__cos,__expo2,__rem_pio2,__rem_pio2_large,__sin,__tan,acos,acosh,asin,asinh,atan,atan2,atanh,ceil,cos,cosh,exp,expm1,floor,fmod,frexp,ldexp,log,log10,log1p,modf,nearbyint,pow,rint,round,scalbn,sin,sinh,sqrt,tan,tanh,trunc}.c \
     "$here/runtime.c" "$src"/py/*.c "$src/shared/runtime/gchelper_generic.c"
+
+# Aura 的加载器允许内核符号延迟绑定，不能让宿主机 libc 掩盖缺失的数学函数。
+nm -u python.o
+missing=$(nm -u python.o | awk '{print $NF}' | grep -Ev '^(aura_python_(output|read)|mem(chr|cmp|cpy|move|set)|str(cat|chr|cmp|cpy|cspn|len|ncmp|ncpy|rchr|str)|snprintf|printf|vsnprintf)$' || true)
+if [ -n "$missing" ]; then
+    echo "MicroPython 未提供的符号: $missing" >&2
+    exit 1
+fi
