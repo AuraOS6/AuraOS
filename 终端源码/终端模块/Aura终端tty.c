@@ -3840,7 +3840,7 @@ static int cmd_wm(int argc, char **argv) {
 /* 运行图形引擎桌面 */
 static int cmd_desktop(int argc, char **argv) {
     (void)argc; (void)argv;
-    int rc = run_aura_app("run/Aura图形引擎2.0/Aura图形引擎2.0.aua", 0, NULL);
+    int rc = run_aura_app("run/Aura桌面2.0/Aura桌面2.0.aua", 0, NULL);
     if (rc == 0) printf("桌面模式：桌面已退出（输入 '终端' 返回命令行）\n");
     else         printf("桌面启动失败(rc=%d)\n", rc);
     return 0;
@@ -7216,11 +7216,23 @@ static int cmd_run(int argc, char **argv) {
     return rc;
 }
 
-/* 启动图形界面：加载桌面 */
-static int term_gui_launch(void);              /* 定义在下方任务化辅助函数之后 */
+/* 启动图形界面：按 -1 / -2 选择桌面（定义在下方任务化辅助函数之后） */
+static int term_gui_launch(int 桌面号);
 static int cmd_gui(int argc, char **argv) {
-    (void)argc; (void)argv;
-    return term_gui_launch();
+    int 桌面号 = 1;                            /* 默认启动我们的桌面 */
+    if (argc >= 2) {
+        if (strcmp(argv[1], "-1") == 0 || strcmp(argv[1], "1") == 0 ||
+            strcmp(argv[1], "--1") == 0) {
+            桌面号 = 1;
+        } else if (strcmp(argv[1], "-2") == 0 || strcmp(argv[1], "2") == 0 ||
+                   strcmp(argv[1], "--2") == 0) {
+            桌面号 = 2;
+        } else {
+            printf("用法: gui -1 (默认 Aura桌面2.0) / gui -2 (Material桌面)\n");
+            return -1;
+        }
+    }
+    return term_gui_launch(桌面号);
 }
 
 // ==================== 服务管理命令实现 ====================
@@ -9897,7 +9909,7 @@ static struct cmd_entry cmd_table[] = {
     { "dpkg", "安装包", "安装包管理",          cmd_instpkg,     1, 256, 0 },
     { "install", "安装", "安装.aua应用",       cmd_install,     1, 256, 0 },
     { "run", "运行", "直接运行.aua",       cmd_run,         1, 256, 0 },
-    { "gui", "图形", "启动图形桌面(服务→桌面)", cmd_gui,        0, 0,   0 },
+    { "gui", "图形", "gui -1 默认桌面 / gui -2 Material桌面", cmd_gui, 0, 0, 0 },
     { "reload", "刷新桌面", "重新加载 as/桌面.html(等同桌面按F5)", cmd_desktop_reload, 0, 0, 0 },
 
     // ========== 服务管理命令 ==========
@@ -10921,17 +10933,31 @@ static void term_fbcon_hooks_on(void) {
                                shell_topbar_hit, shell_topbar_exec);
 }
 
-/* `gui`: 桌面作为调度任务运行(与引导直启同路径); 退出/失败后恢复屏幕与命令行。 */
-static int term_gui_launch(void) {
+/* `gui -1 / gui -2`: 两套桌面共用同一份 Aura图形引擎2.0，按参数选择要启动的桌面包。
+   桌面作为调度任务运行(与引导直启同路径); 退出/失败后恢复屏幕与命令行。 */
+static int term_gui_launch(int 桌面号) {
     /* 本进程内的诊断开关：不再直接写内核全局 g_aura_verbose
        （ring3 下那是内核数据页，CPL3 访问即 #PF）。 */
     static int s_aura_verbose = 0;
 
-    printf("图形栈: 加载桌面(引擎2.0 + 光栅化 + 窗口管理)...\n");
+    const char *桌面路径 = (桌面号 == 2)
+        ? "run/Material桌面/Material桌面.aua"
+        : "run/Aura桌面2.0/Aura桌面2.0.aua";
+    const char *桌面名称 = (桌面号 == 2) ? "Material桌面" : "Aura桌面2.0";
+    /* 先探包是否存在，避免把屏幕清掉以后才报“启动失败”。 */
+    char disp[64];
+    int icon = 0;
+    uint32_t color = 0;
+    if (aura_read_meta(桌面路径, disp, &icon, &color) != 0) {
+        printf("图形栈: 找不到 %s (%s)；当前 ISO 未打包该桌面\n", 桌面名称, 桌面路径);
+        return -1;
+    }
+
+    printf("图形栈: 加载 %s (引擎2.0 + 光栅化 + 窗口管理)...\n", 桌面名称);
     term_fbcon_hooks_off();
     int old_v = s_aura_verbose;
     s_aura_verbose = 1;
-    int rc = term_run_app_as_task("run/Aura图形引擎2.0/Aura图形引擎2.0.aua", 0, NULL, 0);  /* 0=桌面档 */
+    int rc = term_run_app_as_task(桌面路径, 0, NULL, 0);  /* 0=桌面档 */
     s_aura_verbose = old_v;
     kapi_gui_keep_services(0);                  /* 桌面退出后恢复常规清理 */
     fbcon_resume();                             /* 桌面挂起过控制台, 必须恢复 */

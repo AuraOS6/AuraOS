@@ -24,8 +24,11 @@ TARGET=x86_64-unknown-linux-gnu
 # 再取 lbase = 窗起点 - ELF 最低 vaddr。BASE 必须 <= 窗起点，否则 lbase 回绕成巨大值。
 BASE=0x1800000
 OUT_ELF="$BUILD_OUT/Aura图形引擎2.0.elf"
+# 桌面与图形引擎解耦：两套桌面各自一个独立目录，共用同一份 Aura图形引擎2.0 crate。
+#   run/Aura桌面2.0/Aura桌面2.0.aua      —— 默认桌面（gui -1）
+#   run/Material桌面/Material桌面.aua    —— Material 桌面（gui -2）
 # 每个应用在自己的子目录：编译产物/应用产物/<应用名>/<应用名>.aua。
-OUT_AUA="$APP_OUT/Aura图形引擎2.0/Aura图形引擎2.0.aua"
+OUT_AUA="$APP_OUT/Aura桌面2.0/Aura桌面2.0.aua"
 RUST_OUT="$BUILD_OUT/Rust"
 LINK_SCRIPT=link_user.ld
 WORKSPACE="$ROOT/Aura桌面2.0"
@@ -37,7 +40,7 @@ if [ "${1:-}" = --material ]; then
     WORKSPACE="$OUT_ROOT/Material/Aura桌面2.0"
     RUST_OUT="$OUT_ROOT/Material/Rust"
     OUT_ELF="$OUT_ROOT/Material/桌面.elf"
-    OUT_AUA="$OUT_ROOT/Material/Aura图形引擎2.0/Aura图形引擎2.0.aua"
+    OUT_AUA="$OUT_ROOT/Material/Material桌面/Material桌面.aua"
     # 为窗口动效快照和图库大图留出空间。
     HEAP_SIZE=0x08000000
 fi
@@ -69,6 +72,10 @@ fi
 mkdir -p "$(dirname "$OUT_AUA")"
 # heap_size 从 128MB 降到 64MB：解码器与 44MB 媒体缓冲之外的大块（单轮峰值 60+MB）
 # 已迁到 图像解码服务（heap_size=80MB）；桌面只保留输入/输出媒体缓冲（共 <=44MB）。
-./pack_aura.sh "$OUT_ELF" "$OUT_AUA" \
-    "name=AURA2;display=Aura图形引擎2.0;icon=0;color=0xFF4FC3F7;version=2.0;heap_size=$HEAP_SIZE"
+if [ "${1:-}" = --material ]; then
+    _meta="name=MATERIAL;display=Material桌面;icon=0;color=0xFF4FC3F7;version=2.0;heap_size=$HEAP_SIZE"
+else
+    _meta="name=AURA2;display=Aura桌面2.0;icon=0;color=0xFF4FC3F7;version=2.0;heap_size=$HEAP_SIZE"
+fi
+./pack_aura.sh "$OUT_ELF" "$OUT_AUA" "$_meta"
 echo "[aura2] 完成: $OUT_AUA"

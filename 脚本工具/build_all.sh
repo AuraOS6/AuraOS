@@ -61,9 +61,10 @@ step "1) 用户态应用：构建全部 .aua" "$LOG_DIR/用户态应用.log" mak
 
 step "2) 终端：构建 Aura终端tty.aua" "$LOG_DIR/终端.log" bash "$CMD/build.sh"
 
-# 2b) Rust 桌面（可选）：ISO 需要 编译产物/应用产物/Aura图形引擎2.0/*.aua，缺它会少一个应用包。
+# 2b) Rust 桌面（可选）：ISO 需要 编译产物/应用产物/Aura桌面2.0/Aura桌面2.0.aua，
+#     由命令行 `gui -1` 启动；缺它会少一个应用包。
 if command -v cargo > /dev/null 2>&1; then
-    step "2b) Rust 桌面：构建 Aura图形引擎2.0.aua" "$LOG_DIR/桌面.log" \
+    step "2b) Rust 桌面：构建 Aura桌面2.0.aua" "$LOG_DIR/桌面.log" \
          bash "$APP/build_aura2.sh"
 else
     echo "=== 2b) 跳过 Rust 桌面（未找到 cargo）==="

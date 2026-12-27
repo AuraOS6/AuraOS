@@ -179,16 +179,19 @@ fi
 if [ "${MINI_GUI:-0}" = 1 ]; then
     # 【2026-11-06】桌面换代为 Aura图形引擎2.0（Rust）。旧 dt HTML 引擎
     #   (Aura渲染引擎.aua) 不再参与构建与打包。
+    # 桌面与图形引擎解耦：两套桌面共用 Aura图形引擎2.0 crate，各自独立打包进
+    # run/Aura桌面2.0/ 与 run/Material桌面/，由命令行 `gui -1` / `gui -2` 选择启动。
     aura_files=()
-    DESKTOP_APP="$APP_RUN_ROOT/Aura图形引擎2.0/Aura图形引擎2.0.aua"
-    if [ "${AURA_MATERIAL:-0}" = 1 ]; then
-        DESKTOP_APP="$OUT_ROOT/Material/Aura图形引擎2.0/Aura图形引擎2.0.aua"
-        [ -f "$DESKTOP_APP" ] || { echo "缺少 Material 桌面包" >&2; exit 1; }
-    fi
+    DESKTOP_APP="$APP_RUN_ROOT/Aura桌面2.0/Aura桌面2.0.aua"
     if [ -f "$DESKTOP_APP" ]; then
         aura_files+=("$DESKTOP_APP")
     else
         echo "  [MINI_GUI] 未找到 $DESKTOP_APP —— 本次镜像不带桌面（只出终端）"
+    fi
+    if [ "${AURA_MATERIAL:-0}" = 1 ]; then
+        MATERIAL_APP="$OUT_ROOT/Material/Material桌面/Material桌面.aua"
+        [ -f "$MATERIAL_APP" ] || { echo "缺少 Material 桌面包" >&2; exit 1; }
+        aura_files+=("$MATERIAL_APP")
     fi
     # 【2026-11-07 修复】终端 tty 必须常驻精简集：
     #   · GRUB 的终端菜单项 cmdline 是 init=run/Aura终端tty/Aura终端tty.aua；
@@ -285,7 +288,7 @@ fi
 HAS_DESKTOP=0
 for hf in "${aura_files[@]}"; do
     case "$(basename "$hf")" in
-        Aura图形引擎2.0.aua) HAS_DESKTOP=1 ;;
+        Aura桌面2.0.aua|Material桌面.aua) HAS_DESKTOP=1 ;;
     esac
 done
 export HAS_DESKTOP
@@ -754,8 +757,8 @@ if os.environ.get('CMDLINE_EXTRA'):
 #   init=<模块路径>  要加载并循环重启的用户态模块
 #   headless=1       无窗口环境(BSP 主线同步运行), 缺省则作为调度任务
 #   poweroff=1       内核执行关机(ACPI)
-# 【菜单默认项】有桌面包时终端排第一项、桌面排第二项并用 set default=1 默认高亮桌面
-#   （见下方 _default = 1）；没有桌面包时默认高亮终端项。
+# 【菜单默认项】始终默认进入终端tty（第 0 项），在命令行输入 `gui -1` 启动默认桌面、
+#   `gui -2` 启动 Material 桌面；GRUB 里的桌面项仅作直通快捷入口。
 #   标题按 UTF-8 写入 grub.cfg，中文由 unicode.pf2 显示；英文说明写在菜单项上方注释。
 _has_desktop = os.environ.get('HAS_DESKTOP') == '1'
 # 【ring3 兼容参数】所有 .aua 已固定进入 CPL3；ring3=1 / ring3path= 仅作为兼容参数
@@ -781,16 +784,18 @@ else:
     #   测试源文件同步移出内核构建(用户要求: 菜单不出现、内容不编进 ISO)。
     entries = [
         ('AuraOS  终端tty', 'mouse=1 init=run/Aura终端tty/Aura终端tty.aua bootlog=1 ring3=1 ring3path=Aura终端tty' + _extra,
-         'Text terminal  -  TCB task, ring3 isolated'),
-        ('AuraOS  桌面2.0', 'mouse=1 init=run/Aura图形引擎2.0/Aura图形引擎2.0.aua headless=1' + _extra,
-         'Graphical desktop  -  Rust engine 2.0, window manager, applications'),
-        ('关机', 'mouse=1 poweroff=1' + _extra,
-         'Shut down the machine (ACPI)'),
+         'Text terminal  -  type gui -1 / gui -2 to choose desktop'),
+        ('AuraOS  桌面2.0', 'mouse=1 init=run/Aura桌面2.0/Aura桌面2.0.aua headless=1' + _extra,
+         'Graphical desktop  -  Aura desktop 2.0 (gui -1)'),
     ]
-    # 有桌面构建时默认高亮图形桌面：终端 tty 保留在第一项供调试，但无交互输入时
-    # 会停在文本模式/看起来黑屏，直接回车应当进入桌面。
-    # 桌面项仍带 headless=1 —— 桌面直启走 run_user_app_sync(BSP 主线同步宿主)。
-    _default = 1
+    if os.environ.get('AURA_MATERIAL') == '1':
+        entries.append(('AuraOS  Material桌面', 'mouse=1 init=run/Material桌面/Material桌面.aua headless=1' + _extra,
+                        'Graphical desktop  -  Material prototype (gui -2)'))
+    entries.append(('关机', 'mouse=1 poweroff=1' + _extra,
+                    'Shut down the machine (ACPI)'))
+    # 默认进命令行，用户输入 gui -1 / gui -2 后再启动选定的桌面与图形引擎。
+    # 桌面直启走 run_user_app_sync(BSP 主线同步宿主)，仍带 headless=1。
+    _default = 0
 
 # 生成时间写进菜单注释：磁盘上常有多个旧 ISO，看清时间才能确认读到本次构建的配置。
 stamp = time.strftime('%Y-%m-%d %H:%M:%S')
@@ -1021,7 +1026,7 @@ fi
 SW="$ISO_DIR/${SW_DIR_NAME}"
 mkdir -p "$SW"
 # 6.0 应用自描述包: 每个应用拷入 ISO 的 run/<应用名>/<应用名>.aua
-#     (内核走 run_user_app("run/Aura图形引擎2.0/Aura图形引擎2.0.aua") 按路径加载)。
+#     (内核走 run_user_app("run/Aura桌面2.0/Aura桌面2.0.aua") 或命令行 gui -1/-2 按路径加载)。
 #     K44: 内核经 multiboot2 module 把 .aua 注册进 VFS 的对应子目录。
 #     【关键】中文名 .aua 在 WSL/PowerShell 中文 locale 下经 cp 易乱码 → 先用英文名
 #     中转拷到临时目录, 再拷入 ISO, 彻底绕开中文名传输损坏问题。
