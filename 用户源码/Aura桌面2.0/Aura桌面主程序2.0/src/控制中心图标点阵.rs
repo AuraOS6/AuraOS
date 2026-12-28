@@ -1,6 +1,6 @@
 //! 控制中心专业图标点阵（32×32，8 位 alpha，4× 抗锯齿由 resvg 生成）。
 //!
-//! 源：Lucide v0.468.0（lucide-static，ISC License）。见 `用户源码/图标资源/lucide/`。
+//! 源：Lucide v0.468.0（lucide-static，ISC License）。见 `用户源码/Aura桌面2.0/图标资源/lucide/`。
 //! 每个字节是覆盖度 0..255；绘制时按当前主题色做 alpha 覆盖，不写死颜色。
 
 pub static 控制中心图标: [&[u8]; 11] = [

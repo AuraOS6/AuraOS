@@ -510,6 +510,45 @@ struct tar_entry_m {
 
 /* ====================  deb data 真实落盘辅助 ==================== */
 extern int sys_mkdir(const char *path);
+extern int sys_unlink(const char *path);
+
+/* 读 .aua 元数据字段（"AURA"|ver|len u32 LE|保留3|key=value…），只扫头部文本。
+   成功写入 out 并返回 1；键不存在/包头不合法返回 0。 */
+static int aua_meta(const char *buf, long sz, const char *key, char *out, int outsz) {
+    if (!buf || sz < 12 || !out || outsz <= 1) return 0;
+    if (memcmp(buf, "AURA", 4) != 0) return 0;
+    unsigned int mlen = (unsigned char)buf[5]
+                      | ((unsigned int)(unsigned char)buf[6] << 8)
+                      | ((unsigned int)(unsigned char)buf[7] << 16)
+                      | ((unsigned int)(unsigned char)buf[8] << 24);
+    if (mlen > (unsigned int)(sz - 12)) mlen = (unsigned int)(sz - 12);
+    if (mlen >= 512) mlen = 511;
+    char meta[512];
+    memcpy(meta, buf + 12, mlen);
+    meta[mlen] = '\0';
+    for (unsigned int i = 0; i < mlen; i++) if (meta[i] == ';') meta[i] = '\n';
+    for (char *line = meta; line && *line; ) {
+        char *nl = strchr(line, '\n');
+        if (nl) *nl = '\0';
+        char *eq = strchr(line, '=');
+        if (eq) {
+            int kl = (int)(eq - line);
+            while (kl > 0 && (line[kl - 1] == ' ' || line[kl - 1] == '\t')) kl--;
+            if ((int)strlen(key) == kl && strncmp(line, key, kl) == 0) {
+                const char *v = eq + 1;
+                while (*v == ' ' || *v == '\t') v++;
+                int n = 0;
+                while (v[n] && n < outsz - 1) { out[n] = v[n]; n++; }
+                while (n > 0 && (out[n - 1] == ' ' || out[n - 1] == '\t')) n--;
+                out[n] = '\0';
+                return 1;
+            }
+        }
+        if (!nl) break;
+        line = nl + 1;
+    }
+    return 0;
+}
 
 /* 递归建目录（sys_mkdir 一次一层，已存在返回 -2 视为成功） */
 static int deb_mkdirs(const char *path) {
@@ -547,6 +586,25 @@ static int deb_write_data(const char *path, const uint8_t *data, uint32_t size) 
     }
     sys_close(fd);
     return 0;
+}
+
+/* 桌面快捷方式：桌面目录只摆 .desktop；安装应用后写一份指向真实包。
+   文件名用包名（卸载时同名删除），正文 name= 用显示名（记事本里也看得懂）。 */
+static void pkg_write_desktop_shortcut(const char *pkg, const char *disp, const char *target) {
+    char dir[64];
+    snprintf(dir, sizeof(dir), "usr/root/zm");
+    deb_mkdirs(dir);
+    char path[192];
+    snprintf(path, sizeof(path), "%s/%s.desktop", dir, pkg);
+    sys_unlink(path);
+    char body[320];
+    int n = snprintf(body, sizeof(body), "name=%s\ntarget=%s\n", disp, target);
+    if (n <= 0) return;
+    if (deb_write_data(path, (const uint8_t *)body, (uint32_t)n) != 0) {
+        printk("安装: 桌面快捷方式写入失败: %s\n", path);
+        return;
+    }
+    printk("安装: 桌面快捷方式 %s\n", path);
 }
 
 static int tar_enumerate_m(const uint8_t *d, size_t size, struct tar_entry_m *e, int max) {
@@ -1267,11 +1325,27 @@ int pkg_install_aura(const char *src_path) {
     }
     long wr = sys_write(dfd, buf, (size_t)sz);
     sys_close(dfd);
-    kfree(buf);
     if (wr != sz) {
+        kfree(buf);
         printk("安装: 写入 %s 不完整 %ld/%ld\n", dst, wr, sz);
         return -1;
     }
+    /* 桌面只显示快捷方式：装好后往 usr/root/zm 写一份 .desktop（hidden 包不写）。 */
+    {
+        char disp[64];
+        char val[16];
+        char tgt[192];
+        if (!aua_meta(buf, sz, "display", disp, sizeof(disp)) || !disp[0]) {
+            snprintf(disp, sizeof(disp), "%s", name);
+        }
+        int hidden = aua_meta(buf, sz, "hidden", val, sizeof(val)) &&
+                     (strcmp(val, "1") == 0 || strcmp(val, "true") == 0);
+        if (!hidden) {
+            snprintf(tgt, sizeof(tgt), "/run/%s/%s.aua", name, name);
+            pkg_write_desktop_shortcut(name, disp, tgt);
+        }
+    }
+    kfree(buf);
     printk("安装: 已安装 '%s' → %s (%ld 字节)\n", name, dst, sz);
     wm_notify_apps_changed();   /* 刷新任务栏/桌面应用列表(桌面 .aua 经钩子注册) */
     return 0;
@@ -1332,6 +1406,12 @@ int pkg_remove(const char *name, bool purge) {
         }
     }
     pkg_db_remove(name);
+    /* 桌面快捷方式随包一起收走，避免桌面留着打不开的图标。 */
+    {
+        char sc[192];
+        snprintf(sc, sizeof(sc), "usr/root/zm/%s.desktop", name);
+        sys_unlink(sc);
+    }
     printk("软件包: 卸载完成 '%s'\n", name);
     return 0;
 }

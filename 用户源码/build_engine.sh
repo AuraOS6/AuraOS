@@ -19,7 +19,7 @@ TARGET=x86_64-unknown-linux-gnu
 OUT_ELF="$BUILD_OUT/Aura图形引擎服务.elf"
 OUT_AUA="$APP_OUT/Aura图形引擎2.0/Aura图形引擎2.0.aua"
 RUST_OUT="$BUILD_OUT/Rust"
-WORKSPACE="$ROOT/Aura桌面2.0"
+WORKSPACE="$ROOT"
 STATIC_LIB="$RUST_OUT/$TARGET/release/libaura_graphics_engine_2_service.a"
 mkdir -p "$BUILD_OUT" "$RUST_OUT"
 

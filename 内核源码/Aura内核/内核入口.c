@@ -521,9 +521,25 @@ uint32_t 平台_当前核(void);   /* 本文件定义（APIC 映射查表），�
 /* BSP 的 LAPIC one-shot 是否已停（默认节拍交给 PIT，避免双中断源） */
 static int g_apic_timer_stopped = 0;
 
+/* 向量 32（PIT tick / LAPIC tick / 跨核唤醒 IPI）退出前调用：
+   handle_irq 已在此前完成 EOI、清 RUNNING 并退出嵌套记账，此刻做抢占
+   不会再让被挂起的中断栈长期占着 RUNNING 把后续时钟全部挡掉。
+   仍保留同步宿主（sched_sync_host_active）与未就绪闸门：同步宿主一旦被
+   切走就回不来。 */
+void aura_irq_exit_resched(void) {
+    extern bool sched_ready_global(void);
+    extern int sched_sync_host_active(uint32_t cpu);
+    extern uint64_t 平台_取微秒(void);
+    extern bool 调度_抢占点_于(uint64_t 今微秒);
+    if (!sched_ready_global()) return;
+    uint32_t cpu = 平台_当前核();
+    if (sched_sync_host_active(cpu)) return;
+    (void)调度_抢占点_于(平台_取微秒());
+}
+
 /* 时钟中断 handler——由中断控制与架构 handle_irq(32) 调用。
-   内部驱动调度器（等价原 irq_0 直连 sched_run 的语义；sched_run 有
-   sched_cpu_valid 守卫，调度器未初始化时安全 no-op）。 */
+   handler 内只处理时钟事件与底半部，不切换上下文；抢占统一由 irq_0
+   退出前的 aura_irq_exit_resched() 负责。 */
 static int aura_timer_irq_handler(int irq, void *dev_id) {
     (void)irq; (void)dev_id;
     /* fbcon_cursor_tick() 会调用终端模块注册的用户态光标/顶栏钩子,
@@ -555,13 +571,14 @@ static int aura_timer_irq_handler(int irq, void *dev_id) {
            只在周期真的变化时写端口，避免每 tick 一次 VM exit。 */
         {
             extern void pit_set_period_us(uint32_t 微秒);
-            static uint32_t 上次周期微秒 = 1000u;
+            extern volatile uint32_t g_pit_period_us;
             uint32_t 目标 = d;
             if (目标 < 1000u)  目标 = 1000u;
             if (目标 > 50000u) 目标 = 50000u;
-            if (目标 != 上次周期微秒) {
+            /* 与 pit_init/pit_set_period_us 实际写入值同源，不再维护入口文件
+               的独立 static 缓存（否则复位/校准后两者永久失配）。 */
+            if (目标 != g_pit_period_us) {
                 pit_set_period_us(目标);
-                上次周期微秒 = 目标;
             }
         }
         /* 【KMON】纯内核监测：每秒一行，只在 kmon=1 时打印。
@@ -824,29 +841,15 @@ static int aura_timer_irq_handler(int irq, void *dev_id) {
     /* 【撤回 tick 内唤醒扫描】它会在主线正执行调度器时被中断触发，
        无锁并发修改唤醒堆/就绪集合，导致派发停摆（实测应用进不了 ring3）。
        唤醒检查原本就在 调度_运行 内部执行，主线一直在调用它，不需要中断再插一手。 */
-    if (tick_cpu == 0 && !sched_sync_host_active(tick_cpu) && sched_ready_global()) {
-        sched_run();
-        /* 【抢占点】sched_run 会被调度深度>0的防嵌套门挡回
-           （BSP 一旦切进 ring3 应用，那次调用就永远停在栈上，深度恒为 1），
-           于是不让出的应用永远抢不下来。这里补一条不经过那道门的抢占路径。
-           直接复用本拍已读的 HPET 时间，免掉每 tick 一次额外 VM-exit。 */
-        extern bool 调度_抢占点_于(uint64_t 今微秒);
-        (void)调度_抢占点_于(本拍微秒);
-        /* 硬实时：仅当存在比默认节拍更早的 deadline 时才挂 LAPIC one-shot。
-           PIT 已提供 1ms 默认节拍；无实时任务时每 tick 自挂 1ms one-shot 会
-           制造第二个同源中断（同为向量 32），把 tick 从 1000Hz 变成 2000Hz。
-           默认节拍下只需把 LVT 定时器 mask 一次（状态记住，不再反复写 MMIO）。 */
-    } else {
-        /* 仅 BSP 维护状态标记，避免 AP 的 tick 与 BSP 竞争写同一变量 */
-        if (tick_cpu == 0) g_apic_timer_stopped = 0;   /* keep_periodic 可能恢复周期模式 */
-        /* 【时钟停走修复】终端模式 BSP 不驱动调度, 但 tick 必须自维持:
-           上面分支经 apic_timer_oneshot() 把 LVT 切成 one-shot(bit17=0), 而重挂
-           只在那一分支内 —— 条件一旦此后为假, BSP 定时器打完最后一发即永久沉默。
-           现场: 顶栏时钟停走(只在有输出时被顺带刷新), 键盘与输出照常。
-           此处每 tick 只读一次 LVT, 非周期即恢复(见 时钟初始化.c 同名函数注释)。 */
-        extern void apic_timer_keep_periodic(void);
-        apic_timer_keep_periodic();
-    }
+    /* 【不能在这里切任务】timer 向量 32 的 desc->status RUNNING 位与
+       每核 serving/nested 只在 handle_irq 返回时清除。若在 handler 内调用
+       sched_run/调度_抢占点 后真正切走当前任务，RUNNING 会随被挂起的
+       中断栈一直保持为 1，此后本核（以及共用同一向量的其他核）的 PIT tick、
+       LAPIC tick、唤醒 IPI 都在 handle_irq 入口被判“重入”而丢弃 ——
+       一旦发生第一次抢占，时钟就哑了，直到原任务碰巧被再次运行才恢复。
+       现在 handler 只做时钟事件与底半部工作；真正的抢占调用移到 irq_0
+       返回前的 aura_irq_exit_resched()（此时 handle_irq 已清完 RUNNING/
+       nested/serving 并已发 EOI），仍用中断栈帧保存上下文，语义等价。 */
 
     /* ========================================================================
      * 底半部（软中断/tasklet）的执行点 —— 这是此前整条链路唯一缺失的一环。
@@ -2488,6 +2491,14 @@ void 平台_发核间(uint32_t target_cpu) {
    PIT_HZ=1000(时钟初始化.c) 对齐。sched_sleep/公平粒度据此换算。 */
 uint32_t 平台_拍间隔(void) { return 1000; }
 
+/* 只有 BSP（PIT 常驻节拍）或显式启用了每核 LAPIC 定时器的 AP 才适合在没有
+   本地事件时用 hlt 等中断。默认 AP 没开本地定时器却 hlt，会让本核唤醒堆里
+   的睡眠任务无人扫描而永久睡死；此处让调度器/AP 入口改走可轮询路径。 */
+int 平台_调度可hlt(uint32_t 核号) {
+    if (核号 == 0) return 1;
+    return cmdline_has(g_boot_cmdline, "ap_lapic_timer=1") ? 1 : 0;
+}
+
 /* ====================  多核启动 (SMP) ====================
    调度器零改动。BSP 负责: 复制 trampoline 到低内存 → INIT → SIPI×2。
    AP 核: trampoline(16/32/64) → ap_entry(): 启用本地APIC + 每核定
@@ -2834,9 +2845,12 @@ void ap_entry(void) {
                    回到 sched_run；无活用 "sti; hlt" 连写（STI 延迟开中断一条
                    指令，保证 hlt 期间中断可唤醒）。 */
                 extern int 调度_核有待处理(uint32_t 核号);
+                extern int 调度_核有等待唤醒(uint32_t 核号);
+                extern int 平台_调度可hlt(uint32_t 核号);
                 unsigned long f;
                 __asm__ __volatile__("pushfq; popq %0; cli" : "=r"(f) :: "memory");
-                if (调度_核有待处理(mycpu)) {
+                if (调度_核有待处理(mycpu)
+                    || (!平台_调度可hlt(mycpu) && 调度_核有等待唤醒(mycpu))) {
                     __asm__ __volatile__("pushq %0; popfq" :: "r"(f) : "memory");
                     continue;
                 }

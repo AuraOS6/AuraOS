@@ -63,9 +63,13 @@ pub fn 取(槽: u8) -> Option<(&'static [u8], u32, u32)> {
     }
 }
 
-// ---------- 文件管理器目录图标：直接解码 /run/Aura桌面资源/用户目录文件图标/*.png ----------
+// ---------- 文件管理器目录图标：应用自己的图标放应用目录，桌面自己的图标才在这里 ----------
+// 应用自己的图标不在这里：它们放在各应用目录（源码 <应用>/图标/，运行时 /run/<应用>/图标/），
+// 槽位表里直接写绝对路径，桌面只负责读。
 pub const 目录图标数: usize = 38;
-const 目录图标边: usize = 256;
+/// 池内存储边长：图标最大绘制尺寸不到 48px，128 足够清晰；
+/// 每槽 64KB、38 槽共 2.4MB，远小于原来 256×256 的 9.5MB。
+const 目录图标边: usize = 128;
 const 目录图标像素: usize = 目录图标边 * 目录图标边;
 static mut 目录图标: [[u32; 目录图标像素]; 目录图标数] =
     [[0u32; 目录图标像素]; 目录图标数];
@@ -73,97 +77,160 @@ static mut 目录图标宽: [u32; 目录图标数] = [0; 目录图标数];
 static mut 目录图标高: [u32; 目录图标数] = [0; 目录图标数];
 static mut 目录图标已装: usize = 0;
 
-const 目录图标路径: [&str; 目录图标数] = [
-    "/run/aura_res/res00.png",
-    "/run/aura_res/res01.png",
-    "/run/aura_res/res02.png",
-    "/run/aura_res/res03.png",
-    "/run/aura_res/res04.png",
-    "/run/aura_res/res05.png",
-    "/run/aura_res/res06.png",
-    "/run/aura_res/res07.png",
-    "/run/aura_res/res08.png",
-    "/run/aura_res/res09.png",
-    "/run/aura_res/res10.png",
-    "/run/aura_res/res11.png",
-    "/run/aura_res/res12.png",
-    "/run/aura_res/res13.png",
-    "/run/aura_res/res14.png",
-    "/run/aura_res/res15.png",
-    "/run/aura_res/res16.png",
-    "/run/aura_res/res17.png",
-    "/run/aura_res/res18.png",
-    "/run/aura_res/res19.png",
-    "/run/aura_res/res20.png",
-    "/run/aura_res/res21.png",
-    "/run/aura_res/res22.png",
-    "/run/aura_res/res23.png",
-    "/run/aura_res/res24.png",
-    "/run/aura_res/res25.png",
-    "/run/aura_res/res26.png",
-    "/run/aura_res/res27.png",
-    "/run/aura_res/res28.png",
-    "/run/aura_res/res29.png",
-    "/run/aura_res/res30.png",
-    "/run/aura_res/res31.png",
-    "/run/aura_res/res32.png",
-    "/run/aura_res/res33.png",
-    "/run/aura_res/res34.png",
-    "/run/aura_res/res35.png",
-    "/run/aura_res/res36.png",
-    "/run/aura_res/res37.png",
+/// 各桌面传入的资源根目录（不含结尾 '/'），供按槽懒加载时拼完整路径。
+static mut 资源根: [u8; 192] = [0; 192];
+static mut 资源根长: usize = 0;
+
+/// 38 个槽位对应的资源文件。相对路径 = 属于桌面自己（拼在各自桌面资源目录下）；
+/// 以 '/' 开头 = 属于某个应用，直接按运行时绝对路径读（安装后就在应用自己的目录里）。
+/// 槽号是桌面代码里的稳定编号（32=开始菜单、35=控制中心、21=任务管理器…），顺序不可调整。
+pub const 目录图标文件: [&str; 目录图标数] = [
+    // 0..6 = 文件管理器的用户目录图标与通用文件夹字形（源码 系统应用/Aura文件管理器2.0/图标/）
+    "/run/文件管理器/图标/用户目录文件图标/主文件夹.png",
+    "/run/文件管理器/图标/文件夹.png",
+    "/run/文件管理器/图标/用户目录文件图标/文档.png",
+    "/run/文件管理器/图标/用户目录文件图标/图片.png",
+    "/run/文件管理器/图标/用户目录文件图标/音乐.png",
+    "/run/文件管理器/图标/用户目录文件图标/下载.png",
+    "/run/文件管理器/图标/用户目录文件图标/视频.png",
+    // 7 = 回收站（文件管理器的回收站目录条目）
+    "/run/文件管理器/图标/回收站.png",
+    "Aura桌面图标/文本文档.png",
+    // 9..20 = 设置应用的分页图标（源码 系统应用/Aura设置2.0/图标/设置里的功能的图标/）
+    "/run/设置/图标/设置里的功能的图标/主题.png",
+    "/run/设置/图标/设置里的功能的图标/时间.png",
+    "/run/设置/图标/设置里的功能的图标/显示设置.png",
+    "/run/设置/图标/设置里的功能的图标/睡眠与休眠.png",
+    "/run/设置/图标/设置里的功能的图标/系统.png",
+    "/run/设置/图标/设置里的功能的图标/系统升级.png",
+    "/run/设置/图标/设置里的功能的图标/设备与打印机.png",
+    "/run/设置/图标/设置里的功能的图标/设备与驱动 .png",
+    "/run/设置/图标/设置里的功能的图标/账户.png",
+    "/run/设置/图标/设置里的功能的图标/辅助与功能.png",
+    "/run/设置/图标/设置里的功能的图标/键盘.png",
+    "/run/设置/图标/设置里的功能的图标/鼠标.png",
+    "Aura桌面图标/控制中心.png",
+    "/run/任务管理器/图标/任务管理器.png",
+    "/run/Aura终端tty/图标/终端.png",
+    "/run/设置/图标/设置.png",
+    "/run/文件管理器/图标/此电脑.png",
+    // 26/27/31 = 尚未实现的应用（可选源码/应用/<名>/图标/），安装后同样进 run/<应用>/图标/
+    "/run/浏览器/图标/浏览器.png",
+    "/run/照片/图标/照片.png",
+    "Aura桌面图标/绘图.png",
+    "/run/计算器/图标/计算器.png",
+    "/run/记事本/图标/记事本.png",
+    "/run/软件商店/图标/软件商店.png",
+    "Aura桌面图标/开始菜单.png",
+    "Aura桌面图标/任务视图.png",
+    "Aura桌面图标/搜索.png",
+    "Aura桌面图标/通知.png",
+    "Aura桌面图标/电池.png",
+    // 37 = 文件管理器的根目录(/ 磁盘)条目
+    "/run/文件管理器/图标/磁盘.png",
 ];
 
 /// 启动后调用一次：通过运行时媒体解码器逐张解码 256×256 PNG；
 /// 解码器 arena 可复用，因为每张结果已复制到此持久图标池。
-pub fn 初始化目录图标() {
-    unsafe { 目录图标已装 = 0; }
-    for i in 0..目录图标数 {
-        let mut 路径 = [0u8; 256];
-        let b = 目录图标路径[i].as_bytes();
-        if b.len() + 1 >= 路径.len() {
-            continue;
-        }
-        路径[..b.len()].copy_from_slice(b);
-        if let Some((像素, w, h)) = aura_runtime_2::解码PNG(&路径[..=b.len()]) {
-            if w == 0 || h == 0 || w > 4096 || h > 4096 {
-                continue;
-            }
-            unsafe {
-                let 出 = &mut *core::ptr::addr_of_mut!(目录图标[i]);
-                if w == 256 && h == 256 {
-                    出.copy_from_slice(像素);
-                    目录图标宽[i] = 256;
-                    目录图标高[i] = 256;
-                } else if aura_graphics_engine_2::图形渲染::缩放::缩放ARGB(
-                    像素,
-                    w,
-                    h,
-                    &mut 出[..],
-                    256,
-                    256,
-                ) {
-                    /* 任意尺寸图标统一高质量缩到 256×256（面积平均 + 预乘 alpha），
-                       消除原 512×512 最近邻缩放带来的锯齿。 */
-                    目录图标宽[i] = 256;
-                    目录图标高[i] = 256;
-                }
-            }
-        }
+///
+/// 资源目录由各桌面自己传入：Aura 桌面传 `/run/Aura桌面2.0/Aura桌面资源`，
+/// Material 桌面传 `/run/Material桌面/Aura桌面资源` —— 两套桌面只读各自目录，
+/// 不跨目录共用图标。
+pub fn 初始化目录图标(资源目录: &str) {
+    // 记下资源根目录，供按槽懒加载拼完整路径。
+    let 基 = 资源目录.trim_end_matches('/').as_bytes();
+    unsafe {
+        目录图标已装 = 0;
+        let n = 基.len().min(资源根.len() - 1);
+        let 缓 = &mut *core::ptr::addr_of_mut!(资源根);
+        缓[..n].copy_from_slice(&基[..n]);
+        for b in 缓[n..].iter_mut() { *b = 0; }
+        资源根长 = n;
+        目录图标宽 = [0; 目录图标数];
+        目录图标高 = [0; 目录图标数];
+        目录图标已装 = 1;
     }
-    unsafe { 目录图标已装 = 1; }
+    // 先只载入首屏必用的前 12 个；其余槽在第一次被绘制时懒加载。
+    // 这样每次启动的解码量小、失败也不会连累整批（原来一次性解码 38 张，
+    // 批次尾部会整批失败 —— 开始菜单/磁盘等图标就是这样丢的）。
+    for i in 0..12 {
+        let _ = 载入目录图标(i);
+    }
 }
 
 pub fn 目录图标就绪() -> bool {
     unsafe { 目录图标已装 != 0 }
 }
 
+/// 解码并存放一个槽（已装则直接返回是否可用）。结果统一缩到 128×128。
+fn 载入目录图标(序: usize) -> bool {
+    if 序 >= 目录图标数 {
+        return false;
+    }
+    unsafe {
+        if 目录图标宽[序] != 0 {
+            return true;
+        }
+    }
+    let 相对 = 目录图标文件[序].as_bytes();
+    let mut 路径 = [0u8; 256];
+    let mut 长 = unsafe { 资源根长 };
+    if 相对.first() == Some(&b'/') {
+        // 应用自带图标：槽位表里就是运行时绝对路径（/run/<应用>/图标/…），
+        // 与桌面自己的资源根无关 —— 应用装在哪，资源就在它的目录里。
+        if 相对.len() >= 路径.len() {
+            return false;
+        }
+        路径[..相对.len()].copy_from_slice(相对);
+        长 = 相对.len();
+    } else {
+        if 长 == 0 || 长 + 相对.len() + 2 > 路径.len() {
+            return false;
+        }
+        unsafe {
+            let 缓 = &*core::ptr::addr_of!(资源根);
+            路径[..长].copy_from_slice(&缓[..长]);
+        }
+        路径[长] = b'/';
+        长 += 1;
+        路径[长..长 + 相对.len()].copy_from_slice(相对);
+        长 += 相对.len();
+    }
+    let Some((像素, w, h)) = aura_runtime_2::解码PNG(&路径[..=长]) else {
+        return false;
+    };
+    if w == 0 || h == 0 || w > 4096 || h > 4096 {
+        return false;
+    }
+    // 面积平均 + 预乘 alpha 的高质量缩放，任意源尺寸统一落到 128×128。
+    let 出 = unsafe { &mut *core::ptr::addr_of_mut!(目录图标[序]) };
+    if !aura_graphics_engine_2::图形渲染::缩放::缩放ARGB(
+        像素,
+        w,
+        h,
+        &mut 出[..],
+        目录图标边 as u32,
+        目录图标边 as u32,
+    ) {
+        return false;
+    }
+    unsafe {
+        目录图标宽[序] = 目录图标边 as u32;
+        目录图标高[序] = 目录图标边 as u32;
+    }
+    true
+}
+
 /// 返回可交给 `画布.图标` 的 BGRA 字节（ARGB u32 小端字节序即 B,G,R,A）。
+/// 槽尚未载入时先补载一次；确实没有该槽（文件缺失/解码失败）才返回 None。
 pub fn 取目录图标(序: usize) -> Option<(&'static [u8], u32, u32)> {
     if 序 >= 目录图标数 {
         return None;
     }
     unsafe {
+        if 目录图标宽[序] == 0 && !载入目录图标(序) {
+            return None;
+        }
         let w = 目录图标宽[序];
         let h = 目录图标高[序];
         if w == 0 || h == 0 {

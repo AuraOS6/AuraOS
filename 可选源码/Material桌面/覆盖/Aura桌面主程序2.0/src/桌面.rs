@@ -290,6 +290,8 @@ pub struct 桌面 {
     节点: 节点表,
     /// 上次按下的图标，避免把不同目标的点击配成双击。
     上次点击: Option<usize>,
+    /// 上次检查桌面目录的时刻（毫秒）：安装/删除快捷方式后自动重扫。
+    桌面检查: u32,
     /// 桌面内部剪贴板：选中图标的完整路径。
     剪贴板: Option<文本<路径容量>>,
     /// 开始图标旋转：当前角/目标角（度，只增不减）与上次步进时刻。
@@ -400,6 +402,7 @@ impl 桌面 {
             应用: 应用清单::新建(),
             节点: 节点表::空(),
             上次点击: None,
+            桌面检查: 0,
             剪贴板: None,
             当前角度: 0,
             目标角度: 0,
@@ -500,8 +503,8 @@ impl 桌面 {
     }
 
     /// 扫描真实安装根目录 `/run`，重建开始菜单/任务栏/桌面图标。
-    /// 每个应用装在 `/run/<应用名>/<应用名>.aua`；不再从快捷方式目录复制一份
-    /// 假应用包。快捷方式仅用于普通文件，应用清单以真实文件为准。
+    /// 每个应用装在 `/run/<应用名>/<应用名>.aua`；快捷方式目录 `/usr/root/zm`
+    /// 只存 `.desktop` 与用户文件，桌面图标只从那里来，应用清单以 /run 真实文件为准。
     ///
     /// 图标按**通用包规则**取：读包头元数据，`icon=宽,高` 表示包尾最后
     /// `宽×高×4` 字节是 B,G,R,A 像素。桌面不认识任何具体应用名。
@@ -574,8 +577,13 @@ impl 桌面 {
 
             let mut 头缓冲 = [0u8; 4096];
             let 读 = 宿主.读文件范围(路径.取(), 0, &mut 头缓冲);
+            let mut 隐藏 = false;
             if 读 >= 12 {
                 if let Ok(包) = 应用包::包::解析(&头缓冲[..读]) {
+                    /* hidden=1 = 内部组件/系统服务（含桌面本体），不上桌面图标与开始菜单 */
+                    if let Some(值) = 包.字段("hidden") {
+                        隐藏 = 值 == "1" || 值 == "true";
+                    }
                     元 = *包.元数据();
                     if 元.包名.为空() {
                         元.包名.设(基名);
@@ -584,6 +592,9 @@ impl 桌面 {
                         元.显示名.设(基名);
                     }
                 }
+            }
+            if 隐藏 {
+                continue;
             }
 
             let mut 槽 = None;
@@ -612,34 +623,43 @@ impl 桌面 {
         let 原项 = self.状态.图标;
         let 原数 = self.状态.图标数;
         self.状态.图标数 = 0;
+        /* 桌面图标只来自桌面目录：快捷方式（.desktop）与普通文件/文件夹。
+           /run 下已装应用只进开始菜单与图标解析，不再自动摆上桌面。 */
+        let mut 目录名 = [文本::<名称容量>::空(); 桌面项最多];
+        let mut 目录标志 = [false; 桌面项最多];
+        let mut 目录项数 = 0usize;
+        宿主.枚举桌面项(&mut |名称: &str, 是目录: bool| {
+            if 目录项数 >= 桌面项最多 || !目录名[目录项数].设(名称) {
+                return;
+            }
+            目录标志[目录项数] = 是目录;
+            目录项数 += 1;
+        });
         {
             let 清单 = &self.应用;
             let 状态 = &mut self.状态;
-            for 名 in ["主文件夹", "下载", "回收站"] {
-                let mut 图 = 桌面项::空();
-                图.名称.设(名);
-                图.是目录 = true;
-                状态.图标[状态.图标数] = 图;
-                状态.图标数 += 1;
-            }
-            // 再补桌面文件夹里的普通文件/文件夹（新建、粘贴出来的东西要看得见）。
-            宿主.枚举桌面项(&mut |名称, 是目录| {
-                if 状态.图标数 >= 桌面项最多 {
-                    return;
-                }
-                // .aua 已经作为应用图标摆过了，不能再摆一遍。
-                if 名称.ends_with(".aua") {
-                    return;
-                }
+            for i in 0..目录项数 {
+                let 名称 = 目录名[i];
+                let 是目录 = 目录标志[i];
                 let mut 项 = 桌面项::空();
-                if !项.名称.设(名称) {
-                    return;
-                }
+                项.名称 = 名称;
                 项.是目录 = 是目录;
-                项.应用 = 清单.按名称(项.显示名());
+                if !是目录 {
+                    let 名 = 名称.取();
+                    if 名.ends_with(".desktop") {
+                        /* 快捷方式正文里的 `target=` 决定启动哪个应用；
+                           没写 target 或目标已卸载时退回按名字找。 */
+                        项.应用 = 读快捷方式目标(宿主, 桌面目录, 名)
+                            .and_then(|目标| 清单按路径(清单, 目标.取()))
+                            .or_else(|| 清单.按名称(项.显示名()));
+                    } else if 名.ends_with(".aua") {
+                        /* 桌面目录里直接放的 .aua：按已装应用解析。 */
+                        项.应用 = 清单.按名称(项.显示名());
+                    }
+                }
                 状态.图标[状态.图标数] = 项;
                 状态.图标数 += 1;
-            });
+            }
             for i in 0..状态.图标数 {
                 状态.自定位置[i] = (0..原数)
                     .find(|&j| 原项[j].名称 == 状态.图标[i].名称)
@@ -710,75 +730,46 @@ impl 桌面 {
         含子串(名.as_bytes(), 词.as_bytes()) || 含子串(拼音.as_bytes(), 词.as_bytes())
     }
 
-    /// 内置壁纸不保留写死列表：每次启动从 VFS 的 /run/aura_res/wall*.png 目录现扫。
+    /// 内置壁纸不保留写死列表：每次启动从 VFS 的
+    /// `/run/Material桌面/Aura桌面资源/Aura壁纸/` 子目录现扫 PNG（目录与文件名同源码结构）。
     fn 扫描内置壁纸(&mut self, 宿主: &mut dyn 宿主) {
-        let mut 新: [文本<192>; 32] = [文本::空(); 32];
-        let mut 新偏: [u32; 32] = [0; 32];
-        let mut 新长: [u32; 32] = [0; 32];
+        const 壁纸目录: &str = "/run/Material桌面/Aura桌面资源/Aura壁纸";
+        let mut 表: [文本<192>; 32] = [文本::空(); 32];
         let mut 数 = 0usize;
-        let mut 包: [文本<192>; 8] = [文本::空(); 8];
-        let mut 包数 = 0usize;
-        宿主.枚举目录("/run/aura_res", &mut |名: &str, 是目录: bool| {
-            if 是目录 || 包数 >= 8 || !名.starts_with("wallpapers") || !名.ends_with(".pack")
-            {
+        宿主.枚举目录(壁纸目录, &mut |名: &str, 是目录: bool| {
+            if 是目录 || 数 >= 表.len() || !名.ends_with(".png") {
                 return;
             }
             let mut 路径: 文本<192> = 文本::空();
-            路径.设("/run/aura_res/");
-            let _ = 路径.追加_str(名);
-            包[包数] = 路径;
-            包数 += 1;
+            if !路径.设(壁纸目录) {
+                return;
+            }
+            路径.追加('/');
+            if !路径.追加_str(名) {
+                return;
+            }
+            表[数] = 路径;
+            数 += 1;
         });
-        /* 归档模块按名字自然序（wallpapers01..）读取 AURAWAL1：[magic8][count u32][(offset u32,size u32)]*。 */
+        /* 目录列举按 VFS 插入序，这里再按文件名末尾数字排一遍（1..6），
+           保证缩略图、默认壁纸与“壁纸 N”标签一致。 */
         let mut pi = 1usize;
-        while pi < 包数 {
-            let 键 = 包[pi];
+        while pi < 数 {
+            let 键 = 表[pi];
             let mut j = pi;
-            while j > 0 && 壁纸文件序号(包[j - 1].取()) > 壁纸文件序号(键.取()) {
-                包[j] = 包[j - 1];
+            while j > 0 && 壁纸文件序号(表[j - 1].取()) > 壁纸文件序号(键.取()) {
+                表[j] = 表[j - 1];
                 j -= 1;
             }
-            包[j] = 键;
+            表[j] = 键;
             pi += 1;
         }
-        for pp in 0..包数 {
-            let 路径 = 包[pp];
-            let 字 = 路径.取();
-            if 字.len() + 1 >= 128 {
-                continue;
-            }
-            let mut 头 = [0u8; 12];
-            if 宿主.读文件范围(字, 0, &mut 头) != 12 || &头[..8] != b"AURAWAL1" {
-                continue;
-            }
-            let 包内 = u32::from_le_bytes([头[8], 头[9], 头[10], 头[11]]) as usize;
-            if 包内 == 0 || 包内 > 32 {
-                continue;
-            }
-            let mut 表 = [0u8; 256];
-            let 表长 = 包内 * 8;
-            if 宿主.读文件范围(字, 12, &mut 表[..表长]) != 表长 {
-                continue;
-            }
-            let mut bi = 0usize;
-            while bi < 包内 && 数 < 32 {
-                let b = bi * 8;
-                let 偏 = u32::from_le_bytes([表[b], 表[b + 1], 表[b + 2], 表[b + 3]]);
-                let 长 = u32::from_le_bytes([表[b + 4], 表[b + 5], 表[b + 6], 表[b + 7]]);
-                if 长 >= 33 && 长 <= 8 * 1024 * 1024 {
-                    let mut 虚拟 = 路径;
-                    let _ = 虚拟.追加('#');
-                    追加数(&mut 虚拟, (bi + 1) as u32);
-                    新[数] = 虚拟;
-                    新偏[数] = 偏;
-                    新长[数] = 长;
-                    数 += 1;
-                }
-                bi += 1;
-            }
+        let mut 新长 = [0u32; 32];
+        for i in 0..数 {
+            新长[i] = 宿主.文件长度(表[i].取());
         }
-        self.壁纸内置路径 = 新;
-        self.壁纸内置偏移 = 新偏;
+        self.壁纸内置路径 = 表;
+        self.壁纸内置偏移 = [0; 32];
         self.壁纸内置长度 = 新长;
         self.壁纸路径数 = 数;
         self.壁纸已扫描 = true;
@@ -882,7 +873,7 @@ impl 桌面 {
     pub fn 更新(&mut self, 宿主: &mut dyn 宿主) -> bool {
         if !self.目录图标已尝试 {
             self.目录图标已尝试 = true;
-            crate::图标池::初始化目录图标();
+            crate::图标池::初始化目录图标("/run/Material桌面/Aura桌面资源");
         }
         if !self.壁纸已扫描 {
             self.扫描内置壁纸(宿主);
@@ -949,6 +940,14 @@ impl 桌面 {
             self.内置运行秒 = 宿主.毫秒() as u64 / 1000;
             钟变 = true;
         }
+        /* 桌面目录监听：安装/卸载会增删快捷方式，目录变了就整体重扫，
+           不必让用户手动右键刷新。 */
+        if 现在.wrapping_sub(self.桌面检查) >= 1000 {
+            self.桌面检查 = 现在;
+            if self.桌面目录已变(宿主) {
+                self.刷新(宿主);
+            }
+        }
         /* 任务采样避开用户正在移动指针的时刻，且最多每秒一次：避免每秒一次全窗重画与指针争抢单核。 */
         let 当前毫秒 = 宿主.毫秒();
         if self.内置 == Some(0)
@@ -962,6 +961,30 @@ impl 桌面 {
             self.内置重绘(0);
         }
         钟变
+    }
+
+    /// 桌面目录内容与当前图标列表是否不同（只比名字，最多每秒一次）。
+    fn 桌面目录已变(&self, 宿主: &mut dyn 宿主) -> bool {
+        let 期望 = self.状态.图标数;
+        let mut 数 = 0usize;
+        let mut 变 = false;
+        宿主.枚举桌面项(&mut |名称: &str, _是目录: bool| {
+            if 数 >= 桌面项最多 {
+                return;
+            }
+            数 += 1;
+            let mut 找到 = false;
+            for i in 0..self.状态.图标数 {
+                if self.状态.图标[i].名称.取() == 名称 {
+                    找到 = true;
+                    break;
+                }
+            }
+            if !找到 {
+                变 = true;
+            }
+        });
+        变 || 数 != 期望
     }
 
     /// 场景是否需要重绘。宿主可据此跳过静止帧。
@@ -1358,7 +1381,7 @@ impl 桌面 {
 
         let 钮字 = self.造(节点类别::文本);
         self.节点.开始按钮字 = 钮字;
-        // 开始按钮改由即时层绘制 /run/aura_res/res32.png；旧字形节点保留但清空，
+        // 开始按钮改由即时层绘制 /run/Material桌面/Aura桌面资源/res32.png；旧字形节点保留但清空，
         // 否则透明 PNG 的中间会透出后面的太极字。
         self.文(钮字, "", 主题.文字(), 16);
 
@@ -2850,12 +2873,13 @@ impl 桌面 {
         if 名 == "此电脑" {
             return self.启动命名("文件管理器");
         }
+        /* 先按已装应用找：固定项与桌面快捷方式的显示名一致时直接启动真包。 */
+        if let Some(号) = self.应用.按名称(名) {
+            return self.启动第(号 as usize);
+        }
         if 占位桌面应用.contains(&名) {
             self.推通知("该应用暂未安装，功能开发中");
             return 动作::无;
-        }
-        if let Some(号) = self.应用.按名称(名) {
-            return self.启动第(号 as usize);
         }
         let mut i = 0usize;
         while i < self.状态.图标数 {
@@ -6810,6 +6834,11 @@ impl 桌面 {
         if let Some(应用) = 项.应用 {
             return self.启动第(应用 as usize);
         }
+        /* 快捷方式指向的应用不在 /run：如实告知，不伪造启动成功。 */
+        if !项.是目录 && 项.名称.取().ends_with(".desktop") {
+            self.推通知("快捷方式目标不存在");
+            return 动作::无;
+        }
         if 项.显示名() == "此电脑" {
             return self.启动命名("文件管理器");
         }
@@ -7397,25 +7426,19 @@ impl 桌面 {
         }
     }
 
-    /// 归档里存的是未经修改的 PNG 字节；取它的偏移/长度交运行时解码器。
+    /// 壁纸文件就是未经修改的 PNG；整个文件交运行时解码器。
     fn 解码内置壁纸(&self, 序: usize) -> Option<(&'static [u32], u32, u32)> {
         if 序 >= self.壁纸路径数 {
             return None;
         }
-        let 虚拟 = self.壁纸内置路径[序];
-        let 全 = 虚拟.取();
-        let 包 = 全.split('#').next().unwrap_or(全);
-        let pb = 包.as_bytes();
-        if pb.len() + 1 >= 128 {
+        let 路径 = self.壁纸内置路径[序];
+        let pb = 路径.取().as_bytes();
+        if pb.len() + 1 >= 256 {
             return None;
         }
-        let mut 路 = [0u8; 128];
+        let mut 路 = [0u8; 256];
         路[..pb.len()].copy_from_slice(pb);
-        aura_runtime_2::解码PNG范围(
-            &路[..=pb.len()],
-            self.壁纸内置偏移[序],
-            self.壁纸内置长度[序] as usize,
-        )
+        aura_runtime_2::解码PNG(&路[..=pb.len()])
     }
 
     fn 刷新位置选择器(&mut self) {
@@ -9400,6 +9423,44 @@ fn 拼路径(前缀: &str, 名: &str) -> 文本<路径容量> {
         路径.追加(c);
     }
     路径
+}
+
+/// 读 `.desktop` 快捷方式正文里的 `target=` 字段（去掉首尾空白与开头 `/`）。
+/// 文件不存在/读失败/没有该字段都返回 `None`。
+fn 读快捷方式目标(宿主: &mut dyn 宿主, 目录: &str, 名: &str) -> Option<文本<路径容量>> {
+    const 上限: usize = 512;
+    let 全路径 = 拼路径(目录, 名);
+    let 长 = (宿主.文件长度(全路径.取()) as usize).min(上限);
+    if 长 == 0 {
+        return None;
+    }
+    let mut 内容 = [0u8; 上限];
+    let 读 = 宿主.读文件范围(全路径.取(), 0, &mut 内容[..长]).min(上限);
+    let 文 = core::str::from_utf8(&内容[..读]).ok()?;
+    for 行 in 文.lines() {
+        if let Some(值) = 行.trim().strip_prefix("target=") {
+            let 值 = 值.trim().trim_start_matches('/');
+            if 值.is_empty() {
+                return None;
+            }
+            let mut 出 = 文本::<路径容量>::空();
+            return if 出.设(值) { Some(出) } else { None };
+        }
+    }
+    None
+}
+
+/// 清单里按包路径查找（忽略开头的 `/`，扫描结果与快捷方式写法可能不一致）。
+fn 清单按路径(清单: &应用清单, 路径: &str) -> Option<u32> {
+    let 目标 = 路径.trim_start_matches('/');
+    for i in 0..清单.用量() {
+        if let Some(项) = 清单.取(i as u32) {
+            if 项.路径.取().trim_start_matches('/') == 目标 {
+                return Some(i as u32);
+            }
+        }
+    }
+    None
 }
 
 fn 首字(文本: &str) -> &str {

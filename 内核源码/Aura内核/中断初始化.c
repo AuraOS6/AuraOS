@@ -427,11 +427,13 @@ static void program_ioapic(uint8_t bsp_lapic_id) {
 
 // APIC初始化
 void apic_init(void) {
-    /* 只屏蔽 8259 的 IRQ1-15(键鼠等改走 IO-APIC), 保留 IRQ0(PIT 时钟)。
-       0xFE=1111 1110 → 只 mask IRQ1-7; 0xFF mask 从片 IRQ8-15 全部。
-       PIT 中断经 8259 IRQ0 → LVT0(ExtINT) 送达向量32, 驱动调度器/顶栏。 */
+    /* 全屏蔽 8259：PIT(IRQ0) 已由 program_ioapic 路由到 IO-APIC 向量32，
+       键盘/鼠标也走 IO-APIC 向量33/44。旧实现同时保留 IRQ0 经 8259→LVT0
+       的 ExtINT 路径，PIT 每个脉冲会从 IO-APIC 与 8259 各投递一次向量32，
+       造成双倍 tick、双倍 VM-exit 与潜在的重复 EOI/重入。这里只保留
+       IO-APIC 一条路径。 */
     __asm__ __volatile__ (
-        "movb $0xFE, %al\n"
+        "movb $0xFF, %al\n"
         "outb %al, $0x21\n"
         "movb $0xFF, %al\n"
         "outb %al, $0xA1\n"
@@ -466,12 +468,11 @@ void apic_init(void) {
     volatile uint32_t *svr = (volatile uint32_t *)(apic_base + 0xF0);
     *svr = (*svr & ~0x1FF) | 0x100 | 0xFF;  // 使能APIC，设置Spurious Vector
 
-    /* 恢复 LVT0 = ExtINT(delivery=111=0x700, unmasked), 接收 8259 INTR。
-       这样 PIT(IRQ0) 经 8259 → LVT0 ExtINT 以向量32 送达 CPU, 驱动时钟中断。
-       键鼠走 IO-APIC(IRQ1->33/IRQ12->44), 8259 的 IRQ1-15 已 mask 不冲突。 */
+    /* LVT0 保持 mask 的 ExtINT：时钟/键鼠/鼠标全部走 IO-APIC，禁止 8259
+       ExtINT 再把同一 PIT 脉冲重复投递到向量32。 */
     volatile uint32_t *lvt0 = (volatile uint32_t *)(apic_base + 0x350);
     volatile uint32_t *lvt1 = (volatile uint32_t *)(apic_base + 0x360);
-    *lvt0 = 0x700;     // ExtINT, unmasked (接收 8259 的 PIT 时钟)
+    *lvt0 = 0x10700;   // ExtINT, masked (计数/时钟统一走 IO-APIC)
     *lvt1 = 0x400;     // NMI，unmasked
 
     // 读取 BSP LAPIC ID 用于 IO-APIC 目标

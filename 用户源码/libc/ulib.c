@@ -213,7 +213,7 @@ void  *memmove(void *d, const void *s, size_t n) {
     unsigned char *a = d; const unsigned char *b = s;
     if (a < b) while (n--) *a++ = *b++; else { a += n; b += n; while (n--) *--a = *--b; } return d;
 }
-/* : 补 memcmp —— 媒体/图像解码器.c(PNG/BMP 魔数判别)等上层需要,
+/* : 补 memcmp —— 服务/媒体/图像解码器.c(PNG/BMP 魔数判别)等上层需要,
    原先 libc 未实现、内核导出表也未登记, 加载期会报"未解析符号: memcmp"。 */
 int memcmp(const void *a, const void *b, size_t n) {
     const unsigned char *x = (const unsigned char *)a;

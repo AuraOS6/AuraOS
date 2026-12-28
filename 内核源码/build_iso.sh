@@ -25,9 +25,6 @@ OUT_ROOT="$REPO_ROOT/编译产物"
 KERNEL="$OUT_ROOT/内核构建/AuraOS-kernel.elf"
 ISO_DIR="$OUT_ROOT/镜像暂存"
 ISO="${ISO_OUT:-$OUT_ROOT/AuraOS.iso}"
-if [ "${AURA_MATERIAL:-0}" = 1 ]; then
-    ISO="$OUT_ROOT/AuraOS-Material.iso"
-fi
 MANIFEST="$OUT_ROOT/内核构建/fs_manifest.h"
 
 # [瘦身] 纯命令行版开关: 设为 1 时, ISO 只含 内核 + 终端 tty(含命令包等),
@@ -270,9 +267,11 @@ fi
 # 桌面启动时扫描 /run 下每个应用自己的目录并读取 <应用名>.aua。
 # 不再往 /usr/root/zm 复制整套应用包；那里只保留用户普通桌面文件。
 # GRUB 模块上限61，五个应用各一个模块，总计54。
+# 【2026-12-28 包管理器】计算器不再预装 —— 改为"预置安装包"放 run/安装包/，
+#   由终端 `pkg install /run/安装包/计算器.aua` 装到 run/计算器/（见下方 6x2b）。
 if [ "$CONSOLE_ONLY" != 1 ]; then
     _zm_n=0
-    for _z in "Aura任务管理器" "设置" "文件管理器" "计算器" "记事本"; do
+    for _z in "任务管理器" "设置" "文件管理器" "记事本"; do
         # 清掉旧版构建留在暂存区的快捷方式副本，应用只在 /run 存一份真实文件。
         rm -f "$ISO_DIR/usr/root/zm/$_z.aua"
         _src="$APP_RUN_ROOT/$_z/$_z.aua"
@@ -289,6 +288,47 @@ if [ "$CONSOLE_ONLY" != 1 ]; then
         MODULE_LINES="${MODULE_LINES}    module_string: run/${_z}/${_z}.aua"$'\n'
         echo "  安装目录: run/$_z/$_z.aua"
     done
+fi
+
+# ---------- 6x2b. 包管理器命令包 run/命令/pkg.ml + 预置安装包 run/安装包/*.aua ----------
+# 包管理器程序本身（应用产物/包管理器/包管理器.aua，hidden=1）装成命令包 pkg.ml：
+#   终端内置命令 pkg 按路径 run/命令/pkg.ml 同步加载它（.ml 内容就是 .aua，
+#   加载器按 AURA 魔数识别，不看后缀）。
+# 安装包目录 run/安装包/ 里放的是【未被安装的安装包】：用户不输入 pkg install
+#   就不会落到 run/<应用名>/，桌面上也不会出现图标。
+if [ "$CONSOLE_ONLY" != 1 ]; then
+    _pkgmgr="$APP_RUN_ROOT/包管理器/包管理器.aua"
+    if [ -f "$_pkgmgr" ]; then
+        mkdir -p "$ISO_DIR/${SW_DIR_NAME}/命令"
+        cp "$_pkgmgr" "$STAGE_DIR/pkg.ml"
+        cp "$STAGE_DIR/pkg.ml" "$ISO_DIR/${SW_DIR_NAME}/命令/pkg.ml"
+        MODULE_LINES="${MODULE_LINES}    module_path: odd(1:):/${SW_DIR_NAME}/命令/pkg.ml"$'\n'
+        MODULE_LINES="${MODULE_LINES}    module_string: ${SW_DIR_NAME}/命令/pkg.ml"$'\n'
+        echo "  命令包: run/命令/pkg.ml (包管理器)"
+    else
+        echo "  !! 缺少 $_pkgmgr —— 终端 pkg 命令不可用" >&2
+    fi
+    # 包管理器主程序本身也装成【可见应用】run/包管理器/包管理器.aua（目录名==文件名），
+    # 这样开始菜单出现"包管理器"，双击由桌面内置安装向导（码 5）打开图形安装界面。
+    if [ -f "$STAGE_DIR/pkg.ml" ]; then
+        mkdir -p "$ISO_DIR/${SW_DIR_NAME}/包管理器"
+        cp "$STAGE_DIR/pkg.ml" "$ISO_DIR/${SW_DIR_NAME}/包管理器/包管理器.aua"
+        MODULE_LINES="${MODULE_LINES}    module_path: odd(1:):/${SW_DIR_NAME}/包管理器/包管理器.aua"$'\n'
+        MODULE_LINES="${MODULE_LINES}    module_string: ${SW_DIR_NAME}/包管理器/包管理器.aua"$'\n'
+        echo "  包管理器应用: run/包管理器/包管理器.aua（开始菜单 → 图形安装向导）"
+    fi
+    _pkgdir="$ISO_DIR/${SW_DIR_NAME}/安装包"
+    mkdir -p "$_pkgdir"
+    _calc="$APP_RUN_ROOT/计算器/计算器.aua"
+    if [ -f "$_calc" ]; then
+        cp "$_calc" "$STAGE_DIR/pkg_calc.aua"
+        cp "$STAGE_DIR/pkg_calc.aua" "$_pkgdir/计算器.aua"
+        MODULE_LINES="${MODULE_LINES}    module_path: odd(1:):/${SW_DIR_NAME}/安装包/计算器.aua"$'\n'
+        MODULE_LINES="${MODULE_LINES}    module_string: ${SW_DIR_NAME}/安装包/计算器.aua"$'\n'
+        echo "  预置安装包: run/安装包/计算器.aua"
+    else
+        echo "  !! 缺少 $_calc —— 计算器安装包未预置" >&2
+    fi
 fi
 
 # 桌面菜单项只在桌面包真的进镜像时才生成 —— 否则 GRUB 会引导一个不存在的
@@ -397,6 +437,101 @@ else
     echo "   (跳过第二张终端背景: 未找到 终端源码/终端模块/背景2.bin)"
 fi
 
+# ---------- 6x. 桌面资源：按桌面分目录暂存，随 rootfs.pack 进 VFS ----------
+# 两套桌面各自的图标/壁纸资源默认启动不互通，并且都在自己目录里**保留源码目录结构**：
+#   /run/Aura桌面2.0/Aura桌面资源/Aura桌面图标|Aura壁纸/**.png
+#   /run/Material桌面/Aura桌面资源/{同样的图标目录 + 它自己的 Aura壁纸 + 图标/字形数据}
+# 这里只剩桌面自己的图标（开始菜单/搜索/通知/控制中心/回收站/此电脑/文本文档/电池/磁盘…）；
+# 各软件自己的图标（含文件管理器的用户目录图标与文件夹字形、设置的分页图标）跟随应用
+# 放在 run/<应用>/图标/（见 6x4）。目录与文件名就是源码里的样子，
+# 桌面包里 图标池::目录图标文件 与本布局一一对应。
+AURA_RES_SRC="$SCRIPT_DIR/../用户源码/Aura桌面2.0/Aura桌面资源"
+
+# 按源码结构拷桌面自带图标：Aura桌面图标
+copy_icon_tree() {
+    local src="$1" dst="$2" sub _f
+    for sub in "Aura桌面图标"; do
+        [ -d "$src/$sub" ] || continue
+        mkdir -p "$dst/$sub"
+        for _f in "$src/$sub"/*.png; do
+            [ -f "$_f" ] || continue
+            cp -f "$_f" "$dst/$sub/"
+        done
+    done
+}
+
+# 按文件名自然序拷壁纸（壁纸1..壁纸20），保证 VFS 列举顺序与源码一致
+copy_walls() {
+    local src="$1" dst="$2" _f _n=0
+    [ -d "$src" ] || { echo "壁纸目录不存在: $src" >&2; return 0; }
+    mkdir -p "$dst"
+    while IFS= read -r _f; do
+        [ -n "$_f" ] || continue
+        cp -f "$_f" "$dst/"
+        _n=$((_n + 1))
+    done < <(find "$src" -maxdepth 1 -type f -iname '*.png' -print | sort -V)
+    echo "  壁纸: $_n 张 → $dst/"
+}
+
+if [ -d "$AURA_RES_SRC" ]; then
+    _native_res="$ISO_DIR/run/Aura桌面2.0/Aura桌面资源"
+    copy_icon_tree "$AURA_RES_SRC" "$_native_res"
+    copy_walls "$AURA_RES_SRC/Aura壁纸" "$_native_res/Aura壁纸"
+    echo "  Aura 桌面资源 → $_native_res/"
+fi
+if [ "${AURA_MATERIAL:-0}" = 1 ]; then
+    _mat_res="$ISO_DIR/run/Material桌面/Aura桌面资源"
+    # Material 桌面用同一套图标文件名（图标池槽位一致），但只读它自己的目录：
+    # 这里给它一份独立拷贝，两套桌面互不读取对方的资源目录。
+    if [ -d "$AURA_RES_SRC" ]; then
+        copy_icon_tree "$AURA_RES_SRC" "$_mat_res"
+    fi
+    copy_walls "$OUT_ROOT/Material/壁纸" "$_mat_res/Aura壁纸"
+    for _mf in "原版图标.bin" "原版字体.bin"; do
+        _src="$OUT_ROOT/Material/Aura桌面2.0/Aura桌面主程序2.0/src/$_mf"
+        [ -f "$_src" ] || _src="$OUT_ROOT/Material/Aura桌面2.0/Aura运行时2.0/src/$_mf"
+        [ -f "$_src" ] && cp -f "$_src" "$_mat_res/$_mf"
+    done
+    echo "  Material 桌面资源 → $_mat_res/"
+fi
+
+# ---------- 6x4. 应用自带图标: run/<应用>/图标/** ----------
+# 【每个软件的资源在自己的目录里】源码 <应用目录>/图标/**，安装后 /run/<应用>/图标/**。
+# 桌面包里的图标池对这些槽位写死绝对路径（如 /run/设置/图标/设置.png），
+# 不再从桌面自己的 Aura桌面资源 里取别的软件的图标。
+#   系统应用源码 → 运行目录名（与 build_zm.sh 封包时的 <应用>/<应用>.aua 一致）
+APP_ICON_ROOT="$SCRIPT_DIR/../用户源码/系统应用"
+copy_app_icons() {
+    local src="$1" dst="$2" _f _rel
+    [ -d "$src" ] || return 0
+    while IFS= read -r _f; do
+        [ -f "$_f" ] || continue
+        _rel="${_f#"$src"/}"
+        mkdir -p "$dst/$(dirname "$_rel")"
+        cp -f "$_f" "$dst/$_rel"
+    done < <(find "$src" -type f -print | sort -V)
+}
+if [ "$CONSOLE_ONLY" != 1 ]; then
+    # 任务管理器 / 设置 / 文件管理器 / 记事本：随 ISO 预装
+    copy_app_icons "$APP_ICON_ROOT/Aura任务管理器2.0/图标" "$ISO_DIR/run/任务管理器/图标"
+    copy_app_icons "$APP_ICON_ROOT/Aura设置2.0/图标"       "$ISO_DIR/run/设置/图标"
+    copy_app_icons "$APP_ICON_ROOT/Aura文件管理器2.0/图标" "$ISO_DIR/run/文件管理器/图标"
+    copy_app_icons "$APP_ICON_ROOT/Aura记事本2.0/图标"     "$ISO_DIR/run/记事本/图标"
+    # 计算器：本体是 run/安装包/计算器.aua，安装后落在 run/计算器/ —— 图标先就位，
+    #   用户装完就能从自己的目录读到；装到其它目录时桌面回退用包内自带图标。
+    copy_app_icons "$APP_ICON_ROOT/Aura计算器2.0/图标"     "$ISO_DIR/run/计算器/图标"
+    # 终端：应用目录是 run/Aura终端tty/（背景.bin 也在这里）
+    copy_app_icons "$SCRIPT_DIR/../终端源码/终端模块/图标" "$ISO_DIR/run/Aura终端tty/图标"
+    # 尚未实现的应用（可选源码/应用/<名>/图标/）：只有图标、还没有软件本体，
+    #   桌面上的占位图标仍按 run/<名>/图标/ 取图，将来做出应用直接落到同一目录。
+    for _opt in "$SCRIPT_DIR/../可选源码/应用"/*/; do
+        [ -d "$_opt" ] || continue
+        _on="$(basename "$_opt")"
+        copy_app_icons "$_opt/图标" "$ISO_DIR/run/$_on/图标"
+    done
+    echo "  应用图标 → run/<应用>/图标/（任务管理器/设置/文件管理器/记事本/计算器/终端/可选应用）"
+fi
+
 # ---------- 6y. 根文件系统包 rootfs/rootfs.pack ----------
 # 【2026-11-02 单一真值源】VFS 根下的目录树全部来自这里:
 #   · 一级目录(auraos/run/usr/boot)、账户目录与标准子目录、/etc 配置
@@ -413,6 +548,12 @@ DEB_SRC="$SCRIPT_DIR/../用户源码/deb包"
 # 2026-11-02: 账户/目录名统一小写 —— 管理员账户 = root，子目录 = zm/wd/xz/tp/sp/yy。
 AURA_ACCOUNTS="${AURA_ACCOUNTS:-root|管理员}"
 AURA_USER_SUBDIRS="${AURA_USER_SUBDIRS:-zm wd xz tp sp yy}"
+# 桌面只显示快捷方式：预装应用的 .desktop 由下面的 python 写进账户桌面目录。
+# 【2026-12-28】计算器不在列表里 —— 它是"预置安装包"，由用户 pkg install 安装后
+#   由包管理器自己写 usr/root/zm/计算器.desktop（未安装前桌面上不应出现图标）。
+if [ "$CONSOLE_ONLY" != 1 ]; then
+    AURA_DESKTOP_APPS="${AURA_DESKTOP_APPS:-任务管理器 设置 文件管理器 记事本 终端 此电脑 浏览器 照片 绘图 软件商店 回收站}"
+fi
 
 if [ "${ROOTFS:-1}" = 1 ]; then
     ROOTFS_PACK="$ISO_DIR/rootfs/rootfs.pack"
@@ -422,11 +563,12 @@ if [ "${ROOTFS:-1}" = 1 ]; then
         ROOTFS_ITEMS="$(cd "$ROOTFS_SRC" && find . -type f -printf '%P\n' | sort)"
     fi
     AURA_ACCOUNTS="$AURA_ACCOUNTS" AURA_USER_SUBDIRS="$AURA_USER_SUBDIRS" \
+    AURA_DESKTOP_APPS="$AURA_DESKTOP_APPS" AURA_APP_RUN_ROOT="$APP_RUN_ROOT" \
     ROOTFS_ITEMS="$ROOTFS_ITEMS" \
-    python3 - "$ROOTFS_PACK" "$SCRIPT_DIR" "$ROOTFS_SRC" "$EXTRA_ASSET_ROOT" "$DEB_SRC" << 'RPEOF'
+    python3 - "$ROOTFS_PACK" "$SCRIPT_DIR" "$ROOTFS_SRC" "$EXTRA_ASSET_ROOT" "$DEB_SRC" "$ISO_DIR/run" << 'RPEOF'
 import sys, os, re, glob
 
-out, kdir, src, extra, debsrc = sys.argv[1:6]
+out, kdir, src, extra, debsrc, res_root = sys.argv[1:7]
 items = os.environ.get('ROOTFS_ITEMS', '').split()
 accounts = os.environ.get('AURA_ACCOUNTS', 'root|管理员').split()
 subdirs = os.environ.get('AURA_USER_SUBDIRS', 'zm wd xz tp sp yy').split()
@@ -451,6 +593,22 @@ for acct in accounts:
     add_dir('usr/%s' % name)
     for sub in subdirs:
         add_dir('usr/%s/%s' % (name, sub))
+
+# --- 1b) 预装应用桌面快捷方式 ---
+#   桌面只显示 usr/<账户>/<桌面目录>/ 下的 .desktop 文件，正文 target= 指向真实包。
+#   有图标的系统应用都生成桌面图标；即使对应 .aua 还没构建（如浏览器/照片/绘图/
+#   软件商店），也保留图标占位，桌面点击时如实提示尚未安装。
+dapps = os.environ.get('AURA_DESKTOP_APPS', '').split()
+dapp_root = os.environ.get('AURA_APP_RUN_ROOT', res_root)
+if accounts and dapps:
+    dacct = accounts[0].split('|')[0].strip()
+    dzm = subdirs[0] if subdirs else 'zm'
+    for app in dapps:
+        pkg_dir = app
+        if app == '终端' and not os.path.isfile(os.path.join(res_root, app, app + '.aua')):
+            pkg_dir = 'Aura终端tty'
+        body = ('name=%s\ntarget=/run/%s/%s.aua\n' % (app, pkg_dir, pkg_dir)).encode('utf-8')
+        add_file('usr/%s/%s/%s.desktop' % (dacct, dzm, app), body)
 
 # --- 2) 系统目录骨架 + 真实模块字节(名字取自构建期清单, 内容取真实 .o) ---
 for d in ('auraos', 'auraos/aurakl', 'auraos/aurakl/内核组件',
@@ -528,6 +686,35 @@ for rel in items:
         continue
     add_file(rel, open(full, 'rb').read())
 
+# --- 5b) 桌面资源(按桌面分目录, 保留源码子目录): 随 rootfs.pack 单模块进 VFS ---
+def _自然序(名):
+    # 壁纸1.png..壁纸20.png 按数字排序，保证 VFS 列举顺序与源码目录一致
+    return [int(t) if t.isdigit() else t for t in re.split(r'(\d+)', 名)]
+
+if os.path.isdir(res_root):
+    for desk in ('Aura桌面2.0', 'Material桌面'):
+        d = os.path.join(res_root, desk, 'Aura桌面资源')
+        if not os.path.isdir(d):
+            continue
+        for root, _dirs, fs in os.walk(d):
+            rel = os.path.relpath(root, res_root).replace(os.sep, '/')
+            add_dir('run/' + rel)
+            for fn in sorted(fs, key=_自然序):
+                fp = os.path.join(root, fn)
+                add_file('run/%s/%s' % (rel, fn), open(fp, 'rb').read())
+
+# --- 5c) 应用自带资源(run/<应用>/图标/**): 每个软件的资源都在自己的目录里 ---
+if os.path.isdir(res_root):
+    for 应用目录 in sorted(os.listdir(res_root)):
+        d = os.path.join(res_root, 应用目录, '图标')
+        if not os.path.isdir(d):
+            continue
+        for root, _dirs, fs in os.walk(d):
+            rel = os.path.relpath(root, res_root).replace(os.sep, '/')
+            add_dir('run/' + rel)
+            for fn in sorted(fs, key=_自然序):
+                add_file('run/%s/%s' % (rel, fn), open(os.path.join(root, fn), 'rb').read())
+
 # --- 6) 写包: HDPK1 + 目录行("路径/ 0") + 文件行("路径 长度") + 空行 + 数据 ---
 lines, data = [], b''
 for d in dirs:
@@ -591,79 +778,6 @@ if [ "$DT_ASSETS" = 1 ] && [ -d "$EXTRA_ASSET_ROOT/Aura壁纸" ]; then
         _wp_n=$((_wp_n + 1))
     done
     echo "  桌面壁纸: ${_wp_n} 张 → ${SW_DIR_NAME}/Aura壁纸/"
-fi
-
-# ---------- 6z4. Rust 桌面资源：目录发现的 PNG 壁纸 + 固定槽位图标 ----------
-# 不编译进二进制，原图作为 VFS 模块直接进 /run/Aura桌面资源；运行时用
-# 用户源码/媒体/图像解码器.c 解码，切换壁纸无需重新打包壁纸像素表。
-AURA_RES_SRC="$SCRIPT_DIR/../用户源码/Aura桌面2.0/Aura桌面资源"
-if [ -d "$AURA_RES_SRC" ]; then
-    # 扁平 ASCII 文件名：避免 GRUB module2 对空格/多级中文路径解析差异。
-    # 壁纸由资源目录现扫，不写死数量或文件名；顺序按自然序号，wall1..wallN。
-    WALL_DIR="$AURA_RES_SRC/Aura壁纸"
-    if [ "${AURA_MATERIAL:-0}" = 1 ]; then
-        WALL_DIR="$OUT_ROOT/Material/壁纸"
-    fi
-    WALL_FILES=()
-    while IFS= read -r _wf; do
-        [ -n "$_wf" ] && WALL_FILES+=("$_wf")
-    done < <(find "$WALL_DIR" -maxdepth 1 -type f -iname '*.png' -print | sort -V)
-    # 图标固定槽位 res00..res37。
-    ICON_FILES=(
-        "用户目录文件图标/主文件夹.png" "Aura桌面图标/文件夹.png" "用户目录文件图标/文档.png"
-        "用户目录文件图标/图片.png" "用户目录文件图标/音乐.png" "用户目录文件图标/下载.png"
-        "用户目录文件图标/视频.png" "Aura桌面图标/回收站.png" "Aura桌面图标/文本文档.png"
-        "Aura桌面图标/设置里的功能的图标/主题.png" "Aura桌面图标/设置里的功能的图标/时间.png"
-        "Aura桌面图标/设置里的功能的图标/显示设置.png" "Aura桌面图标/设置里的功能的图标/睡眠与休眠.png"
-        "Aura桌面图标/设置里的功能的图标/系统.png" "Aura桌面图标/设置里的功能的图标/系统升级.png"
-        "Aura桌面图标/设置里的功能的图标/设备与打印机.png" "Aura桌面图标/设置里的功能的图标/设备与驱动 .png"
-        "Aura桌面图标/设置里的功能的图标/账户.png" "Aura桌面图标/设置里的功能的图标/辅助与功能.png"
-        "Aura桌面图标/设置里的功能的图标/键盘.png" "Aura桌面图标/设置里的功能的图标/鼠标.png"
-        "Aura桌面图标/控制中心.png" "Aura桌面图标/任务管理器.png" "Aura桌面图标/终端.png"
-        "Aura桌面图标/设置.png" "Aura桌面图标/此电脑.png" "Aura桌面图标/浏览器.png"
-        "Aura桌面图标/照片.png" "Aura桌面图标/绘图.png" "Aura桌面图标/计算器.png"
-        "Aura桌面图标/记事本.png" "Aura桌面图标/软件商店.png" "Aura桌面图标/开始菜单.png"
-        "Aura桌面图标/任务视图.png" "Aura桌面图标/搜索.png" "Aura桌面图标/通知.png"
-        "Aura桌面图标/电池.png" "Aura桌面图标/磁盘.png"
-    )
-    _dst="$ISO_DIR/run/aura_res"
-    mkdir -p "$_dst"
-    # GRUB 的 module2 列表在当前虚拟机只能稳定送入前 61 个。壁纸仍按原 PNG
-    # 字节保存（不转码、不硬编码），但每 4 张组成一个 AURAWAL1 归档模块：
-    # 原图不丢字节绝对路径信息由归档索引给出，桌面运行时读区间交同一个解码器。
-    _wall_n="${#WALL_FILES[@]}"
-    _pack_n=0
-    for ((_start=0; _start<_wall_n; _start+=4)); do
-        _pack_n=$((_pack_n + 1))
-        _pack_name="$(printf 'wallpapers%02d.pack' "$_pack_n")"
-        python3 - "$_dst/$_pack_name" "${WALL_FILES[@]:_start:4}" <<'PYWALL'
-import sys, struct
-out, srcs = sys.argv[1], sys.argv[2:]
-payload = bytearray()
-entries = []
-for src in srcs:
-    data = open(src, 'rb').read()
-    entries.append((12 + 8 * len(srcs) + len(payload), len(data)))
-    payload += data
-with open(out, 'wb') as f:
-    f.write(b'AURAWAL1' + struct.pack('<I', len(entries)))
-    for off, size in entries:
-        f.write(struct.pack('<II', off, size))
-    f.write(payload)
-PYWALL
-        MODULE_LINES="${MODULE_LINES}    module_path: odd(1:):/run/aura_res/${_pack_name}"$'\n'
-        MODULE_LINES="${MODULE_LINES}    module_string: run/aura_res/${_pack_name}"$'\n'
-    done
-    for _fi in "${!ICON_FILES[@]}"; do
-        _rf="$AURA_RES_SRC/${ICON_FILES[$_fi]}"
-        [ -f "$_rf" ] || { echo "缺少资源: $_rf" >&2; exit 1; }
-        _rn="$(printf 'res%02d.png' "$_fi")"
-        cp -f "$_rf" "$_dst/$_rn"
-        MODULE_LINES="${MODULE_LINES}    module_path: odd(1:):/run/aura_res/${_rn}"$'\n'
-        MODULE_LINES="${MODULE_LINES}    module_string: run/aura_res/${_rn}"$'\n'
-    done
-    [ "$_wall_n" -gt 0 ] || { echo "Aura壁纸目录没有 PNG" >&2; exit 1; }
-    echo "  Aura 桌面资源: ${_wall_n} 张壁纸原图 → ${_pack_n} 个 AURAWAL1 归档 + 38 张图标 → run/aura_res/"
 fi
 
 # ---------- 6z2. 桌面应用: run/软件/*.html ----------

@@ -1,6 +1,6 @@
 #!/bin/bash
 # ============================================================================
-# 一键构建：用户态应用(.aua) → 终端 → 桌面 → 内核 → ISO
+# 一键构建：用户态应用(.aua) → 终端 → 桌面 → Material 桌面 → 内核 → ISO
 # ----------------------------------------------------------------------------
 # 用法：
 #   bash 脚本工具/build_all.sh          完整构建
@@ -81,17 +81,20 @@ else
     echo "=== 2c) 跳过 Rust 内置应用（未找到 cargo）==="
 fi
 
+# 2d) Material 桌面（可选源码）默认不再参与构建：一次 make 只产出 Aura桌面2.0 单桌面 ISO。
+#     仍可选单独构建：make material-iso（见 项目文档/入门指南/构建与运行.md）。
+MATERIAL=0
+
 step "3) 内核：编译" "$LOG_DIR/内核.log" make -C "$KRN"
 
 echo "=== 4) 打包 ISO ==="
-if MINI_GUI=1 MINI_GUI_EXTRA='' make -C "$KRN" iso > "$LOG_DIR/镜像.log" 2>&1; then
-    echo "  OK"
-    grep -aE 'ISO 镜像生成完成' "$LOG_DIR/镜像.log" | head -3
-else
+if ! env MINI_GUI=1 MINI_GUI_EXTRA= make -C "$KRN" iso > "$LOG_DIR/镜像.log" 2>&1; then
     echo "  !! ISO 构建失败 —— 日志尾部："
     tail -20 "$LOG_DIR/镜像.log"
     exit 1
 fi
+echo "  OK"
+grep -aE 'ISO 镜像生成完成' "$LOG_DIR/镜像.log" | head -3
 
 echo
 echo "=== 全部完成 ==="

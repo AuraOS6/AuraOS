@@ -52,8 +52,6 @@ make            # 用户态应用 → 终端 → Rust 桌面 → 内核 → ISO
 
 生成的镜像位于 `编译产物/AuraOS.iso`，中间编译产物也统一放在 `编译产物/`。根 `make` 产出的 ISO 是精简桌面集，包含文本终端、Rust 桌面及五个内置应用（任务管理器、设置、文件管理器、计算器、记事本）；`make clean` 会清理中间产物但保留最终 ISO。使用 VirtualBox 启动（需要已有名为 `AuraOS` 的虚拟机）：
 
-**直接下载最新镜像：** [AuraOS.iso（约 67 MB）](https://github.com/AuraOS6/AuraOS/raw/refs/heads/main/%E7%BC%96%E8%AF%91%E4%BA%A7%E7%89%A9/AuraOS.iso)
-
 ```powershell
 powershell -ExecutionPolicy Bypass -File 脚本工具\run_vm.ps1 -VmName "AuraOS" -Headless
 ```
@@ -73,11 +71,12 @@ AuraOS/
 │  └─ Makefile、build_iso.sh、linker.ld
 ├─ 用户源码/
 │  ├─ libc/、crt0.c、link_user.ld、pack_aura.sh
-│  ├─ Aura桌面2.0/           Rust 桌面 workspace（含独立共享引擎服务 crate）
-│  ├─ 服务/（含本地 deb 安装器 debin.c）、媒体/、工具/、测试/、icons/、图标资源/、rootfs/
-│  └─ Makefile、build_aura2.sh、build_engine.sh、build_zm.sh
+│  ├─ Aura桌面2.0/           Rust 桌面 workspace（运行时、桌面主程序、图标资源/、Aura桌面资源/）
+│  ├─ 系统应用/               五个系统应用（各自含 入口 子文件夹与 图标/）
+│  ├─ 服务/（含独立共享引擎 Aura图形引擎2.0/、媒体解码库 媒体/、本地 deb 安装器 debin.c）、工具/、测试/、rootfs/
+│  └─ Cargo.toml、Cargo.lock（Rust workspace 根）、Makefile、build_aura2.sh、build_engine.sh、build_zm.sh
 ├─ 终端源码/               终端模块、服务宿主与打包脚本
-├─ 可选源码/                  可选桌面原型（Material桌面，make material-iso 单独构建）
+├─ 可选源码/                  可选桌面原型（Material桌面）与只有图标的占位应用（应用/）
 ├─ 脚本工具/                  构建、校验、虚拟机启动与资源生成脚本
 ├─ 测试用例/                  调度器用户态测试
 ├─ 界面截图/                  终端与桌面截图
@@ -107,6 +106,8 @@ AuraOS 仍处于早期开发阶段，接口与行为会持续演进。当前版�
 3. 中间构建产物只位于 `编译产物/`，源码目录未遗留临时文件；最终 ISO 可保留。
 
 ## 许可证
+
+Copyright (C) 2026 wq
 
 本项目以 **GNU General Public License v2.0** 发布，全文见 [LICENSE](LICENSE)。
 

@@ -21,7 +21,7 @@
 #include <string.h>
 #include "libc/ulib.h"
 #include "Aura服务.h"
-#include "../媒体/视频解码器.h"
+#include "媒体/视频解码器.h"
 
 /* ---- 自包含桩：本 ELF 作为共享服务镜像被装载，必须没有任何未定义符号。
    直调路径（aura_*）只用调用方缓冲/工作区，不会触碰这些桩；它们仅供旧接口

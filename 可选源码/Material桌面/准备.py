@@ -10,8 +10,12 @@ from PIL import Image, ImageDraw, ImageFont
 
 这里 = Path(__file__).resolve().parent
 原目录 = 这里.parents[1] / '用户源码' / 'Aura桌面2.0'
+原引擎目录 = 这里.parents[1] / '用户源码' / '服务' / 'Aura图形引擎2.0'
+原系统应用 = 这里.parents[1] / '用户源码' / '系统应用'
 输出 = 这里.parents[1] / '编译产物' / 'Material'
 工作区 = 输出 / 'Aura桌面2.0'
+引擎工作区 = 输出 / '服务' / 'Aura图形引擎2.0'
+系统应用工作区 = 输出 / '系统应用'
 桌面 = 工作区 / 'Aura桌面主程序2.0/src'
 运行时 = 工作区 / 'Aura运行时2.0/src'
 壁纸 = ('晴岚', '星河', '花信', '远山', '潮汐', '流沙')
@@ -24,13 +28,34 @@ def 写入(path, data):
 
 def 准备工作区():
     # 只复制 Cargo 所需的源文件，未改动的组件沿用主线实现。
-    for 目录 in (原目录, 这里 / '覆盖'):
+    # 图形引擎已移出桌面 workspace，放在 用户源码/服务/Aura图形引擎2.0，
+    # Material 副本也按同样的相对布局放到 编译产物/Material/服务/Aura图形引擎2.0，
+    # 这样两边 Cargo.toml 里的 ../../服务/Aura图形引擎2.0 都能直接解析。
+    for 目录, 目标根, 跳过顶层 in (
+        (原目录, 工作区, ()),
+        (原引擎目录, 引擎工作区, ()),
+        (原系统应用, 系统应用工作区, ()),
+        (这里 / '覆盖', 工作区, ('Aura图形引擎2.0', 'Aura计算器2.0', 'Aura记事本2.0')),
+        (这里 / '覆盖' / 'Aura图形引擎2.0', 引擎工作区, ()),
+        (这里 / '覆盖' / 'Aura计算器2.0', 系统应用工作区 / 'Aura计算器2.0', ()),
+        (这里 / '覆盖' / 'Aura记事本2.0', 系统应用工作区 / 'Aura记事本2.0', ()),
+    ):
+        if not 目录.exists():
+            continue
         for 文件 in 目录.rglob('*'):
             if 文件.suffix not in ('.rs', '.toml', '.lock') or 'target' in 文件.parts:
                 continue
-            目标 = 工作区 / 文件.relative_to(目录)
+            相对 = 文件.relative_to(目录)
+            if 相对.parts and 相对.parts[0] in 跳过顶层:
+                continue
+            目标 = 目标根 / 相对
             目标.parent.mkdir(parents=True, exist_ok=True)
             写入(目标, 文件.read_bytes())
+    # Cargo workspace 根已上移到 用户源码/，Material 副本同样在 输出/ 根放一份。
+    for 名 in ('Cargo.toml', 'Cargo.lock'):
+        src = 这里.parents[1] / '用户源码' / 名
+        if src.exists():
+            写入(输出 / 名, src.read_bytes())
 
 
 def 准备壁纸():
@@ -327,6 +352,13 @@ def symbol(cr, name, x, y, size, color):
 
 
 def 准备图标():
+    if not os.environ.get('MATERIAL_SYMBOLS'):
+        # 图标只取决于图标字体，与源码文字无关；已生成过就直接沿用，
+        # 让没有该字体的机器也能增量重建 Material 桌面。
+        if (桌面 / '原版图标.bin').exists():
+            print('未设置 MATERIAL_SYMBOLS：沿用已生成的 原版图标.bin')
+            return
+        raise SystemExit('请通过 MATERIAL_SYMBOLS 指定本机 Material Symbols Rounded 字体文件')
     数据 = bytearray()
     名称 = ['monitor', 'files', 'settings', 'calc', 'editor', 'terminal', 'calendar',
           'clock', 'photos', 'paint', 'home', 'downloads', 'trash', 'launcher',
@@ -353,8 +385,6 @@ def 准备图标():
 
 
 if __name__ == '__main__':
-    if not os.environ.get('MATERIAL_SYMBOLS'):
-        raise SystemExit('请通过 MATERIAL_SYMBOLS 指定本机 Material Symbols Rounded 字体文件')
     准备工作区()
     准备图标()
     准备壁纸()

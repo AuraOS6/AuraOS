@@ -93,7 +93,7 @@ TERM_APP_OBJS = $(BUILD_DIR)/ZDJR/终端软件.o
 #   应用运行地址由内核地址空间分配器按窗分配（统一链接基址 BASE_LINK），
 #   不需要人工排布基址。
 # ==================== 媒体库(用户态) ====================
-# 由 内核源码/ 迁入 媒体/ 并在用户态启用:
+# 由 内核源码/ 迁入 服务/媒体/ 并在用户态启用:
 #   视频解码器.c = baseline JPEG + MJPEG AVI 解码(定点整数 IDCT: 无浮点/无 SIMD)
 #   图像解码器.c = PNG/BMP 解码(复用 解压.c 的 inflate_raw)
 #   解压.c       = DEFLATE/gzip(图像解码器 PNG 与浏览器网页 gzip 共用)
@@ -101,7 +101,7 @@ TERM_APP_OBJS = $(BUILD_DIR)/ZDJR/终端软件.o
 # 这些模块 include 内核头并调用内核导出符号(kmalloc/kfree/sys_*), 加载期由
 # 内核导出符号表绑定; printk 宏在应用侧映射为本地 printf(-Dprintk_impl=printf)。
 MEDIA_CFLAGS = $(CFLAGS) $(KDIR_INC) -Dprintk_impl=printf
-$(BUILD_DIR)/媒体/%.o: 媒体/%.c
+$(BUILD_DIR)/媒体/%.o: 服务/媒体/%.c
 	@mkdir -p "$(dir $@)"
 	$(CC) $(MEDIA_CFLAGS) -c $< -o $@
 
@@ -228,7 +228,7 @@ $(BUILD_DIR)/服务/DNS客户端.o: 服务/DNS客户端.c
 	@mkdir -p "$(dir $@)"
 	$(CC) $(CFLAGS) $(KDIR_INC) -c $< -o $@
 
-# 图像解码器/解压 在引擎目录内自带（渲染引擎自带图像解码，不借 媒体/）。
+# 图像解码器/解压 在引擎目录内自带（渲染引擎自带图像解码，不借 服务/媒体/）。
 # 它们 include 内核头 Aura内核唯一总契约头.h(kmalloc/kfree/inflate_raw), 故加内核头路径。
 $(BUILD_DIR)/dt/Aura图形渲染引擎/图像解码器.o: dt/Aura图形渲染引擎/图像解码器.c
 	@mkdir -p "$(dir $@)"
@@ -338,6 +338,28 @@ $(BUILD_DIR)/软件包服务.elf: $(SVC_PKG_OBJS) $(LIBC_OBJS)
 $(BUILD_DIR)/debin.elf: $(BUILD_DIR)/服务/debin.o $(BUILD_DIR)/服务/deb_local_payload.o $(LIBC_OBJS)
 	@mkdir -p "$(dir $@)"
 	$(LD) $(LDFLAGS) --defsym=BASE=$(BASE_LINK) -o $@ $(BUILD_DIR)/服务/debin.o $(BUILD_DIR)/服务/deb_local_payload.o $(LIBC_OBJS)
+
+# --- 包管理器（命令行前端）---
+# 产物 应用产物/包管理器/包管理器.aua，hidden=1（内部工具，不摆桌面图标）。
+# build_iso.sh 把它装成命令包 run/命令/pkg.ml；终端内置命令 pkg 按该路径同步加载。
+# 它只做"读 .aua 包头 → 复制到 run/<包名>/<包名>.aua → 写桌面快捷方式"这套通用落位，
+# 不认识任何具体应用名（安装位置与桌面扫描规则一致）。
+PKGMGR_ELF = $(BUILD_DIR)/包管理器.elf
+PKGMGR_AUA = $(APP_RUN)/包管理器/包管理器.aua
+$(BUILD_DIR)/服务/包管理器/包管理器.o: 服务/包管理器/包管理器.c
+	@mkdir -p "$(dir $@)"
+	$(CC) $(CFLAGS) -c $< -o $@
+$(PKGMGR_ELF): $(BUILD_DIR)/服务/包管理器/包管理器.o $(LIBC_OBJS)
+	@mkdir -p "$(dir $@)"
+	$(LD) $(LDFLAGS) --defsym=BASE=$(BASE_LINK) -o $@ $(BUILD_DIR)/服务/包管理器/包管理器.o $(LIBC_OBJS)
+define meta_包管理器
+name=BAOGLQ;display=包管理器;icon=2;color=0xFF455A64;version=1.0
+endef
+$(PKGMGR_AUA): $(PKGMGR_ELF) pack_aura.sh
+	@mkdir -p "$(dir $@)"
+	@echo "== 封包 .aua: $@ =="
+	$(PACK_AURA) $< $@ "$(meta_包管理器)"
+all: $(PKGMGR_AUA)
 
 # --- [瘦身] 用户态服务程序: 窗口管理服务 (迁出内核的模块) ---
 $(BUILD_DIR)/窗口管理服务.elf: $(SVC_WM_OBJS) $(LIBC_OBJS)

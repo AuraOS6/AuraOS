@@ -64,7 +64,8 @@ extern "C" {
                           x: i32, y: i32, w: u32, h: u32, argb: u32) -> i32;
     fn aura_gfx_liquid_glass(基址: *mut u32, 宽: u32, 高: u32, 跨距: u32,
                              盒x: i32, 盒y: i32, 盒宽: u32, 盒高: u32,
-                             圆角: u32, 深色: u32) -> i32;
+                             圆角: u32, 深色: u32,
+                             裁剪x0: i32, 裁剪y0: i32, 裁剪x1: i32, 裁剪y1: i32) -> i32;
     /// Ring3 下由加载器重定向到本任务堆窗；窗口像素与屏幕后备缓冲都从这里分配。
     fn kmalloc(size: usize, flags: u32) -> *mut u8;
     fn fbcon_get_fb_info(w: *mut u32, h: *mut u32, p: *mut u32, v: *mut *mut u32) -> i32;
@@ -2315,20 +2316,30 @@ impl 画布 for 屏幕画布 {
     /// 公共液态玻璃材质：Dock、开始菜单、控制中心、日历与搜索面板共用。
     fn 液态玻璃(&mut self, 盒: 矩形, 圆角: u16, 深色: bool) {
         // 液态玻璃材质由共享图形引擎服务原地绘制，两套桌面不再各自携带实现。
+        if self.裁剪x1 <= self.裁剪x0 || self.裁剪y1 <= self.裁剪y0 {
+            return;
+        }
+        /* 共享服务直接写帧缓冲，裁剪矩形必须一起传进去；否则局部重绘会
+           越过 clip 把别的玻璃面板整块覆盖（旧底图叠新玻璃 → 嵌套模糊）。 */
         unsafe {
             aura_gfx_liquid_glass(self.基址, self.宽, self.高, self.跨距像素,
                                   盒.x, 盒.y, 盒.宽, 盒.高,
-                                  圆角 as u32, 深色 as u32);
+                                  圆角 as u32, 深色 as u32,
+                                  self.裁剪x0, self.裁剪y0, self.裁剪x1, self.裁剪y1);
         }
-        let x0 = (盒.x - 液态玻璃外扩).max(0);
-        let y0 = (盒.y - 液态玻璃外扩).max(0);
-        let x1 = (盒.右() + 液态玻璃外扩 as i64).min(self.宽 as i64) as i32;
-        let y1 = (盒.下() + 液态玻璃外扩 as i64).min(self.高 as i64) as i32;
-        let mut y = y0;
-        while y < y1 {
-            self.排空累计((x1 - x0).max(0) as u32);
-            y += 1;
+        let x0 = (盒.x - 液态玻璃外扩).max(self.裁剪x0);
+        let y0 = (盒.y - 液态玻璃外扩).max(self.裁剪y0);
+        let x1 = (盒.右() + 液态玻璃外扩 as i64).min(self.裁剪x1 as i64) as i32;
+        let y1 = (盒.下() + 液态玻璃外扩 as i64).min(self.裁剪y1 as i64) as i32;
+        if x1 <= x0 || y1 <= y0 {
+            return;
         }
+        /* 玻璃是绕过画布 API 直接写后备缓冲的（C ABI 裸指针），必须自己登记
+           待呈瓦片：其他绘制都在写完后调 `标待呈`，呈现阶段只复制登记过的
+           瓦片。不登记的话这块像素永远不提交到屏幕，面板保持上一帧内容
+           （表现为"掉玻璃"，且新旧瓦片交错成 32px 宽的横向色带）。 */
+        self.标待呈(x0, y0, x1, y1);
+        self.排空累计(((x1 - x0).max(0) * (y1 - y0).max(0)) as u32);
     }
 
     /// 引擎完成一块光栅化时的提交点。屏幕双缓冲不在这里翻页：
@@ -2820,9 +2831,12 @@ pub fn 删文件(路径: &[u8]) -> bool {
 // 共约 37.4MB；省出的 4MB 留给 64MB 桌面包的窗口离屏缓冲/逻辑画布。
 // ---------------------------------------------------------------------------
 const 媒体缓冲上限: usize = 40 * 1024 * 1024;
-const 图像输出上限: usize = 3840 * 2160 * 4;   /* 约 6.5MB 输入 + 33MB 输出 <= 40MB */
+const 图像输出上限: usize = 3840 * 2160 * 4;
+/// 媒体 arena 起步容量与上限：按需扩容，不再固定吃 40MB。
+const 媒体最大容量: usize = 96 * 1024 * 1024;
 static mut 媒体基址: *mut u8 = core::ptr::null_mut();
 static mut 媒体已用: usize = 0;
+static mut 媒体容量: usize = 0;
 
 /* 共享服务库导出函数（见 Aura服务.h）；由内核装载器把符号绑到共享窗内的服务代码。 */
 extern "C" {
@@ -2839,20 +2853,38 @@ extern "C" {
 
 #[no_mangle]
 pub unsafe extern "C" fn aura_media_alloc(大小: usize, _标志: u32) -> *mut u8 {
-    if 媒体基址.is_null() {
-        媒体基址 = kmalloc(媒体缓冲上限, 1);
-        if 媒体基址.is_null() {
-            return core::ptr::null_mut();
-        }
-    }
     let 起 = (媒体已用 + 15) & !15usize;
-    match 起.checked_add(大小) {
-        Some(尾) if 尾 <= 媒体缓冲上限 => {
-            媒体已用 = 尾;
-            媒体基址.add(起)
-        }
-        _ => core::ptr::null_mut(),
+    let Some(尾) = 起.checked_add(大小) else {
+        return core::ptr::null_mut();
+    };
+    if !媒体确保(尾) {
+        return core::ptr::null_mut();
     }
+    媒体已用 = 尾;
+    媒体基址.add(起)
+}
+
+/// 按需扩容媒体 arena：起步 8MB，按实际请求涨到够用（4K 壁纸约 40MB）。
+/// 不再一次性预留 40MB —— 多个进程各占 40MB 会把内核堆吃光，
+/// 之后部分解码随机失败（图标/壁纸“有的能解、有的解不出”）。
+unsafe fn 媒体确保(需求: usize) -> bool {
+    if 需求 <= 媒体容量 {
+        return true;
+    }
+    if 需求 > 媒体最大容量 {
+        return false;
+    }
+    // 以 1MB 为单位上取整，避免翻倍扩容一次性多占一大截。
+    let 新 = (需求 + 0xFFFFF) & !0xFFFFFusize;
+    let p = kmalloc(新, 1);
+    if p.is_null() {
+        return false;
+    }
+    // 用户态没有 kfree：旧块只会在扩容时被丢弃（整机生命周期最多一两次）。
+    媒体基址 = p;
+    媒体容量 = 新;
+    媒体已用 = 0;
+    true
 }
 
 #[no_mangle]
@@ -2872,50 +2904,118 @@ pub fn 解码PNG(路径: &[u8]) -> Option<(&'static [u32], u32, u32)> {
     解码PNG范围(路径, 0, 长)
 }
 
+/// 从文件头 64 字节直接读 PNG/BMP 宽高（不依赖完整图像，避免先按小容量试解）。
+fn 图像头尺寸(头: &[u8]) -> Option<(u32, u32)> {
+    if 头.len() >= 24 && 头[0] == 0x89 && 头[1] == b'P' && 头[2] == b'N' && 头[3] == b'G' {
+        if &头[12..16] == b"IHDR" {
+            let w = u32::from_be_bytes([头[16], 头[17], 头[18], 头[19]]);
+            let h = u32::from_be_bytes([头[20], 头[21], 头[22], 头[23]]);
+            if w > 0 && h > 0 && w <= 8192 && h <= 8192 {
+                return Some((w, h));
+            }
+        }
+        return None;
+    }
+    if 头.len() >= 26 && 头[0] == b'B' && 头[1] == b'M' {
+        let w = i32::from_le_bytes([头[18], 头[19], 头[20], 头[21]]);
+        let h = i32::from_le_bytes([头[22], 头[23], 头[24], 头[25]]);
+        if w > 0 && h != 0 && h != i32::MIN {
+            let hh = if h < 0 { (-(h as i64)) as u32 } else { h as u32 };
+            if w <= 8192 && hh > 0 && hh <= 8192 {
+                return Some((w as u32, hh));
+            }
+        }
+    }
+    None
+}
+
 /// 解码 PNG 所在的文件区间（壁纸归档中的原始 PNG 字节直接交给解码服务）。
 pub fn 解码PNG范围(路径: &[u8], 偏移: u32, 长: usize) -> Option<(&'static [u32], u32, u32)> {
-    媒体内存重置();
     if 长 < 33 || 长 > 8 * 1024 * 1024 {
         return None;
     }
-    unsafe {
-        let 源 = aura_media_alloc(长, 1);
-        if 源.is_null() {
-            return None;
-        }
-        let 切片 = core::slice::from_raw_parts_mut(源, 长);
-        if 读文件范围(路径, 偏移, 切片) != 长 {
-            return None;
-        }
-        let 输出 = aura_media_alloc(图像输出上限, 1);
-        if 输出.is_null() {
-            return None;
-        }
-        let mut 宽 = 0u32;
-        let mut 高 = 0u32;
-        let mut 所需 = 0u32;
-        let 调用果 = aura_img_decode(
-            源,
-            长 as u32,
-            输出,
-            图像输出上限 as u32,
-            &mut 宽,
-            &mut 高,
-            &mut 所需,
-        );
-        if 调用果 != 0 {
-            return None;
-        }
-        /* 资源里有 3840×2160 壁纸；解码结果在输出缓冲，由壁纸池缩到持久缓冲。 */
-        if 宽 == 0 || 高 == 0 || 宽 > 3840 || 高 > 2160 {
-            return None;
-        }
-        let 数 = (宽 as usize).checked_mul(高 as usize)?;
-        if 所需 as usize != 数.checked_mul(4)? {
-            return None;
-        }
-        Some((core::slice::from_raw_parts(输出 as *const u32, 数), 宽, 高))
+    /* 先只读文件头读出宽高，算出精确输出大小再一次性申请 arena。
+       原实现先按 8MB 试解、不够再扩到 33MB；ring3 的 kfree 是空实现，
+       每次扩容都把旧块永久留在本进程 64MB 堆窗里（9MB + 13MB + 38MB ≈ 60MB），
+       再叠上屏幕后备缓冲后 38MB 申请直接失败 —— 壁纸从此永远“解码中…”。 */
+    let mut 头 = [0u8; 64];
+    let 头长 = 长.min(头.len());
+    if 读文件范围(路径, 偏移, &mut 头[..头长]) < 8 {
+        return None;
     }
+    let 期望输出 = match 图像头尺寸(&头[..头长]) {
+        Some((w, h)) => {
+            if w > 3840 || h > 2160 {
+                return None;
+            }
+            let 数 = (w as usize).checked_mul(h as usize)?;
+            let 字节 = 数.checked_mul(4)?;
+            if 字节 == 0 || 字节 > 图像输出上限 {
+                return None;
+            }
+            字节
+        }
+        None => 0,
+    };
+    /* 尺寸已知就只解一遍；头部异常时退回两遍试解。 */
+    let mut 容量表 = [8usize * 1024 * 1024, 图像输出上限];
+    let 尝试数 = if 期望输出 > 0 {
+        容量表[0] = 期望输出;
+        1
+    } else {
+        2
+    };
+    for idx in 0..尝试数 {
+        let 容量 = 容量表[idx];
+        unsafe {
+            媒体内存重置();
+            // 一次性预留 源 + 输出，避免分配中途扩容把已写入的源数据冲掉。
+            if !媒体确保(长 + 容量 + 64) {
+                continue;
+            }
+            let 源 = aura_media_alloc(长, 1);
+            if 源.is_null() {
+                continue;
+            }
+            let 切片 = core::slice::from_raw_parts_mut(源, 长);
+            if 读文件范围(路径, 偏移, 切片) != 长 {
+                return None;
+            }
+            let 输出 = aura_media_alloc(容量, 1);
+            if 输出.is_null() {
+                continue;
+            }
+            let mut 宽 = 0u32;
+            let mut 高 = 0u32;
+            let mut 所需 = 0u32;
+            let 调用果 = aura_img_decode(
+                源,
+                长 as u32,
+                输出,
+                容量 as u32,
+                &mut 宽,
+                &mut 高,
+                &mut 所需,
+            );
+            if 调用果 != 0 {
+                // 输出不够就换更大容量再来；其它错误直接失败。
+                if 所需 as usize > 容量 {
+                    continue;
+                }
+                return None;
+            }
+            /* 资源里有 3840×2160 壁纸；解码结果在输出缓冲，由壁纸池缩到持久缓冲。 */
+            if 宽 == 0 || 高 == 0 || 宽 > 3840 || 高 > 2160 {
+                return None;
+            }
+            let 数 = (宽 as usize).checked_mul(高 as usize)?;
+            if 所需 as usize != 数.checked_mul(4)? || 所需 as usize > 容量 {
+                return None;
+            }
+            return Some((core::slice::from_raw_parts(输出 as *const u32, 数), 宽, 高));
+        }
+    }
+    None
 }
 
 /// 同目录内重命名文件/目录；两条路径都必须是 NUL 结尾。
