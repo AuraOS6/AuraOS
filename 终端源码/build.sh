@@ -59,9 +59,10 @@ echo "[3/5] term_kernel_stub.o (Aura终端tty 未解析符号桩)"
 $CC $CFLAGS -c $AS_DIR/libc/term_kernel_stub.c -o "$BUILD_OUT/term_kernel_stub.o"
 echo "[4/5] Aura终端tty.o (含外壳绘制, 单一编译单元)"
 $CC $CFLAGS -c 终端模块/Aura终端tty.c -o "$BUILD_OUT/Aura终端tty.o"
+bash python/build.sh "$BUILD_OUT/python"
 echo "[5/5] link + pack"
 $LD $LDFLAGS --defsym=BASE=0x1000 -o "$BUILD_OUT/Aura终端tty.elf" \
-    "$BUILD_OUT/Aura终端tty.o" \
+    "$BUILD_OUT/python/python.o" "$BUILD_OUT/Aura终端tty.o" \
     "$BUILD_OUT/crt0.o" "$BUILD_OUT/ulib.o" "$BUILD_OUT/term_kernel_stub.o"
 # 每个应用在自己的子目录：编译产物/应用产物/<应用名>/<应用名>.aua。
 bash $AS_DIR/pack_aura.sh "$BUILD_OUT/Aura终端tty.elf" "$RUN_DIR/Aura终端tty.aua" \
