@@ -2479,18 +2479,23 @@ static int register_pack_tree(const uint8_t *d, uint32_t sz, struct dentry *root
     uint32_t used = 0;
     int n = 0;
     while (p < end && *p != '\n') {
-        /* 解析一行: "相对路径 长度" */
-        const char *sp = p;
-        while (sp < end && *sp != ' ' && *sp != '\n') sp++;
-        if (sp >= end || *sp != ' ') break;
-        int nl = (int)(sp - p);
+        /* 解析一行: "相对路径 长度"。路径本身可能含空格（如“设备与驱动 .png”），
+           所以长度字段固定在行尾：从行末回退到最后一个空格再切。
+           按第一个空格切会让这种名字的长度解析成 0，随后整段数据区错位，
+           后面的文件全部读到错位的字节（图标/壁纸解码全失败）。 */
+        const char *le = p;
+        while (le < end && *le != '\n') le++;
+        const char *sp = le;
+        while (sp > p && sp[-1] != ' ') sp--;
+        if (sp <= p || sp >= le) break;
+        int nl = (int)((sp - 1) - p);
         if (nl <= 0 || nl >= 192) break;
         char path[192];
         memcpy(path, p, nl);
         path[nl] = '\0';
         uint32_t len = 0;
-        const char *np = sp + 1;
-        while (np < end && *np >= '0' && *np <= '9') {
+        const char *np = sp;
+        while (np < le && *np >= '0' && *np <= '9') {
             uint32_t dig = (uint32_t)(*np - '0');
             /* 长度字段来自镜像、不可信，先拦十进制累乘溢出。
                原实现不设上界，len=0xFFFFFFFF 时只靠下面的 `used + len > data_left`
@@ -2520,8 +2525,7 @@ static int register_pack_tree(const uint8_t *d, uint32_t sz, struct dentry *root
             }
         }
         used += len;
-        while (np < end && *np != '\n') np++;
-        p = np + 1;
+        p = le + 1;
     }
     return n;
 }

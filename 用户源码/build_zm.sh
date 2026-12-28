@@ -24,7 +24,7 @@ mkdir -p "$BUILD_OUT" "$RUST_OUT"
 
 echo "[zm] rustc: $($CARGO --version 2>/dev/null || echo missing)"
 
-cd "$ROOT/Aura桌面2.0"
+cd "$ROOT"
 RUSTFLAGS="-C relocation-model=static -C code-model=large" \
 CARGO_PROFILE_RELEASE_LTO=false \
 CARGO_TARGET_DIR="$RUST_OUT" \
@@ -52,27 +52,28 @@ pack() {
     echo "[zm] 完成: $OUT_AUA"
 }
 
+# 图标素材属于各自应用：路径就是该应用源码目录下的 图标/，不再集中放 用户源码/icons/。
 pack libaura_taskman_2_entry.a \
-    Aura任务管理器2.0.elf "Aura任务管理器/Aura任务管理器" \
-    "name=Aura任务管理器;display=任务管理器;icon=0;color=0xFFE95420;version=2.0" \
-    "icons/任务管理器.bgra"
+    Aura任务管理器2.0.elf "任务管理器/任务管理器" \
+    "name=任务管理器;display=任务管理器;icon=0;color=0xFFE95420;version=2.0" \
+    "系统应用/Aura任务管理器2.0/图标/任务管理器.bgra"
 
 pack libaura_settings_2_entry.a \
     设置2.0.elf "设置/设置" \
     "name=设置;display=设置;icon=0;color=0xFF3584E4;version=2.0;heap_size=0x04000000" \
-    "icons/设置.bgra"
+    "系统应用/Aura设置2.0/图标/设置.bgra"
 
 pack libaura_files_2_entry.a \
     文件管理器2.0.elf "文件管理器/文件管理器" \
     "name=文件管理器;display=文件管理器;icon=0;color=0xFFFFC94A;version=2.0" \
-    "icons/文件管理器.bgra"
+    "系统应用/Aura文件管理器2.0/图标/文件管理器.bgra"
 
 pack libaura_calculator_2_entry.a \
     计算器2.0.elf "计算器/计算器" \
     "name=计算器;display=计算器;icon=0;color=0xFF2F8BFF;version=2.0" \
-    "icons/计算器.bgra"
+    "系统应用/Aura计算器2.0/图标/计算器.bgra"
 
 pack libaura_notepad_2_entry.a \
     记事本2.0.elf "记事本/记事本" \
     "name=记事本;display=记事本;icon=0;color=0xFF122F4C;version=2.0" \
-    "icons/记事本.bgra"
+    "系统应用/Aura记事本2.0/图标/记事本.bgra"

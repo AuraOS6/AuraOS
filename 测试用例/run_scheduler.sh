@@ -22,3 +22,23 @@ gcc -DUSERLAND_TEST -O1 \
     -o /tmp/aura_sched_sleep
 
 /tmp/aura_sched_sleep
+
+# 任务退出回收 / 地址判定探针：正常退出任务必须摘哈希、归还派发引用并销毁 TCB；
+# 高半区内核地址不得被 野指针判定 误判。
+gcc -DUSERLAND_TEST -O1 \
+    -I"$K" \
+    "$K/Aura调度引擎.c" \
+    "$ROOT/测试用例/scheduler_exit.c" \
+    -o /tmp/aura_sched_exit
+
+/tmp/aura_sched_exit
+
+# 多任务长睡眠压力探针：96 个任务同时睡 100ms，强制走每核唤醒堆溢出链与
+# 三色轮老化路径。全部任务必须至少运行一次，且无插入失败/唤醒丢弃。
+gcc -DUSERLAND_TEST -O1 \
+    -I"$K" \
+    "$K/Aura调度引擎.c" \
+    "$ROOT/测试用例/scheduler_stress.c" \
+    -o /tmp/aura_sched_stress
+
+/tmp/aura_sched_stress

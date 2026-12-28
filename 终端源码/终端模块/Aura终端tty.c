@@ -7185,6 +7185,19 @@ static int cmd_install(int argc, char **argv) {
     return rc;
 }
 
+/* 包管理器 - pkg：同步加载独立包管理器程序 run/命令/pkg.ml
+   安装/卸载逻辑全部在包里，终端只负责按路径加载 —— 避免两处实现漂移。 */
+static int cmd_pkg(int argc, char **argv) {
+    const char *prog = "run/命令/pkg.ml";
+    int fd = sys_open(prog, O_RDONLY, 0);
+    if (fd < 0) {
+        printf("包管理器未安装: %s\n", prog);
+        return 1;
+    }
+    sys_close(fd);
+    return run_aura_app(prog, argc, argv);
+}
+
 /* 直接运行 .aua 文件 */
 static int cmd_run(int argc, char **argv) {
     if (argc < 2) {
@@ -9908,6 +9921,7 @@ static struct cmd_entry cmd_table[] = {
     { "apt", "软件包", "软件包管理",          cmd_apt,         0, 256, 0, .cat="软件包" },
     { "dpkg", "安装包", "安装包管理",          cmd_instpkg,     1, 256, 0 },
     { "install", "安装", "安装.aua应用",       cmd_install,     1, 256, 0 },
+    { "pkg", "包管理", "包管理器: install/remove/list/info", cmd_pkg, 0, 256, 0 },
     { "run", "运行", "直接运行.aua",       cmd_run,         1, 256, 0 },
     { "gui", "图形", "gui -1 默认桌面 / gui -2 Material桌面", cmd_gui, 0, 0, 0 },
     { "reload", "刷新桌面", "重新加载 as/桌面.html(等同桌面按F5)", cmd_desktop_reload, 0, 0, 0 },

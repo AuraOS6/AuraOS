@@ -1636,6 +1636,7 @@ void exc_default_stop(uint64_t err, uint64_t rip, uint64_t frame) {
  *       的 handler 链（request_irq 注册的时钟 handler 内部调 sched_run），
  *       使中断控制与架构的 irq_desc/request_irq/handled_count 机制真实运行。
  *       irq_desc[32] 未注册时 handle_irq 安全返回（sched_run 有 sched_cpu_valid 守卫）。 */
+extern void aura_irq_exit_resched(void);
 __attribute__((naked)) void irq_0(void) {
     __asm__ __volatile__ (
         "cld\n\t"
@@ -1650,11 +1651,10 @@ __attribute__((naked)) void irq_0(void) {
         "pushq %r11\n\t"
         K42_SAVE_FPU
         /* LAPIC EOI 已上移到 handle_irq 入口统一完成（early-EOI）。
-           本入口与 handle_irq 各发一次会把嵌套中断的 in-service 位一起清掉。 */
-        "movb $0x20, %al\n\t"
-        "outb %al, $0x20\n\t"       /* 8259 主片 EOI —— PIT 走 ExtINT 时必须
-                                       清除 8259 ISR[0], 否则 PIT 只触发一次。
-                                       (LAPIC 定时器路径时此写 8259 无害) */
+           本入口与 handle_irq 各发一次会把嵌套中断的 in-service 位一起清掉。
+           8259 已全屏蔽、PIT 只走 IO-APIC，不再向 0x20 写 EOI：原实现
+           每条向量32（含 1000Hz tick 与跨核 IPI）都做一次无意义的 PIC
+           端口写，在虚拟机里是额外 VM-exit。 */
         /* : 移除 sti —— 原设计"sti 后 call handle_irq"是为 idle 任务
            hlt 唤醒(见注释), 但代价是 handle_irq 全程 IF=1: 1000Hz 时钟中断
            可随时嵌套重入 handler。实测嵌套确实发生(tick 标记 B→C 同号后, C→Z 编号
@@ -1665,6 +1665,7 @@ __attribute__((naked)) void irq_0(void) {
         "movl $32, %edi\n\t"
         "call handle_irq\n\t"
         "cli\n\t"
+        "call aura_irq_exit_resched\n\t"
         K42_RESTORE_FPU
         "popq %r11\n\t"
         "popq %r10\n\t"

@@ -34,6 +34,10 @@ static uint64_t apic_timer_hz = 0;
 /* LVT 定时器当前是否处于 one-shot 模式(软件记账)：keep_periodic 原先每拍
    都要 rdmsr + 读 LVT MMIO 才能判断，改为按本标记短路，常态一拍零 VM-exit。 */
 static int g_lvt_oneshot = 0;
+/* 与 PIT 通道0 实际写入的周期保持同源：动态节拍缓存不能是入口文件里的
+   独立 static（pit_init 把硬件改回 1ms 后缓存仍以为是 50ms，空闲节拍
+   就永远回不到 50ms，反之也会反复写端口）。 */
+volatile uint32_t g_pit_period_us = 1000000u / PIT_HZ;
 
 // 延时函数 (粗略)
 void io_wait(void) {
@@ -65,6 +69,7 @@ void pit_init(void) {
         : "r"((uint8_t)(divisor & 0xFF)), "r"((uint8_t)(divisor >> 8))
         : "al"
     );
+    g_pit_period_us = 1000000u / PIT_HZ;
 }
 
 /* 【动态节拍】按"距下一个事件的微秒数"重编 PIT 通道0。
@@ -96,6 +101,7 @@ void pit_set_period_us(uint32_t 微秒) {
         : "r"((uint8_t)(分频 & 0xFFu)), "r"((uint8_t)(分频 >> 8))
         : "al"
     );
+    g_pit_period_us = 微秒;
 }
 
 // 读取PIT计数器
