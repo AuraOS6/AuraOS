@@ -523,6 +523,99 @@ pub fn 打开屏幕() -> Option<屏幕画布> {
     })
 }
 
+/// 桌面进程复用的离屏窗口纹理：最小化/还原时抓取窗口画面，再按快照缩放动画。
+/// 借用完整画布接口（含文本/图标），只借出画布不导出帧缓冲指针。
+pub struct 动效纹理(屏幕画布);
+impl 动效纹理 {
+    pub fn 新(w: u32, h: u32) -> Option<Self> {
+        let n = (w as usize).checked_mul(h as usize)?;
+        if n == 0 || n > 4096 * 2160 {
+            return None;
+        }
+        let p = unsafe { kmalloc(n * 4, 1) as *mut u32 };
+        if p.is_null() {
+            return None;
+        }
+        unsafe {
+            core::ptr::write_bytes(p as *mut u8, 0, n * 4);
+        }
+        Some(Self(屏幕画布 {
+            宽: w,
+            高: h,
+            跨距像素: w,
+            基址: p,
+            输出基址: p,
+            输出跨距像素: w,
+            后备缓冲: core::ptr::null_mut(),
+            双缓冲: false,
+            待呈位图: [0u64; 待呈字数],
+            待呈全: false,
+            待呈有: false,
+            裁剪x0: 0,
+            裁剪y0: 0,
+            裁剪x1: w as i32,
+            裁剪y1: h as i32,
+            绘制计数: 0,
+            不排空: true,
+            容器: true,
+        }))
+    }
+    pub fn 匹配(&self, w: u32, h: u32) -> bool {
+        self.0.宽 == w && self.0.高 == h
+    }
+    pub fn 目标(&mut self) -> &mut dyn 画布 {
+        &mut self.0
+    }
+    /// 从画布抓取一块已呈现的最终像素作为动画快照。
+    /// 直接复制屏幕像素（而不是在纯色离屏底上重画窗口），才能保住液态玻璃的
+    /// 壁纸折射、模糊透射与高光；底图抓取同时用于离屏重画时的折射源。
+    pub fn 抓区域(&mut self, 源: &dyn 画布, 全区: 矩形) -> bool {
+        if 全区.空()
+            || 全区.x < 0
+            || 全区.y < 0
+            || 全区.宽 != self.0.宽
+            || 全区.高 != self.0.高
+            || 全区.右() as u32 > 源.宽()
+            || 全区.下() as u32 > 源.高()
+        {
+            return false;
+        }
+        let 行宽 = self.0.宽 as usize;
+        let 跨距 = self.0.跨距像素 as usize;
+        let mut 行 = [0u32; 512];
+        let mut y = 0usize;
+        while y < 全区.高 as usize {
+            let mut x = 0usize;
+            while x < 行宽 {
+                let 段 = (行宽 - x).min(行.len());
+                if !源.读行(全区.x + x as i32, 全区.y + y as i32, &mut 行[..段]) {
+                    return false;
+                }
+                let 目 = unsafe {
+                    core::slice::from_raw_parts_mut(
+                        self.0.基址.add(y * 跨距 + x),
+                        段,
+                    )
+                };
+                目.copy_from_slice(&行[..段]);
+                x += 段;
+            }
+            y += 1;
+        }
+        self.0.待呈位图 = [0u64; 待呈字数];
+        self.0.待呈全 = false;
+        self.0.待呈有 = false;
+        true
+    }
+    pub fn 数据(&self) -> (&[u32], usize) {
+        let w = self.0.宽 as usize;
+        (
+            unsafe { core::slice::from_raw_parts(self.0.基址, w * self.0.高 as usize) },
+            w,
+        )
+    }
+}
+
 /// 当前帧缓冲物理尺寸（不打开屏幕也可查询）。
 pub fn 当前物理尺寸() -> (u32, u32) {
     let mut 宽 = 0u32;
@@ -2038,6 +2131,60 @@ impl 画布 for 屏幕画布 {
 
     fn 读像素(&self, x: i32, y: i32) -> Option<颜色> {
         Some(颜色::从ARGB(self.取像素(x, y)))
+    }
+
+    /// 整行回读：液态玻璃模糊与窗口动画快照都按行取像素，避免逐像素虚调用。
+    fn 读行(&self, x: i32, y: i32, 出: &mut [u32]) -> bool {
+        if y < 0
+            || y >= self.高 as i32
+            || x < 0
+            || x as usize + 出.len() > self.跨距像素 as usize
+        {
+            return false;
+        }
+        let 源 = unsafe {
+            core::slice::from_raw_parts(
+                self.基址
+                    .add(y as usize * self.跨距像素 as usize + x as usize),
+                出.len(),
+            )
+        };
+        出.copy_from_slice(源);
+        true
+    }
+
+    /// 合成一行窗口动画像素，透明度 0..=256（窗口最小化/还原的淡入淡出）。
+    fn 合成行(&mut self, x: i32, y: i32, 行: &[u32], 透明度: u32) {
+        if y < self.裁剪y0 || y >= self.裁剪y1 || 透明度 == 0 || 行.is_empty() {
+            return;
+        }
+        let l = x.max(self.裁剪x0);
+        let r = (x + 行.len() as i32).min(self.裁剪x1);
+        if r <= l {
+            return;
+        }
+        self.标待呈(l, y, r, y + 1);
+        let n = (r - l) as usize;
+        let src = &行[(l - x) as usize..][..n];
+        let dst = unsafe {
+            core::slice::from_raw_parts_mut(
+                self.基址
+                    .add(y as usize * self.跨距像素 as usize + l as usize),
+                n,
+            )
+        };
+        if 透明度 >= 256 {
+            dst.copy_from_slice(src);
+        } else {
+            let a = 透明度;
+            let b = 256 - a;
+            for (d, &s) in dst.iter_mut().zip(src.iter()) {
+                let rb = ((s & 0xff00ff) * a + (*d & 0xff00ff) * b) >> 8;
+                let g = ((s & 0xff00) * a + (*d & 0xff00) * b) >> 8;
+                *d = 0xff000000 | (rb & 0xff00ff) | (g & 0xff00);
+            }
+        }
+        self.排空累计(n as u32);
     }
 
     fn 拷贝(&mut self, 目标: 矩形, 源: &[u32], 源跨距: u32) {

@@ -295,6 +295,125 @@ enum 滚动区 {
     任务列表,
 }
 
+/// 拖窗撞击屏幕边缘的一次性半圆波纹：中心在撞击点，边=1上/2左/3右。
+#[derive(Clone, Copy)]
+struct 边缘波纹 {
+    中心: 点,
+    边: u8,
+    起: u32,
+    半径: i32,
+    上帧半径: i32,
+    透明: u8,
+}
+
+/// 内置窗口最小化/还原的一次性缩放动画（抓快照后缩向 Dock 图标，不重排内容）。
+#[derive(Clone, Copy)]
+struct 窗口动画 {
+    码: u8,
+    还原: bool,
+    源: 矩形,
+    始: 矩形,
+    终: 矩形,
+    现: 矩形,
+    起: Option<u32>,
+    用时: u32,
+    透明度: u32,
+}
+
+fn 动画贝塞尔(t: f32, x1: f32, y1: f32, x2: f32, y2: f32) -> f32 {
+    if t <= 0.0 {
+        return 0.0;
+    }
+    if t >= 1.0 {
+        return 1.0;
+    }
+    let f = |u: f32, a: f32, b: f32| u * (3.0 * (1.0 - u) * (1.0 - u) * a + 3.0 * (1.0 - u) * u * b + u * u);
+    let (mut lo, mut hi) = (0.0f32, 1.0f32);
+    for _ in 0..16 {
+        let u = (lo + hi) * 0.5;
+        if f(u, x1, x2) < t {
+            lo = u;
+        } else {
+            hi = u;
+        }
+    }
+    f((lo + hi) * 0.5, y1, y2)
+}
+
+fn 动画缓动(t: f32, 还原: bool) -> f32 {
+    if 还原 {
+        动画贝塞尔(t, 0.05, 0.7, 0.1, 1.0)
+    } else {
+        动画贝塞尔(t, 0.3, 0.0, 0.8, 0.15)
+    }
+}
+
+fn 动画插值(a: i32, b: i32, t: f32) -> i32 {
+    let v = (b - a) as f32 * t;
+    a + (v + if v < 0.0 { -0.5 } else { 0.5 }) as i32
+}
+
+fn 动画变换(a: 矩形, b: 矩形, t: f32) -> 矩形 {
+    矩形::新(
+        动画插值(a.x, b.x, t),
+        动画插值(a.y, b.y, t),
+        动画插值(a.宽 as i32, b.宽 as i32, t).max(1) as u32,
+        动画插值(a.高 as i32, b.高 as i32, t).max(1) as u32,
+    )
+}
+
+/// 按当前动画几何缩放快照并做圆角裁剪、透明度混合贴到目标画布。
+fn 动画投射(c: &mut dyn 画布, pixels: &[u32], stride: usize, a: 窗口动画, clip: 矩形) {
+    let d = a.现;
+    let s = a.源;
+    let Some(r) = d.相交(&clip) else {
+        return;
+    };
+    if a.透明度 == 0
+        || s.空()
+        || d.空()
+        || s.x < 0
+        || s.y < 0
+        || s.右() as usize > stride
+        || s.下() as usize * stride > pixels.len()
+    {
+        return;
+    }
+    let rad = (16 * d.宽 as i32 / s.宽.max(1) as i32)
+        .min(d.高 as i32 / 2)
+        .min(d.宽 as i32 / 2);
+    let mut row = [0u32; 512];
+    let step = ((s.宽 as u64) << 16) / d.宽 as u64;
+    for y in r.y..r.下() as i32 {
+        let mut l = r.x;
+        let mut end = r.右() as i32;
+        if rad > 0 && (y < d.y + rad || y >= d.下() as i32 - rad) {
+            while l < end && !圆角内点(l, y, d, rad) {
+                l += 1;
+            }
+            while l < end && !圆角内点(end - 1, y, d, rad) {
+                end -= 1;
+            }
+        }
+        let sy = s.y as usize + (y - d.y) as usize * s.高 as usize / d.高 as usize;
+        let src = &pixels[sy * stride + s.x as usize..][..s.宽 as usize];
+        if d.宽 == s.宽 && l < end {
+            c.合成行(l, y, &src[(l - d.x) as usize..(end - d.x) as usize], a.透明度);
+            continue;
+        }
+        let mut u = (l - d.x) as u64 * step;
+        while l < end {
+            let len = ((end - l) as usize).min(row.len());
+            for pixel in &mut row[..len] {
+                *pixel = src[(u >> 16) as usize];
+                u += step;
+            }
+            c.合成行(l, y, &row[..len], a.透明度);
+            l += len as i32;
+        }
+    }
+}
+
 /// 通用竖向滚动条几何：总数不大于可见数时不显示。返回 (轨道, 滑块)。
 fn 竖滚动条几何(轨: 矩形, 总数: usize, 可见: usize, 滚动: usize) -> Option<(矩形, 矩形)> {
     if 总数 <= 可见 || 可见 == 0 || 轨.高 == 0 || 轨.宽 == 0 {
@@ -392,6 +511,16 @@ pub struct 桌面 {
     内置拖动应用: u8,
     /// 0=无拖动；1=拖标题栏移动；低位=左/右/上/下边框（2/4/8/16）。
     内置拖动: u8,
+    /// 拖窗撞击屏幕边缘的一次性波纹与边沿触发标记（0=未贴边，1=上，2=左，3=右）。
+    边缘波纹: Option<边缘波纹>,
+    边缘贴附: u8,
+    /// 内置窗口最小化/还原的一次性缩放动画与复用离屏快照。
+    窗口动画: Option<窗口动画>,
+    动画纹理: Option<运行时::动效纹理>,
+    /// 当前动画纹理里保存的是哪个窗口的快照（含真实液态玻璃像素）。
+    动画纹理码: Option<u8>,
+    /// 待在下一帧绘制前抓快照：(窗口码, 窗口屏幕矩形, 是否还原)。
+    动画快照待抓: Option<(u8, 矩形, bool)>,
     内置文件: [文本<64>; 64],
     内置目录: [bool; 64],
     内置文件数: usize,
@@ -464,6 +593,12 @@ pub struct 桌面 {
     壁纸搜索过: bool,
     托盘收纳开: bool,
     悬停托盘展开: bool,
+    /// 托盘输入法：默认"英"固定在首位，其余由 /run/输入法 目录扫描得到。
+    输入法名: [文本<32>; 8],
+    输入法数: usize,
+    当前输入法: usize,
+    悬停输入法: bool,
+    悬停输入法项: Option<usize>,
     悬停托盘项: Option<usize>,
     任务栏附加: [文本<名称容量>; 8],
     任务栏附加数: usize,
@@ -569,6 +704,12 @@ impl 桌面 {
             内置拖原框: 矩形::新(0, 0, 1, 1),
             内置拖动: 0,
             内置拖动应用: 0,
+            边缘波纹: None,
+            边缘贴附: 0,
+            窗口动画: None,
+            动画纹理: None,
+            动画纹理码: None,
+            动画快照待抓: None,
             内置文件: [文本::空(); 64],
             内置目录: [false; 64],
             内置文件数: 0,
@@ -637,6 +778,15 @@ impl 桌面 {
             壁纸搜索过: false,
             托盘收纳开: false,
             悬停托盘展开: false,
+            输入法名: {
+                let mut 表 = [文本::空(); 8];
+                表[0].设("英");
+                表
+            },
+            输入法数: 1,
+            当前输入法: 0,
+            悬停输入法: false,
+            悬停输入法项: None,
             悬停托盘项: None,
             任务栏附加: [文本::空(); 8],
             任务栏附加数: 0,
@@ -803,7 +953,49 @@ impl 桌面 {
                 状态.图标数 += 1;
             }
         }
+        self.扫描输入法(宿主);
         self.状态.标脏();
+    }
+
+    /// 扫描 /run/输入法 下已安装的输入法，加入托盘输入法列表（"英"恒为默认首项）。
+    fn 扫描输入法(&mut self, 宿主: &mut dyn 宿主) {
+        self.输入法名[0] = 文本::空();
+        let _ = self.输入法名[0].设("英");
+        self.输入法数 = 1;
+        if self.当前输入法 >= self.输入法数 {
+            self.当前输入法 = 0;
+        }
+        let mut 发现 = [文本::<32>::空(); 7];
+        let mut 数 = 0usize;
+        宿主.枚举目录("/run/输入法", &mut |名: &str, 是目录: bool| {
+            if 是目录 || 数 >= 7 || 名.is_empty() || 名 == "." || 名 == ".." {
+                return;
+            }
+            let 短 = 名
+                .strip_suffix(".aua")
+                .or_else(|| 名.strip_suffix(".ime"))
+                .unwrap_or(名);
+            if 短.is_empty() || 短.len() > 30 || 短 == "英" {
+                return;
+            }
+            if 发现[数].设(短) {
+                数 += 1;
+            }
+        });
+        for i in 0..数 {
+            let 名 = 发现[i].取();
+            let mut 重 = false;
+            for j in 0..self.输入法数 {
+                if self.输入法名[j].取() == 名 {
+                    重 = true;
+                    break;
+                }
+            }
+            if !重 && self.输入法数 < 8 {
+                self.输入法名[self.输入法数] = 发现[i];
+                self.输入法数 += 1;
+            }
+        }
     }
 
     /// 读一个 `.aua` 的包头元数据与包尾图标，登记进应用清单。
@@ -968,6 +1160,7 @@ impl 桌面 {
         if self.状态.wifi菜单开 {
             self.设wifi菜单(false);
         }
+        self.设输入法菜单(false);
         if self.托盘收纳开 {
             self.设托盘收纳(false);
         }
@@ -1216,6 +1409,10 @@ impl 桌面 {
             self.引擎.光标.失效();
             顶层缓存失效();
             self.内置拖动 = 0;
+            self.结束窗口动画();
+            self.动画纹理码 = None;
+            self.边缘波纹 = None;
+            self.边缘贴附 = 0;
             self.状态.标脏();
             self.引擎.标记整屏();
         }
@@ -1233,6 +1430,25 @@ impl 桌面 {
             self.状态.标立即区域脏();
             self.引擎.标记脏(外扩(布局::开始按钮(self.坞(self.状态.屏幕)), 2));
         }
+        /* 拖窗撞击屏幕边缘的半圆波纹：约 360ms 向外扩散一次并淡出。 */
+        if let Some(波) = self.边缘波纹 {
+            let 经过 = 现在.wrapping_sub(波.起);
+            if 经过 >= 360 {
+                self.标脏边缘波纹(波.中心, 波.边, 波.上帧半径.max(62));
+                self.边缘波纹 = None;
+            } else {
+                let 半径 = (6 + (经过 * 56) / 360) as i32;
+                let 透明 = (180 * (360 - 经过) / 360) as u8;
+                self.标脏边缘波纹(波.中心, 波.边, 波.上帧半径.max(半径));
+                self.边缘波纹 = Some(边缘波纹 {
+                    半径,
+                    上帧半径: 半径,
+                    透明,
+                    ..波
+                });
+            }
+        }
+        self.推进窗口动画(现在);
         let mut 钟变 = false;
         let 新时刻 = 宿主.时刻();
         if !self.状态.时刻.同一秒(&新时刻) {
@@ -1476,6 +1692,10 @@ impl 桌面 {
         if self.状态.需重建 {
             self.重建();
         }
+        /* 必须在引擎铺底之前抓快照：此刻画布还是上一帧已呈现的最终像素，
+           带完整液态玻璃折射/模糊/高光。一旦引擎开始铺底，窗口区域就会被
+           壁纸覆盖，之后再抓就只剩底图、玻璃状态全丢。 */
+        self.抓窗口动画快照(目标);
         let 屏 = self.状态.屏幕;
         self.引擎.开始帧(屏);
         self.重排();
@@ -1518,6 +1738,18 @@ impl 桌面 {
             if self.状态.wifi菜单开 {
                 玻璃区[区数] = 外扩(
                     布局::托盘菜单(布局::wifi按钮(self.坞(屏)), 屏, wifi项数, 布局::WiFi菜单宽),
+                    运行时::液态玻璃外扩,
+                );
+                区数 += 1;
+            }
+            if self.状态.输入法菜单开 {
+                玻璃区[区数] = 外扩(
+                    布局::托盘菜单(
+                        布局::输入法按钮(self.坞(屏)),
+                        屏,
+                        self.输入法数,
+                        布局::输入法菜单宽,
+                    ),
                     运行时::液态玻璃外扩,
                 );
                 区数 += 1;
@@ -1890,9 +2122,11 @@ impl 桌面 {
                 if self.内置存在[c as usize] {
                     let 活 = self.内置 == Some(c);
                     let w = if 活 { 14 } else { 6 };
+                    /* 运行指示条贴住悬停预选框（外扩 4px）的底内壁：
+                       泡底 = 盒.y + 盒.高 + 4，线高 3，故起点 +1 正好贴壁。 */
                     填圆角盒(
                         目标,
-                        矩形::新(盒.x + 盒.宽 as i32 / 2 - w / 2, 盒.y + 盒.高 as i32 - 5, w as u32, 3),
+                        矩形::新(盒.x + 盒.宽 as i32 / 2 - w / 2, 盒.y + 盒.高 as i32 + 1, w as u32, 3),
                         1,
                         if 活 { 强调色() } else { 主题.文字().不透明(0xB0) },
                     );
@@ -3185,8 +3419,10 @@ impl 桌面 {
             }
             return 动作::无;
         }
-        /* 进程内多窗口按栈从上到下命中；点谁谁置顶。 */
-        if self.内置拖动 == 0 {
+        /* 进程内多窗口按栈从上到下命中；点谁谁置顶。
+           顶层浮层压在窗口之上，命中浮层时跳过窗口，交给后面的浮层分支处理，
+           防止开始菜单/日历/通知等面板上的点击被背后窗口抢走。 */
+        if self.内置拖动 == 0 && !self.顶层浮层命中(位置) {
             let mut 命中: Option<u8> = None;
             let mut n = self.内置数;
             while n > 0 {
@@ -3384,7 +3620,29 @@ impl 桌面 {
         }
         self.关右键菜单();
 
-        // 2) 托盘：音量 / WiFi 弹层与按钮。
+        // 2) 托盘：音量 / WiFi / 输入法弹层与按钮。
+        if self.状态.输入法菜单开 {
+            let 面 = 布局::托盘菜单(
+                布局::输入法按钮(self.坞(屏)),
+                屏,
+                self.输入法数,
+                布局::输入法菜单宽,
+            );
+            if 面.包含(位置) {
+                for i in 0..self.输入法数 {
+                    if 布局::托盘项(面, i).包含(位置) {
+                        self.当前输入法 = i;
+                        self.设输入法菜单(false);
+                        return 动作::无;
+                    }
+                }
+                return 动作::无;
+            }
+            self.设输入法菜单(false);
+            if 布局::输入法按钮(self.坞(屏)).包含(位置) {
+                return 动作::无;
+            }
+        }
         if self.状态.音量菜单开 {
             let 面 = 布局::托盘菜单(布局::音量按钮(self.坞(屏)), 屏, 音量项数, 布局::音量菜单宽);
             if 面.包含(位置) {
@@ -3423,8 +3681,13 @@ impl 桌面 {
             self.设wifi菜单(!self.状态.wifi菜单开);
             return 动作::无;
         }
+        if 布局::输入法按钮(self.坞(屏)).包含(位置) {
+            self.设输入法菜单(!self.状态.输入法菜单开);
+            return 动作::无;
+        }
         self.设音量菜单(false);
         self.设wifi菜单(false);
+        self.设输入法菜单(false);
         if 布局::托盘展开按钮(self.坞(屏)).包含(位置) {
             self.设托盘收纳(true);
             return 动作::无;
@@ -3503,6 +3766,9 @@ impl 桌面 {
             for j in 0..self.栏应用数() {
                 if 外扩(布局::任务栏应用(j, self.坞(屏)), 4).包含(位置) {
                     let 名 = self.任务栏附加[j];
+                    if let Some(号) = self.应用.按名称(名.取()) {
+                        return self.切换应用窗口(宿主, 号 as usize);
+                    }
                     return self.打开固定名(名.取());
                 }
             }
@@ -3881,6 +4147,11 @@ impl 桌面 {
             self.状态.标脏();
             return 动作::无;
         }
+        /* 顶层浮层截获右键：不能让开始菜单/控制中心等面板上的右键
+           穿透到背后的内置窗口，弹出它的菜单。 */
+        if self.顶层浮层命中(位置) {
+            return 动作::无;
+        }
 
         /* 文件管理器右键：条目菜单按文件类型变化，空白区是目录菜单。 */
         let mut z = self.内置数;
@@ -4065,6 +4336,98 @@ impl 桌面 {
         }
     }
 
+    /// 指针是否落在已打开的顶层浮层（Dock 弹层 / 系统弹层 / 右键菜单）内。
+    /// 悬停和点击都要按这条图层链截断，不能穿透到被盖住的内置窗口。
+    fn 顶层浮层命中(&self, 位置: 点) -> bool {
+        let 屏 = self.状态.屏幕;
+        let 坞 = self.坞(屏);
+        if self.壁纸选择器.已打开() {
+            return true;
+        }
+        if self.状态.开始菜单 {
+            let 菜单 = 布局::开始菜单(屏);
+            if 菜单.包含(位置)
+                || (self.状态.电源菜单开 && 布局::电源菜单(菜单).包含(位置))
+            {
+                return true;
+            }
+        }
+        if self.状态.搜索中 && self.搜索面板盒().包含(位置) {
+            return true;
+        }
+        if let Some(位) = self.状态.右键菜单 {
+            let 菜 = 布局::右键菜单(位, 屏, 右键项数);
+            if 菜.包含(位置) {
+                return true;
+            }
+            if let Some(父) = self.状态.右键子菜单 {
+                let 名 = 子菜单项名(父);
+                if 布局::子菜单(布局::右键项(菜, 父), 屏, 名.len()).包含(位置) {
+                    return true;
+                }
+            }
+        }
+        if self.状态.音量菜单开
+            && 布局::托盘菜单(布局::音量按钮(坞), 屏, 音量项数, 布局::音量菜单宽).包含(位置)
+        {
+            return true;
+        }
+        if self.状态.wifi菜单开
+            && 布局::托盘菜单(布局::wifi按钮(坞), 屏, wifi项数, 布局::WiFi菜单宽).包含(位置)
+        {
+            return true;
+        }
+        if self.状态.输入法菜单开
+            && 布局::托盘菜单(布局::输入法按钮(坞), 屏, self.输入法数, 布局::输入法菜单宽).包含(位置)
+        {
+            return true;
+        }
+        if self.状态.控制中心开 && 布局::控制中心面板(坞, 屏).包含(位置) {
+            return true;
+        }
+        if self.状态.日历开 && 布局::日历面板(坞).包含(位置) {
+            return true;
+        }
+        if self.状态.通知开 && 布局::通知面板(坞, self.状态.通知数).包含(位置) {
+            return true;
+        }
+        if self.托盘收纳开 && 布局::托盘收纳面板(坞).包含(位置) {
+            return true;
+        }
+        if self.内置菜单.is_some() && self.内置菜单面().is_some_and(|面| 面.包含(位置)) {
+            return true;
+        }
+        false
+    }
+
+    /// 清空全部内置窗口悬停高亮（顶层浮层截获指针时调用）。
+    fn 清空内置悬停(&mut self) {
+        if self.文件悬停.is_some()
+            || self.设置侧悬停.is_some()
+            || self.设置卡悬停.is_some()
+            || self.壁纸悬停.is_some()
+            || self.颜色悬停.is_some()
+            || self.分辨率悬停.is_some()
+            || self.文件侧悬停.is_some()
+            || self.任务列表悬停.is_some()
+        {
+            self.文件悬停 = None;
+            self.设置侧悬停 = None;
+            self.设置卡悬停 = None;
+            self.壁纸悬停 = None;
+            self.颜色悬停 = None;
+            self.分辨率悬停 = None;
+            self.文件侧悬停 = None;
+            self.任务列表悬停 = None;
+            self.状态.标立即区域脏();
+            for c in 0..6usize {
+                if self.内置存在[c] && !self.内置最小化[c] {
+                    self.引擎.标记脏(外扩(self.内置框[c], 2));
+                }
+            }
+        }
+    }
+
     fn 移动(&mut self, 宿主: &mut dyn 宿主, 位置: 点) {
         self.引擎.鼠.更新位置(位置, self.状态.屏幕);
         self.内置最近指针 = 宿主.毫秒();
@@ -4073,6 +4436,9 @@ impl 桌面 {
             return;
         }
         if self.内置拖动 != 0 {
+            if self.内置拖动 == 1 {
+                self.检测边缘撞击(宿主, 位置);
+            }
             self.内置拖更新(位置);
             return;
         }
@@ -4125,9 +4491,16 @@ impl 桌面 {
             return;
         }
 
+        /* 顶层浮层压在内置窗口之上：鼠标落在开始菜单/控制中心/托盘弹层等
+           浮层面板内时，先清掉下层的窗口悬停高亮，并禁止再算下层悬停。 */
+        let 浮层截获 = self.顶层浮层命中(位置);
+        if 浮层截获 {
+            self.清空内置悬停();
+        }
+
         /* 文件管理器主区条目悬停预选框：必须在“在窗内提前返回”之前算，
            否则指针进入内置窗口后永远走不到下面的悬停逻辑。 */
-        if self.文件悬停可用() {
+        if !浮层截获 && self.文件悬停可用() {
             let 新文悬 = 文件点击项(
                 self.内置框[1],
                 位置,
@@ -4164,7 +4537,7 @@ impl 桌面 {
         let mut 分悬 = None;
         let mut 文侧悬 = None;
         let mut 任悬 = None;
-        if self.内置 == Some(2) && self.内置存在[2] && !self.内置最小化[2] {
+        if !浮层截获 && self.内置 == Some(2) && self.内置存在[2] && !self.内置最小化[2] {
             let 面 = self.内置框[2];
             if 设置侧栏(面).包含(位置) {
                 let 可见 = 设置侧可见(面);
@@ -4219,7 +4592,7 @@ impl 桌面 {
                     }
                 }
             }
-        } else if self.内置 == Some(1) && self.内置存在[1] && !self.内置最小化[1] {
+        } else if !浮层截获 && self.内置 == Some(1) && self.内置存在[1] && !self.内置最小化[1] {
             let 面 = self.内置框[1];
             if 文件侧栏(面).包含(位置) {
                 let 可见 = 文件侧可见(面);
@@ -4231,7 +4604,7 @@ impl 桌面 {
                 }
             }
         }
-        if self.内置 == Some(0) && self.内置存在[0] && !self.内置最小化[0] && self.内置任务页 == 0 {
+        if !浮层截获 && self.内置 == Some(0) && self.内置存在[0] && !self.内置最小化[0] && self.内置任务页 == 0 {
             let 面 = self.内置框[0];
             let 首y = 任务首行y(面);
             let 可见 = 任务可见行数(面);
@@ -4290,6 +4663,7 @@ impl 桌面 {
             || self.状态.右键菜单.is_some()
             || self.状态.音量菜单开
             || self.状态.wifi菜单开
+            || self.状态.输入法菜单开
             || self.状态.控制中心开
             || self.状态.日历开
             || self.状态.通知开
@@ -4319,6 +4693,8 @@ impl 桌面 {
                     || self.悬停开始按钮
                     || self.悬停搜索按钮
                     || self.悬停托盘展开
+                    || self.悬停输入法
+                    || self.悬停输入法项.is_some()
                     || self.悬停托盘项.is_some();
                 if 有旧悬停 {
                     self.状态.悬停图标 = None;
@@ -4332,6 +4708,8 @@ impl 桌面 {
                     self.悬停开始按钮 = false;
                     self.悬停搜索按钮 = false;
                     self.悬停托盘展开 = false;
+                    self.悬停输入法 = false;
+                    self.悬停输入法项 = None;
                     self.悬停托盘项 = None;
                     self.状态.标立即区域脏();
                     self.引擎.标记整屏();
@@ -4765,6 +5143,30 @@ impl 桌面 {
             self.状态.标立即区域脏();
             self.引擎.标记脏(外扩(展钮, 12));
         }
+        let 输钮 = 布局::输入法按钮(self.坞(屏));
+        let 输悬停 = 输钮.包含(位置);
+        if 输悬停 != self.悬停输入法 {
+            self.悬停输入法 = 输悬停;
+            self.状态.标立即区域脏();
+            self.引擎.标记脏(外扩(输钮, 12));
+        }
+        if self.状态.输入法菜单开 {
+            let 面 = 布局::托盘菜单(输钮, 屏, self.输入法数, 布局::输入法菜单宽);
+            let mut 项悬 = None;
+            if 面.包含(位置) {
+                for i in 0..self.输入法数 {
+                    if 布局::托盘项(面, i).包含(位置) {
+                        项悬 = Some(i);
+                        break;
+                    }
+                }
+            }
+            if 项悬 != self.悬停输入法项 {
+                self.悬停输入法项 = 项悬;
+                self.状态.标立即区域脏();
+                self.引擎.标记脏(外扩(面, 2));
+            }
+        }
         let mut 收纳悬 = None;
         if self.托盘收纳开 {
             let 面 = 布局::托盘收纳面板(self.坞(屏));
@@ -4798,6 +5200,7 @@ impl 桌面 {
             self.内置拖更新(位置);
             let k = self.内置拖动应用 as usize;
             self.内置拖动 = 0;
+            self.边缘贴附 = 0;
             if k < 6 {
                 let 屏 = self.状态.屏幕;
                 let 工宽 = 屏.宽 as i32;
@@ -4883,6 +5286,7 @@ impl 桌面 {
             self.关搜索面板();
             self.设音量菜单(false);
             self.设wifi菜单(false);
+            self.设输入法菜单(false);
             self.设托盘收纳(false);
             self.状态.日历开 = false;
             self.状态.通知开 = false;
@@ -4912,6 +5316,7 @@ impl 桌面 {
         if 开 {
             self.设音量菜单(false);
             self.设wifi菜单(false);
+            self.设输入法菜单(false);
         }
         let 屏 = self.状态.屏幕;
         let 坞 = self.坞(屏);
@@ -4949,6 +5354,7 @@ impl 桌面 {
         self.状态.音量菜单开 = 开;
         if 开 {
             self.设wifi菜单(false);
+            self.设输入法菜单(false);
             self.设开始菜单(false);
         } else {
             self.状态.音量悬停 = None;
@@ -4975,6 +5381,7 @@ impl 桌面 {
         self.状态.wifi菜单开 = 开;
         if 开 {
             self.设音量菜单(false);
+            self.设输入法菜单(false);
             self.设开始菜单(false);
         } else {
             self.状态.wifi悬停 = None;
@@ -4993,6 +5400,39 @@ impl 桌面 {
         self.引擎.标记脏(外扩(面, 运行时::液态玻璃外扩));
     }
 
+    /// 当前托盘输入法显示名（默认"英"）。
+    fn 当前输入法名(&self) -> &str {
+        let i = self.当前输入法.min(self.输入法数.saturating_sub(1));
+        self.输入法名[i].取()
+    }
+
+    /// 输入法弹层开/关：即时浮层，列出默认"英"与 /run/输入法 下已安装的输入法。
+    fn 设输入法菜单(&mut self, 开: bool) {
+        if self.状态.输入法菜单开 == 开 {
+            return;
+        }
+        self.状态.输入法菜单开 = 开;
+        self.悬停输入法项 = None;
+        if 开 {
+            self.设音量菜单(false);
+            self.设wifi菜单(false);
+            self.设托盘收纳(false);
+            self.设控制中心(false);
+            self.设开始菜单(false);
+        }
+        self.状态.标立即区域脏();
+        let 屏 = self.状态.屏幕;
+        let 坞 = self.坞(屏);
+        self.引擎.标记脏(外扩(布局::输入法按钮(坞), 2));
+        let 面 = 布局::托盘菜单(
+            布局::输入法按钮(坞),
+            屏,
+            self.输入法数,
+            布局::输入法菜单宽,
+        );
+        self.引擎.标记脏(外扩(面, 运行时::液态玻璃外扩));
+    }
+
     /// 控制中心开/关：即时浮层，不占节点树；整块面板标脏即可。
     fn 设控制中心(&mut self, 开: bool) {
         if self.状态.控制中心开 == 开 {
@@ -5002,6 +5442,7 @@ impl 桌面 {
             self.设开始菜单(false);
             self.设音量菜单(false);
             self.设wifi菜单(false);
+            self.设输入法菜单(false);
             self.状态.日历开 = false;
             self.状态.通知开 = false;
             self.关右键菜单();
@@ -5198,6 +5639,7 @@ impl 桌面 {
         if k >= 6 || !self.内置存在[k] || self.内置最小化[k] {
             return;
         }
+        self.启动窗口动画(码, false);
         self.内置最小化[k] = true;
         self.内置拖动 = 0;
         let mut 新焦 = None;
@@ -5266,8 +5708,12 @@ impl 桌面 {
         if self.内置存在[k] {
             /* 已有同应用窗口：还原最小化并置顶，不销毁用户调好的几何。 */
             let 旧焦 = self.内置;
+            let 原最小 = self.内置最小化[k];
             self.内置最小化[k] = false;
             self.置顶内置(码);
+            if 原最小 {
+                self.启动窗口动画(码, true);
+            }
             self.内置 = Some(码);
             if let Some(旧) = 旧焦 {
                 if 旧 != 码 {
@@ -5349,6 +5795,7 @@ impl 桌面 {
             || self.状态.通知开
             || self.状态.音量菜单开
             || self.状态.wifi菜单开
+            || self.状态.输入法菜单开
             || self.状态.控制中心开
             || self.状态.右键菜单.is_some();
         self.状态.开始菜单 = false;
@@ -5428,6 +5875,7 @@ impl 桌面 {
         if k >= 6 {
             return;
         }
+        self.结束窗口动画();
         let 旧框 = self.内置框[k];
         self.内置存在[k] = false;
         if 码 == 1 {
@@ -6300,11 +6748,227 @@ impl 桌面 {
         true
     }
 
+    /// 拖窗标题栏撞击左/上/右屏边时，从贴边进入的那一刻起一次半圆波纹；
+    /// 持续贴边不重复触发，离开后再撞才会重新扩散。
+    fn 检测边缘撞击(&mut self, 宿主: &mut dyn 宿主, 位置: 点) {
+        let 工宽 = self.状态.屏幕.宽 as i32;
+        let 边 = if 位置.y <= 3 {
+            1u8
+        } else if 位置.x <= 3 {
+            2
+        } else if 位置.x >= 工宽 - 3 {
+            3
+        } else {
+            0
+        };
+        if 边 == self.边缘贴附 {
+            return;
+        }
+        self.边缘贴附 = 边;
+        if 边 != 0 {
+            let 中心 = match 边 {
+                1 => 点::新(位置.x, 0),
+                2 => 点::新(0, 位置.y),
+                _ => 点::新(工宽, 位置.y),
+            };
+            self.边缘波纹 = Some(边缘波纹 {
+                中心,
+                边,
+                起: 宿主.毫秒(),
+                半径: 6,
+                上帧半径: 0,
+                透明: 180,
+            });
+        }
+    }
+
+    /// 把半圆波纹当前帧与上一帧的覆盖范围并入引擎脏区。
+    fn 标脏边缘波纹(&mut self, 中心: 点, 边: u8, 半径: i32) {
+        let 工宽 = self.状态.屏幕.宽 as i32;
+        let 工高 = self.状态.屏幕.高 as i32;
+        let 范 = 半径 + 4;
+        let 盒 = match 边 {
+            1 => 矩形::新(中心.x - 范, 0, (范 * 2) as u32, 范 as u32),
+            2 => 矩形::新(0, 中心.y - 范, 范 as u32, (范 * 2) as u32),
+            _ => 矩形::新(工宽 - 范, 中心.y - 范, 范 as u32, (范 * 2) as u32),
+        };
+        let 盒 = 矩形::新(
+            盒.x.clamp(0, 工宽 - 1),
+            盒.y.clamp(0, 工高 - 1),
+            盒.宽.min(工宽 as u32),
+            盒.高.min(工高 as u32),
+        );
+        self.状态.标立即区域脏();
+        self.引擎.标记脏(盒);
+    }
+
+    /// 内置窗口在 Dock 上对应的图标盒（最小化/还原动画的收放目标）。
+    fn 内置码头图标(&self, 码: u8) -> 矩形 {
+        let 名 = match 码 {
+            0 => "Aura任务管理器",
+            1 => "文件管理器",
+            2 => "设置",
+            3 => "计算器",
+            4 => "记事本",
+            5 => "包管理器",
+            _ => return 布局::开始按钮(self.坞(self.状态.屏幕)),
+        };
+        let 坞 = self.坞(self.状态.屏幕);
+        for j in 0..self.栏应用数() {
+            let 项 = self.任务栏附加[j].取();
+            if 项 == 名 || (码 == 0 && 项 == "任务管理器") {
+                return 布局::任务栏应用(j, 坞);
+            }
+        }
+        矩形::新(坞.x + 坞.宽 as i32 / 2 - 20, 坞.y + (布局::任务栏高 - 40) / 2, 40, 40)
+    }
+
+    /// 启动最小化/还原缩放动画（不重排应用内容）。
+    /// 快照延后到下一帧 `绘制含` 铺底之前抓取，那时画布上还是带完整液态玻璃的窗口。
+    fn 启动窗口动画(&mut self, 码: u8, 还原: bool) {
+        self.结束窗口动画();
+        let k = 码 as usize;
+        if k >= 6 || !self.内置存在[k] {
+            return;
+        }
+        let 屏 = self.状态.屏幕;
+        let r = self.内置框[k];
+        if r.空() || r.宽 > 屏.宽 || r.高 > 屏.高 {
+            return;
+        }
+        let 图 = self.内置码头图标(码);
+        let 边 = r.宽.max(r.高).max(1);
+        let 宽 = r.宽 * 图.宽 / 边;
+        let 高 = r.高 * 图.宽 / 边;
+        let 缩 = 矩形::新(
+            图.x + (图.宽 as i32 - 宽 as i32) / 2,
+            图.y + (图.高 as i32 - 高 as i32) / 2,
+            宽.max(1),
+            高.max(1),
+        );
+        let (始, 终) = if 还原 { (缩, r) } else { (r, 缩) };
+        self.动画快照待抓 = Some((码, r, 还原));
+        self.窗口动画 = Some(窗口动画 {
+            码,
+            还原,
+            源: 矩形::新(0, 0, r.宽, r.高),
+            始,
+            终,
+            现: 始,
+            起: None,
+            用时: 0,
+            透明度: if 还原 { 32 } else { 256 },
+        });
+        self.内置区域脏(r);
+        self.内置区域脏(缩);
+    }
+
+    /// 在引擎铺底之前抓窗口快照，保住液态玻璃的壁纸折射、模糊与高光。
+    /// 最小化抓的是含玻璃的整窗最终像素；还原优先复用这份快照，只有尺寸变化
+    /// 才以真实桌面底图作折射源在离屏重画，绝不拿纯色底画玻璃。
+    fn 抓窗口动画快照(&mut self, 目标: &dyn 画布) {
+        let Some((码, r, 还原)) = self.动画快照待抓.take() else {
+            return;
+        };
+        let k = 码 as usize;
+        if k >= 6 || !self.内置存在[k] || r.空() {
+            return;
+        }
+        if 还原
+            && self.动画纹理码 == Some(码)
+            && self.动画纹理.as_ref().is_some_and(|t| t.匹配(r.宽, r.高))
+        {
+            return;
+        }
+        if !self.动画纹理.as_ref().is_some_and(|t| t.匹配(r.宽, r.高)) {
+            let Some(新) = 运行时::动效纹理::新(r.宽, r.高) else {
+                return;
+            };
+            self.动画纹理 = Some(新);
+            self.动画纹理码 = None;
+        }
+        let mut 纹理 = self.动画纹理.take().unwrap();
+        let src = 矩形::新(0, 0, r.宽, r.高);
+        if !纹理.抓区域(目标, r) {
+            self.动画纹理 = Some(纹理);
+            return;
+        }
+        if 还原 {
+            let clip = self.即时脏区;
+            self.即时脏区 = src;
+            self.内置框[k] = src;
+            纹理.目标().设裁剪(src);
+            self.画内置(纹理.目标(), 码);
+            self.内置框[k] = r;
+            self.即时脏区 = clip;
+        }
+        self.动画纹理 = Some(纹理);
+        self.动画纹理码 = Some(码);
+    }
+
+    /// 取消正在进行的窗口动画并标脏相关区域。
+    fn 结束窗口动画(&mut self) {
+        self.动画快照待抓 = None;
+        if let Some(a) = self.窗口动画.take() {
+            self.内置区域脏(a.现);
+            self.内置区域脏(a.终);
+            let k = a.码 as usize;
+            if k < 6 && self.内置存在[k] {
+                self.内置区域脏(self.内置框[k]);
+            }
+        }
+    }
+
+    /// 每帧推进窗口缩放动画，只标脏新旧两帧矩形。
+    fn 推进窗口动画(&mut self, 现在: u32) {
+        let Some(mut a) = self.窗口动画 else {
+            return;
+        };
+        let 时长 = if a.还原 { 280u32 } else { 240u32 };
+        a.用时 += a
+            .起
+            .replace(现在)
+            .map(|上次| 现在.wrapping_sub(上次).min(时长 / 4))
+            .unwrap_or(0);
+        let k = 动画缓动((a.用时 as f32 / 时长 as f32).min(1.0), a.还原);
+        let 旧 = a.现;
+        a.现 = 动画变换(a.始, a.终, k);
+        a.透明度 = if a.还原 {
+            (32.0 + k * 224.0) as u32
+        } else {
+            ((1.0 - k) * 256.0) as u32
+        }
+        .min(256);
+        if a.用时 < 时长 {
+            self.窗口动画 = Some(a);
+            self.内置区域脏(旧);
+            self.内置区域脏(a.现);
+        } else {
+            self.结束窗口动画();
+        }
+    }
+
+    /// 把缩放中的窗口快照贴到即时层（位于窗口之上、系统弹层之下）。
+    fn 合成窗口动画(&self, 目标: &mut dyn 画布) {
+        let Some(a) = self.窗口动画 else {
+            return;
+        };
+        let Some(纹理) = &self.动画纹理 else {
+            return;
+        };
+        let (像素, 跨距) = 纹理.数据();
+        动画投射(目标, 像素, 跨距, a, self.即时脏区);
+    }
+
     /// 拖动/缩放期间直接按新几何实时重绘：不从旧位置快照拷贝像素，
     /// 这样毛玻璃会重新取新位置背后的桌面，透明材质随窗口移动同步变化。
     fn 内置拖更新(&mut self, 位置: 点) {
         let 模 = self.内置拖动;
         if 模 == 0 {
+            return;
+        }
+        let k = self.内置拖动应用 as usize;
+        if k >= 6 {
             return;
         }
         let 屏 = self.状态.屏幕;
@@ -6318,6 +6982,31 @@ impl 桌面 {
         let mut w = 原.宽 as i32;
         let mut h = 原.高 as i32;
         if 模 == 1 {
+            if self.内置最大化[k] {
+                /* 最大化时按住顶栏往下拽：超过阈值即还原普通大小，并保持鼠标抓取点跟手。 */
+                if dy < 8 {
+                    return;
+                }
+                let 还原 = self.内置还原框[k];
+                let 抓取x = (self.内置拖起.x - 原.x).clamp(0, 原.宽 as i32);
+                let 抓取y = (self.内置拖起.y - 原.y).clamp(0, 36);
+                let 新x = 位置.x - (抓取x * 还原.宽 as i32) / 原.宽.max(1) as i32;
+                let 新y = 位置.y - 抓取y;
+                let 新框 = 矩形::新(
+                    新x.clamp((120 - 还原.宽 as i32).min(工宽 - 120), 工宽 - 120),
+                    新y.clamp(0, (工高 - 30).max(0)),
+                    还原.宽,
+                    还原.高,
+                );
+                self.内置最大化[k] = false;
+                self.内置框[k] = 新框;
+                self.内置拖原框 = 新框;
+                self.内置拖起 = 位置;
+                self.状态.标立即区域脏();
+                self.引擎.标记脏(外扩(原, 运行时::液态玻璃外扩));
+                self.引擎.标记脏(外扩(新框, 运行时::液态玻璃外扩));
+                return;
+            }
             /* 移动：只允许部分离开屏幕，但标题栏始终保留可抓取区域。 */
             x = (原.x + dx).clamp((120 - w).min(工宽 - 120), 工宽 - 120);
             y = (原.y + dy).clamp(0, (工高 - 30).max(0));
@@ -6349,10 +7038,6 @@ impl 桌面 {
             }
         }
         let 新 = 矩形::新(x, y, w as u32, h as u32);
-        let k = self.内置拖动应用 as usize;
-        if k >= 6 {
-            return;
-        }
         let 旧 = self.内置框[k];
         if 新.x == 旧.x
             && 新.y == 旧.y
@@ -6450,12 +7135,11 @@ impl 桌面 {
                 self.内置重绘(码);
                 return true;
             }
-            if !self.内置最大化[k] {
-                self.内置拖动 = 1;
-                self.内置拖动应用 = 码;
-                self.内置拖起 = 位置;
-                self.内置拖原框 = 面;
-            }
+            self.结束窗口动画();
+            self.内置拖动 = 1;
+            self.内置拖动应用 = 码;
+            self.内置拖起 = 位置;
+            self.内置拖原框 = 面;
             return true;
         }
         match 码 {
@@ -8199,6 +8883,26 @@ impl 桌面 {
             );
         }
 
+        /* 输入法按钮：后台收纳箭头右侧，默认显示"英"，已安装输入法可在菜单切换。 */
+        let 输钮 = 布局::输入法按钮(self.坞(屏));
+        if self.脏区触及(外扩(输钮, 2)) {
+            if self.悬停输入法 || self.状态.输入法菜单开 {
+                填圆角盒抗锯齿(目标, 输钮, 8, 码头悬停色(主题, true));
+            }
+            let 名 = self.当前输入法名();
+            let 文宽 = 布局::估算文本宽(名, 13) as i32;
+            let 上移 = if self.悬停输入法 { 2 } else { 0 };
+            目标.文本(
+                点::新(
+                    输钮.x + (输钮.宽 as i32 - 文宽) / 2,
+                    输钮.y + (输钮.高 as i32 - 16) / 2 - 上移,
+                ),
+                名,
+                主题.文字(),
+                13,
+            );
+        }
+
         /* 托盘 WiFi / 音量：与控制中心共用同一套 32×32 alpha mask（同样缩到24px），
            替代旧的彩色字形 WiFi 和三条矩形拼的音量图标。 */
         let 量钮 = 布局::音量按钮(self.坞(屏));
@@ -8381,6 +9085,52 @@ impl 桌面 {
         }
     }
 
+    /// 撞击点的半圆波纹：顶部向下、左侧向右、右侧向左扩散，白色内缘加亮。
+    fn 画边缘波纹(&self, 目标: &mut dyn 画布, 波: 边缘波纹) {
+        if 波.透明 == 0 || 波.半径 <= 0 {
+            return;
+        }
+        let 主 = 强调色().不透明(波.透明);
+        let 亮 = 颜色::从ARGB(0xFFFFFFFF).不透明(波.透明 / 2);
+        let 内 = (波.半径 - 2).max(0) as i64;
+        let 外 = (波.半径 + 1) as i64;
+        let 内2 = 内 * 内;
+        let 亮外2 = (波.半径 - 1).max(0) as i64;
+        let 亮外2 = 亮外2 * 亮外2;
+        let 外2 = 外 * 外;
+        let 范 = 外 as i32;
+        let cx = 波.中心.x;
+        let cy = 波.中心.y;
+        let 宽 = 目标.宽() as i32;
+        let 高 = 目标.高() as i32;
+        let (起dy, 止dy) = if 波.边 == 1 { (0, 范) } else { (-范, 范) };
+        let (起dx, 止dx) = match 波.边 {
+            2 => (0, 范),
+            3 => (-范, 0),
+            _ => (-范, 范),
+        };
+        let mut dy = 起dy;
+        while dy <= 止dy {
+            let yy = dy as i64 * dy as i64;
+            let y = cy + dy;
+            let mut dx = 起dx;
+            while dx <= 止dx {
+                let d2 = dx as i64 * dx as i64 + yy;
+                if d2 >= 内2 && d2 <= 外2 {
+                    let x = cx + dx;
+                    if x >= 0 && y >= 0 && x < 宽 && y < 高 {
+                        画混合像素(目标, x, y, 主);
+                        if d2 <= 亮外2 {
+                            画混合像素(目标, x, y, 亮);
+                        }
+                    }
+                }
+                dx += 1;
+            }
+            dy += 1;
+        }
+    }
+
     /// 顶层浮层：日历 / 通知中心。画在窗口合成之后、光标之前，保证浮在窗口上面。
     fn 画顶层浮层(&mut self, 目标: &mut dyn 画布) {
         let 屏 = self.状态.屏幕;
@@ -8391,7 +9141,11 @@ impl 桌面 {
         while zi < self.内置数 {
             let c = self.内置栈[zi];
             let k = c as usize;
-            if self.内置存在[k] && !self.内置最小化[k] && self.脏区触及(self.内置框[k]) {
+            if self.内置存在[k]
+                && !self.内置最小化[k]
+                && self.脏区触及(self.内置框[k])
+                && !self.窗口动画.is_some_and(|a| a.码 == c)
+            {
                 self.画内置(目标, c);
             }
             zi += 1;
@@ -8414,9 +9168,39 @@ impl 桌面 {
                 }
             }
         }
+        // 窗口最小化/还原的缩放快照画在窗口之上、系统弹层之下。
+        self.合成窗口动画(目标);
+        // 拖窗撞击屏边的半圆波纹画在窗口之上、系统弹层之下。
+        if let Some(波) = self.边缘波纹 {
+            self.画边缘波纹(目标, 波);
+        }
         // 把窗口合成前保存的系统弹层像素恢复到窗口/内置窗口之上。
         // 日历/控制中心/通知等本来就在这之后即时绘制，保持更上层。
         恢复顶层块(目标, self.即时脏区);
+
+        if self.状态.输入法菜单开 {
+            let 面 = 布局::托盘菜单(
+                布局::输入法按钮(self.坞(屏)),
+                屏,
+                self.输入法数,
+                布局::输入法菜单宽,
+            );
+            if self.脏区触及(外扩(面, 2)) {
+                画材质面板(目标, 面, 8, 主题, false);
+                for i in 0..self.输入法数 {
+                    let 项 = 布局::托盘项(面, i);
+                    if self.悬停输入法项 == Some(i) {
+                        填圆角盒抗锯齿(目标, 项, 4, 码头悬停色(主题, true));
+                    }
+                    let 色 = if i == self.当前输入法 {
+                        强调色()
+                    } else {
+                        主题.文字()
+                    };
+                    目标.文本(点::新(项.x + 10, 项.y + 6), self.输入法名[i].取(), 色, 13);
+                }
+            }
+        }
 
         if self.状态.日历开 {
             let 盒 = 布局::日历面板(self.坞(屏));

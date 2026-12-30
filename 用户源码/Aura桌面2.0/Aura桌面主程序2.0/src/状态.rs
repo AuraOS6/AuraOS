@@ -316,6 +316,8 @@ pub struct 桌面状态 {
     pub 音量悬停: Option<usize>,
     pub wifi菜单开: bool,
     pub wifi悬停: Option<usize>,
+    /// 托盘输入法弹层显隐。
+    pub 输入法菜单开: bool,
     /// 控制中心：Dock 按钮、面板显隐、悬停磁贴与正在拖动的滑块（0=亮度 1=音量）。
     pub 控制中心开: bool,
     pub 悬停控制中心: bool,
@@ -386,6 +388,7 @@ impl 桌面状态 {
             音量悬停: None,
             wifi菜单开: false,
             wifi悬停: None,
+            输入法菜单开: false,
             控制中心开: false,
             悬停控制中心: false,
             控制中心悬停: None,
