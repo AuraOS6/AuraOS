@@ -16,7 +16,7 @@
  *     pkg list               列出已安装
  *     pkg info    <包路径>   查看包头元数据
  *
- * 运行方式：终端内置命令 pkg 同步加载 run/命令/pkg.ml（就是本包），
+ * 运行方式：终端内置命令 pkg 同步加载 run/aura系统服务/包管理器/包管理器.aua（就是本包），
  *   于是 main 拿到的是 {"pkg","install","<路径>"}。
  * 输出走 libc printf → kapi_putn → AURA_SYS_PUTN（与终端同一条显示通道）。
  * ==========================================================================*/
@@ -33,13 +33,51 @@
  * 元数据正文:   key=value;...   （';' 与 '\n' 都是分隔符）
  * 键不存在返回 0。
  * -------------------------------------------------------------------------*/
+/* 包头魔数："AURA"=应用执行包， "AURP"=归档安装包（AURP）。*/
+static int is_aua_magic(const char *buf) {
+    return buf && buf[0] == 'A' && buf[1] == 'U' && buf[2] == 'R'
+        && (buf[3] == 'A' || buf[3] == 'P');
+}
+static int is_archive_pkg(const char *buf) {
+    return buf && buf[0] == 'A' && buf[1] == 'U' && buf[2] == 'R' && buf[3] == 'P';
+}
+
+static unsigned int meta_len_of(const char *buf) {
+    return (unsigned int)(unsigned char)buf[5]
+         | ((unsigned int)(unsigned char)buf[6] << 8)
+         | ((unsigned int)(unsigned char)buf[7] << 16)
+         | ((unsigned int)(unsigned char)buf[8] << 24);
+}
+
+static unsigned int rd_le16(const unsigned char *p) {
+    return (unsigned int)p[0] | ((unsigned int)p[1] << 8);
+}
+static unsigned int rd_le32(const unsigned char *p) {
+    return (unsigned int)p[0] | ((unsigned int)p[1] << 8)
+         | ((unsigned int)p[2] << 16) | ((unsigned int)p[3] << 24);
+}
+
+/* 归档内相对路径安全校验：非空、非绝对、无 '\\'、无 '.'/'..' 段。 */
+static int rel_path_safe(const char *p, int n) {
+    if (n <= 0 || p[0] == '/' || p[n - 1] == '/') return 0;
+    int start = 0;
+    for (int i = 0; i <= n; i++) {
+        if (i < n && p[i] == '\\') return 0;
+        if (i == n || p[i] == '/') {
+            int len = i - start;
+            if (len == 0) return 0;
+            if (len == 1 && p[start] == '.') return 0;
+            if (len == 2 && p[start] == '.' && p[start + 1] == '.') return 0;
+            start = i + 1;
+        }
+    }
+    return 1;
+}
+
 static int meta_get(const char *buf, long sz, const char *key, char *out, int outsz) {
     if (!buf || sz < 12 || !out || outsz <= 1) return 0;
-    if (buf[0] != 'A' || buf[1] != 'U' || buf[2] != 'R' || buf[3] != 'A') return 0;
-    unsigned int mlen = (unsigned char)buf[5]
-                      | ((unsigned int)(unsigned char)buf[6] << 8)
-                      | ((unsigned int)(unsigned char)buf[7] << 16)
-                      | ((unsigned int)(unsigned char)buf[8] << 24);
+    if (!is_aua_magic(buf)) return 0;
+    unsigned int mlen = meta_len_of(buf);
     if (mlen > (unsigned int)(sz - 12)) mlen = (unsigned int)(sz - 12);
     if (mlen >= 512) mlen = 511;
     char meta[512];
@@ -207,10 +245,11 @@ static int do_install(const char *src) {
         if (got != sz) { printf("错误: 整包读取不完整: %s\n", src); return 1; }
     }
     char *buf = (char *)g_pkg_buf;
-    if (sz < 12 || buf[0] != 'A' || buf[1] != 'U' || buf[2] != 'R' || buf[3] != 'A') {
-        printf("错误: 不是有效 .aua 包（缺少 AURA 包头）: %s\n", src);
+    if (sz < 12 || !is_aua_magic(buf)) {
+        printf("错误: 不是有效 .aua 包（缺少 AURA/AURP 包头）: %s\n", src);
         return 1;
     }
+    int archive = is_archive_pkg(buf);
 
     char display[64];
     char val[16];
@@ -228,14 +267,57 @@ static int do_install(const char *src) {
         printf("错误: 创建安装目录失败: %s\n", dir);
         return 1;
     }
-    sys_unlink(dst);                                  /* 覆盖安装：先删旧包 */
-    if (write_file_all(dst, buf, sz) != 0) {
-        printf("错误: 写入安装包失败: %s\n", dst);
-        return 1;
+    int has_entry = 0;
+    if (archive) {
+        /* AURP 归档安装包：像压缩包一样把全部文件/子目录解压到 run/<包名>/ */
+        long off = 12 + (long)meta_len_of(buf);
+        if (off + 4 > sz) { printf("错误: 安装包归档损坏: %s\n", src); return 1; }
+        unsigned int count = rd_le32((const unsigned char *)buf + off); off += 4;
+        if (count == 0 || count > 4096) { printf("错误: 安装包文件表无效: %s\n", src); return 1; }
+        unsigned int ok = 0;
+        for (unsigned int k = 0; k < count; k++) {
+            if (off + 2 > sz) { printf("错误: 安装包归档截断: %s\n", src); return 1; }
+            unsigned int plen = rd_le16((const unsigned char *)buf + off); off += 2;
+            if (plen == 0 || plen > 512 || off + (long)plen + 4 > sz) {
+                printf("错误: 安装包路径表损坏: %s\n", src);
+                return 1;
+            }
+            const char *rel = buf + off; off += (long)plen;
+            unsigned int dlen = rd_le32((const unsigned char *)buf + off); off += 4;
+            if (off + (long)dlen > sz) { printf("错误: 安装包数据截断: %s\n", src); return 1; }
+            const char *data = buf + off; off += (long)dlen;
+            if (!rel_path_safe(rel, (int)plen)) continue;
+            char full[PATH_CAP];
+            int fn = snprintf(full, sizeof(full), "%s/%.*s", dir, (int)plen, rel);
+            if (fn <= 0 || fn >= (int)sizeof(full)) continue;
+            for (char *p = full + 1; *p; p++) {
+                if (*p == '/') { *p = '\0'; sys_mkdir(full); *p = '/'; }
+            }
+            sys_unlink(full);
+            if (write_file_all(full, data, (long)dlen) != 0) {
+                printf("错误: 写入安装文件失败: %s\n", full);
+                return 1;
+            }
+            ok++;
+            int nl = (int)strlen(name);
+            if ((int)plen == nl + 4 && memcmp(rel, name, (size_t)nl) == 0 &&
+                memcmp(rel + nl, ".aua", 4) == 0)
+                has_entry = 1;
+        }
+        if (ok == 0) { printf("错误: 安装包为空: %s\n", src); return 1; }
+        printf("已解压安装: %s → %s (%u 个文件)\n", display, dir, ok);
+    } else {
+        sys_unlink(dst);                              /* 覆盖安装：先删旧包 */
+        if (write_file_all(dst, buf, sz) != 0) {
+            printf("错误: 写入安装包失败: %s\n", dst);
+            return 1;
+        }
+        has_entry = 1;
+        printf("已安装: %s → %s (%ld 字节)\n", display, dst, sz);
     }
 
     /* 桌面只显示快捷方式；hidden=1 的内部组件不摆图标 */
-    if (!hidden) {
+    if (!hidden && has_entry) {
         char sc[PATH_CAP];
         char body[512];
         snprintf(sc, sizeof(sc), SHORTCUT_DIR "/%s.desktop", display);
@@ -247,15 +329,35 @@ static int do_install(const char *src) {
             printf("警告: 桌面快捷方式写入失败: %s\n", sc);
     }
 
-    printf("已安装: %s → %s (%ld 字节)\n", display, dst, sz);
-    if (!hidden) printf("桌面图标已生成: %s/%s.desktop\n", SHORTCUT_DIR, display);
+    if (!hidden && has_entry) printf("桌面图标已生成: %s/%s.desktop\n", SHORTCUT_DIR, display);
     wm_notify_apps_changed();                         /* 桌面/任务栏刷新应用列表 */
     return 0;
 }
 
 /* ---------------------------------------------------------------------------
- * remove：删快捷方式 → 删包文件 → 删空目录
+ * remove：删快捷方式 → 递归删除整个安装目录（归档安装包可能含多个文件/子目录）
  * -------------------------------------------------------------------------*/
+struct rm_ctx { char parent[PATH_CAP]; };
+
+static void remove_tree(const char *path);
+
+static void rm_cb(const char *name, bool is_dir, void *arg) {
+    struct rm_ctx *ctx = (struct rm_ctx *)arg;
+    if (!name || !name[0] || strcmp(name, ".") == 0 || strcmp(name, "..") == 0) return;
+    char full[PATH_CAP];
+    int n = snprintf(full, sizeof(full), "%s/%s", ctx->parent, name);
+    if (n <= 0 || n >= (int)sizeof(full)) return;
+    if (is_dir) remove_tree(full);
+    else sys_unlink(full);
+}
+
+static void remove_tree(const char *path) {
+    struct rm_ctx ctx;
+    snprintf(ctx.parent, sizeof(ctx.parent), "%s", path);
+    sys_listdir(path, rm_cb, &ctx);
+    sys_rmdir(path);
+}
+
 static int do_remove(const char *name) {
     if (!name || !name[0]) { printf("错误: 缺少包名\n"); usage(); return 1; }
 
@@ -278,8 +380,7 @@ static int do_remove(const char *name) {
     char sc[PATH_CAP];
     snprintf(sc, sizeof(sc), SHORTCUT_DIR "/%s.desktop", display);
     sys_unlink(sc);
-    sys_unlink(file);
-    sys_rmdir(dir);                                   /* 目录非空（用户放了别的文件）时忽略失败 */
+    remove_tree(dir);
 
     printf("已卸载: %s（%s）\n", display, name);
     wm_notify_apps_changed();
@@ -338,10 +439,11 @@ static int do_info(const char *path) {
         printf("错误: 读取包失败: %s\n", path);
         return 1;
     }
-    if (sz < 12 || hdr[0] != 'A' || hdr[1] != 'U' || hdr[2] != 'R' || hdr[3] != 'A') {
-        printf("错误: 不是有效 .aua 包（缺少 AURA 包头）: %s\n", path);
+    if (sz < 12 || !is_aua_magic(hdr)) {
+        printf("错误: 不是有效 .aua 包（缺少 AURA/AURP 包头）: %s\n", path);
         return 1;
     }
+    printf("类型: %s\n", is_archive_pkg(hdr) ? "归档安装包 (AURP)" : "应用执行包 (AURA)");
 
     static const char *const keys[] = { "name", "display", "version", "icon", "color", "hidden" };
     printf("包文件: %s (%ld 字节)\n", path, sz);

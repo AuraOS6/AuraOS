@@ -542,7 +542,7 @@ static struct {
 } con = {0};
 
 /* 内置点阵字库已全部移除：字形统一来自全量 UTF-8 字库
-   (/run/utf-8字库/GNU_Unifont字库_18.0.01.hdf, Unicode 18.0 全码点空间)。ASCII 也走字库,
+   (/run/aura系统服务/aura字库/GNU_Unifont字库_18.0.01.hdf, Unicode 18.0 全码点空间)。ASCII 也走字库,
    码点即 U+0020..U+007F, 不再有独立的 ASCII/GB2312 点阵表与编码映射。 */
 
 /* ========== 16色调色板 ========== */
@@ -939,7 +939,7 @@ struct fbcon_canvas_info {
 
 /* ===== 全量 UTF-8 字库（运行时从 VFS 加载，不编进内核）=====
    来源：GNU Unifont 18.0.01（Unicode 18.0 全码点空间，126743 字形，16x16 点阵），
-   由 脚本工具/make_utf8_font.py 转成 .hdf；系统内存放于 /run/utf-8字库/GNU_Unifont字库_18.0.01.hdf。
+   由 脚本工具/make_utf8_font.py 转成 .hdf；系统内存放于 /run/aura系统服务/aura字库/GNU_Unifont字库_18.0.01.hdf。
    格式：28 字节头 + count×8 索引（码点升序，低1位=双列标志）+ count×32 位图。
    加载后只保存指针（字库来自 ISO 模块内存，常驻不释放），零拷贝。 */
 #define HDFONT_VERSION  1u

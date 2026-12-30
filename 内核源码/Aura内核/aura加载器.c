@@ -5132,7 +5132,7 @@ static int elf_run_buffer(const uint8_t *d, uint32_t size, const char *execfn,
                    execfn ? execfn : "?");
             ELF_RUN_FAIL(-1);
         }
-        /* 共享服务库窗（run/aura服务 目录下的 .aua）：所有应用共享映射同一物理页，
+        /* 共享服务库窗（run/aura系统服务 目录下的 .aua）：所有应用共享映射同一物理页，
            服务函数地址可直接被本应用调用（调用期不经过内核）。 */
         for (int si = 0; si < 共享窗数; si++) {
             uint64_t slo = 0, shi = 0;

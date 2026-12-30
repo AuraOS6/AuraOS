@@ -68,16 +68,16 @@ AuraOS/
 │  │  └─ Aura头文件/         内核与用户态共享的契约头
 │  ├─ 驱动文件(x86-64)/      显示、键鼠、USB、存储、网卡、ACPI、RTC 等驱动
 │  ├─ 字库源/                字体数据
-│  └─ Makefile、build_iso.sh、linker.ld
+│  └─ Makefile、linker.ld
 ├─ 用户源码/
-│  ├─ libc/、crt0.c、link_user.ld、pack_aura.sh
+│  ├─ libc/、crt0.c、link_user.ld
 │  ├─ Aura桌面2.0/           Rust 桌面 workspace（运行时、桌面主程序、图标资源/、Aura桌面资源/）
 │  ├─ 系统应用/               五个系统应用（各自含 入口 子文件夹与 图标/）
-│  ├─ 服务/（含独立共享引擎 Aura图形引擎2.0/、媒体解码库 媒体/、本地 deb 安装器 debin.c）、工具/、测试/、rootfs/
-│  └─ Cargo.toml、Cargo.lock（Rust workspace 根）、Makefile、build_aura2.sh、build_engine.sh、build_zm.sh
-├─ 终端源码/               终端模块、服务宿主与打包脚本
+│  ├─ 服务/（含独立共享引擎 Aura图形引擎2.0/、媒体解码服务/、网络支持服务/、deb软件兼容层/、wine软件包兼容层/；产物统一安装到 /run/aura系统服务/ 并保持子目录结构）、工具/、测试/、rootfs/
+│  └─ Cargo.toml、Cargo.lock（Rust workspace 根）、Makefile
+├─ 终端源码/               终端模块与服务宿主
 ├─ 可选源码/                  可选桌面原型（Material桌面）与只有图标的占位应用（应用/）
-├─ 脚本工具/                  构建、校验、虚拟机启动与资源生成脚本
+├─ 脚本工具/                  构建、校验、虚拟机启动与资源生成脚本（内核脚本/、用户脚本/）
 ├─ 测试用例/                  调度器用户态测试
 ├─ 界面截图/                  终端与桌面截图
 ├─ 编译产物/                  中间构建产物与最终 ISO（AuraOS.iso）

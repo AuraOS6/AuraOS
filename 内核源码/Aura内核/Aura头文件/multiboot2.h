@@ -59,12 +59,12 @@
    恰好一致"维持正确。抽出 用户态引导.c 时暴露出来（第三份没法
    再靠巧合维持），故收进本头 —— 模块表是引导器交进来的事实，本就该由引导
    契约定义。字段布局改动必须同时看内核入口.c 的填充代码。 */
-#define MB2_MAX_MODULES         256    /* 模块表上限（80B × 256 ≈ 20KB bss） */
+#define MB2_MAX_MODULES         256    /* 模块表上限（216B × 256 ≈ 54KB bss） */
 
 struct mb2_module {
     uint64_t start;        /* 内核虚拟地址（__mb2_stage 暂存区或 kmalloc 副本） */
     uint64_t size;         /* 字节数 */
-    char     cmdline[64];  /* 引导器给的模块路径（即 VFS 相对路径） */
+    char     cmdline[192]; /* 引导器给的模块路径（即 VFS 相对路径；含中文/多层服务目录可超 64 字节） */
     /* 是否已从 __mb2_stage 转存到 kmalloc 副本。
        必须有这个显式标记，不能用"地址是否在高半区"来判断：__mb2_stage 本身就
        落在高半区（内核链接在 0xffffffff80000000+，暂存区是 0xffffffff81xxxxxx），

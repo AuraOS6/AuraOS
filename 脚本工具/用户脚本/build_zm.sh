@@ -10,8 +10,9 @@
 # ============================================================================
 set -e
 
-ROOT="$(cd "$(dirname "$0")" && pwd)"
-REPO_ROOT="$(cd "$ROOT/.." && pwd)"
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
+ROOT="$REPO_ROOT/用户源码"
 OUT_ROOT="$REPO_ROOT/编译产物"
 BUILD_OUT="$OUT_ROOT/用户构建"
 APP_OUT="$OUT_ROOT/应用产物"
@@ -48,7 +49,7 @@ pack() {
     fi
     mkdir -p "$(dirname "$OUT_AUA")"
     # 第 5 参数 = 图标素材：pack_aura.sh 把它追加到包尾并把 icon 改写为 "宽,高"。
-    ./pack_aura.sh "$OUT_ELF" "$OUT_AUA" "$4" "$5"
+    "$SCRIPT_DIR/pack_aura.sh" "$OUT_ELF" "$OUT_AUA" "$4" "$5"
     echo "[zm] 完成: $OUT_AUA"
 }
 
@@ -68,10 +69,29 @@ pack libaura_files_2_entry.a \
     "name=文件管理器;display=文件管理器;icon=0;color=0xFFFFC94A;version=2.0" \
     "系统应用/Aura文件管理器2.0/图标/文件管理器.bgra"
 
-pack libaura_calculator_2_entry.a \
-    计算器2.0.elf "计算器/计算器" \
+# 计算器：预置安装包（AURP 归档），负载目录含应用本体与图标，安装时整目录解压到 /run/计算器/。
+# 未安装前镜像里没有 run/计算器；图标只随安装包解压后落到 /run/计算器/图标/。
+CALC_ELF="$BUILD_OUT/计算器2.0.elf"
+CALC_STAGE="$BUILD_OUT/计算器安装负载"
+CALC_AUA="$APP_OUT/计算器/计算器.aua"
+ld -nostdlib -static -T link_user.ld -z max-page-size=0x1000 -e _start \
+    --unresolved-symbols=ignore-all -q --emit-relocs --defsym=BASE=$BASE \
+    -o "$CALC_ELF" "$BUILD_OUT/crt0.o" "$LIBDIR/libaura_calculator_2_entry.a"
+if readelf -rW "$CALC_ELF" | grep -qE 'R_X86_64_(GOTPCREL|GOTPCRELX|32S?)'; then
+    echo "[zm] 错误: $CALC_ELF 里还有加载器不支持的重定位类型" >&2
+    exit 1
+fi
+rm -rf "$CALC_STAGE"
+mkdir -p "$CALC_STAGE/图标"
+"$SCRIPT_DIR/pack_aura.sh" "$CALC_ELF" "$CALC_STAGE/计算器.aua" \
     "name=计算器;display=计算器;icon=0;color=0xFF2F8BFF;version=2.0" \
     "系统应用/Aura计算器2.0/图标/计算器.bgra"
+cp "系统应用/Aura计算器2.0/图标/计算器.png" "$CALC_STAGE/图标/计算器.png"
+mkdir -p "$(dirname "$CALC_AUA")"
+"$SCRIPT_DIR/pack_installer.sh" "$CALC_STAGE" "$CALC_AUA" \
+    "name=计算器;display=计算器;icon=0;color=0xFF2F8BFF;version=2.0;description=轻量计算器，支持四则运算、百分比换算与键盘直接输入，预置安装后即可使用。" \
+    "系统应用/Aura计算器2.0/图标/计算器.bgra"
+echo "[zm] 完成安装包: $CALC_AUA"
 
 pack libaura_notepad_2_entry.a \
     记事本2.0.elf "记事本/记事本" \

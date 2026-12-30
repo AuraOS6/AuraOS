@@ -7185,10 +7185,10 @@ static int cmd_install(int argc, char **argv) {
     return rc;
 }
 
-/* 包管理器 - pkg：同步加载独立包管理器程序 run/命令/pkg.ml
+/* 包管理器 - pkg：同步加载独立包管理器程序 run/aura系统服务/包管理器/包管理器.aua
    安装/卸载逻辑全部在包里，终端只负责按路径加载 —— 避免两处实现漂移。 */
 static int cmd_pkg(int argc, char **argv) {
-    const char *prog = "run/命令/pkg.ml";
+    const char *prog = "run/aura系统服务/包管理器/包管理器.aua";
     int fd = sys_open(prog, O_RDONLY, 0);
     if (fd < 0) {
         printf("包管理器未安装: %s\n", prog);

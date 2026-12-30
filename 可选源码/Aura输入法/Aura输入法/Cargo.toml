@@ -1,0 +1,17 @@
+[workspace]
+exclude = ["拼音服务"]
+
+[package]
+name = "aura-ime"
+version = "0.1.0"
+edition = "2021"
+description = "Aura 输入法 —— 离线拼音和候选栏"
+
+[lib]
+name = "aura_ime"
+path = "src/lib.rs"
+crate-type = ["rlib"]
+
+[dependencies]
+aura-graphics-engine-2 = { path = "../../../用户源码/服务/Aura图形引擎2.0" }
+aura-runtime-2 = { path = "../../../用户源码/Aura桌面2.0/Aura运行时2.0" }

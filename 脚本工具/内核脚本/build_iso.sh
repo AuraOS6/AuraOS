@@ -18,9 +18,8 @@ set -e
 export LC_ALL=zh_CN.UTF-8 LANG=zh_CN.UTF-8
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
-cd "$SCRIPT_DIR"
-
-REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
+REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
+cd "$REPO_ROOT"
 OUT_ROOT="$REPO_ROOT/编译产物"
 KERNEL="$OUT_ROOT/内核构建/AuraOS-kernel.elf"
 ISO_DIR="$OUT_ROOT/镜像暂存"
@@ -29,12 +28,12 @@ MANIFEST="$OUT_ROOT/内核构建/fs_manifest.h"
 
 # [瘦身] 纯命令行版开关: 设为 1 时, ISO 只含 内核 + 终端 tty(含命令包等),
 #   不收集桌面应用、grub.cfg 只保留终端与关机等条目、不进桌面。
-#   用法: make iso-console   (等价 CONSOLE_ONLY=1 bash build_iso.sh)
+#   用法: make iso-console   (等价 CONSOLE_ONLY=1 bash 脚本工具/内核脚本/build_iso.sh)
 CONSOLE_ONLY="${CONSOLE_ONLY:-0}"
 export CONSOLE_ONLY          # python 段(grub.cfg 生成)也要读它
 
 # 【2026-11-07】第 1 代 dt HTML 桌面（C 引擎 + Aura桌面.html + 图标/壁纸）已彻底退休。
-#   桌面由 Rust 的 run/Aura图形引擎2.0/ 承担。旧 dt 渲染引擎**既不编译、也不进镜像**：
+#   桌面由 Rust 的 run/Aura桌面2.0/ 承担（共享图形引擎在 run/aura系统服务/）。旧 dt 渲染引擎**既不编译、也不进镜像**：
 #     · Aura渲染引擎.aua（旧 HTML 桌面宿主）—— 见下方 run/ 收集循环的硬排除
 #     · dt 素材（HTML/图标/壁纸/软件页/引导壁纸）默认不进 ISO，DT_ASSETS=1 才拷素材
 #   dt/ 源码保留在工作区供查阅，但 Makefile 不再有任何生成旧引擎 ELF/.aua 的规则。
@@ -81,14 +80,14 @@ fi
 # ---------- 6x. 预收集 用户源码/ 终端源码/ 下 .aua 包（供 GRUB 模块行 + ISO 拷贝共用） ----------
 # 2026-09-22 目录重组: 原 as/ → 用户源码/, 原 cm/ → 终端源码/ (内为终端模块)。
 AS_SRC_ROOT=""
-for _c in "$SCRIPT_DIR/../用户源码"; do
+for _c in "$REPO_ROOT/用户源码"; do
     [ -d "$_c" ] && { AS_SRC_ROOT="$_c"; break; }
 done
 if [ -z "$AS_SRC_ROOT" ]; then
-    echo "!! 找不到用户源码目录: $SCRIPT_DIR/../用户源码" >&2
+    echo "!! 找不到用户源码目录: $REPO_ROOT/用户源码" >&2
     exit 1
 fi
-CMD_SRC_ROOT="$SCRIPT_DIR/../终端源码"   # 命令包(终端模块)
+CMD_SRC_ROOT="$REPO_ROOT/终端源码"   # 命令包(终端模块)
 # 英文名中转目录 (避免中文名 cp 乱码)
 STAGE_DIR="$(mktemp -d "${TMPDIR:-/tmp}/aura_stage.XXXXXX")"
 cleanup_stage() { rm -rf "$STAGE_DIR"; }
@@ -120,11 +119,13 @@ shopt -s nullglob
 #   功能改由 dt/Aura桌面/Aura桌面.html 内的 HTML 应用承担 —— 同样排除残留包。
 # 【2026-11-07】Aura渲染引擎.aua 也排除：第 1 代 dt HTML 桌面宿主，源码树里
 #   还留着旧产物 run/Aura渲染引擎/Aura渲染引擎.aua，不排除就会被 glob 重新打进镜像。
-EXCLUDE_AS_DEFAULT="hello_usr.aua debin.aua 浏览器.aua 视频播放器.aua 终端.aua 窗口管理服务.aua 文件管理器.aua 任务管理器.aua 设置.aua Aura任务管理器.aua 文件管理器2.0.aua Aura渲染引擎.aua 计算器.aua 记事本.aua"
+EXCLUDE_AS_DEFAULT="hello_usr.aua debin.aua 浏览器.aua 视频播放器.aua 终端.aua 窗口管理服务.aua 文件管理器.aua 任务管理器.aua 设置.aua Aura任务管理器.aua 文件管理器2.0.aua Aura渲染引擎.aua 计算器.aua 记事本.aua 输入法.aua Aura输入法.aua"
 EXCLUDE_AS="${EXCLUDE_AS:-$EXCLUDE_AS_DEFAULT}"
 # 2026-11-06 应用分包：产物统一落在 编译产物/应用产物/<应用名>/<应用名>.aua，
 #   本脚本只从这里收集；旧的 用户源码/*.aua、终端源码/*.aua 扁平产物不再读取。
 APP_RUN_ROOT="$OUT_ROOT/应用产物"
+# [系统服务] 用户源码/服务/ 下各项目的产物根：安装到 /run/aura系统服务/ 并保持子目录结构。
+SVC_RUN_ROOT="$APP_RUN_ROOT/aura系统服务"
 aura_files=()
 for _f in "$APP_RUN_ROOT"/*/*.aua; do
     _b=$(basename "$_f")
@@ -136,11 +137,30 @@ for _f in "$APP_RUN_ROOT"/*/*.aua; do
         echo "  [跳过 run/] $_d/$_b  (第 1 代 dt 渲染引擎，已退休)"
         continue
     fi
+    # 旧服务布局残留（已迁到 aura系统服务/）：避免旧产物被重新打进 run/ 造成重复。
+    if [ "$_d" = "aura服务" ] || [ "$_d" = "软件包服务" ] || [ "$_d" = "包管理器" ]; then
+        echo "  [跳过 run/] $_d/$_b  (旧服务布局残留，已迁至 aura系统服务/)"
+        continue
+    fi
     case " $EXCLUDE_AS " in
         *" $_b "*) echo "  [跳过 run/] $_b  (测试程序或已弃用)"; continue;;
     esac
     aura_files+=("$_f")
 done
+# [系统服务] 递归收集 aura系统服务/ 下的嵌套服务包（媒体解码服务/…），保持源码子目录结构。
+if [ -d "$SVC_RUN_ROOT" ]; then
+    while IFS= read -r -d '' _f; do
+        _b=$(basename "$_f")
+        case " $EXCLUDE_AS " in
+            *" $_b "*) echo "  [跳过 run/] $_b  (测试程序或已弃用)"; continue;;
+        esac
+        _have=0
+        for _g in "${aura_files[@]}"; do
+            [ "$_g" = "$_f" ] && _have=1
+        done
+        [ "$_have" = 1 ] || aura_files+=("$_f")
+    done < <(find "$SVC_RUN_ROOT" -mindepth 2 -type f -name '*.aua' -print0 2>/dev/null | sort -z)
+fi
 # K71/K74: cm/命令/ 下的独立命令包(通用惯例: 一命令一文件, 执行包后缀 .ml)
 cmd_dir_aura_files=("$CMD_SRC_ROOT"/命令/*.ml)
 shopt -u nullglob
@@ -151,8 +171,8 @@ if [ "$CONSOLE_ONLY" = 1 ]; then
     #   在 `set -e` 下立即中止 ⇒ `make iso-console` 必然失败。
     #   软件包服务是用户态服务, 与"纯命令行版"无冲突, 故仅保留它。
     aura_files=()
-    [ -f "$APP_RUN_ROOT/软件包服务/软件包服务.aua" ] \
-        && aura_files+=("$APP_RUN_ROOT/软件包服务/软件包服务.aua")
+    [ -f "$SVC_RUN_ROOT/软件包服务.aua" ] \
+        && aura_files+=("$SVC_RUN_ROOT/软件包服务.aua")
     # 【2026-11-09 修复】Console 菜单项的 init= 就是终端 tty，精简集必须无条件带上；
     #   否则开机即刷 "[AURA] 读取失败: run/Aura终端tty/Aura终端tty.aua"。
     TTY_APP="$APP_RUN_ROOT/Aura终端tty/Aura终端tty.aua"
@@ -172,8 +192,8 @@ fi
 
 # MINI_GUI: 最小 GUI 组合 —— 只收集 桌面(图形栈/gc_* 已并入桌面, 见 2026-10-09 架构合并)(其余 as/ 应用不参与
 #   module 行与 ISO 拷贝), 用于"内核 + 终端 + 桌面 + 窗口管理服务"的极简桌面验证。
-#   用法: MINI_GUI=1 bash build_iso.sh
-#         MINI_GUI=1 MINI_GUI_EXTRA="视频播放器" bash build_iso.sh   # 按需追加应用(空格分隔)
+#   用法: MINI_GUI=1 bash 脚本工具/内核脚本/build_iso.sh
+#         MINI_GUI=1 MINI_GUI_EXTRA="视频播放器" bash 脚本工具/内核脚本/build_iso.sh   # 按需追加应用(空格分隔)
 if [ "${MINI_GUI:-0}" = 1 ]; then
     # 【2026-11-06】桌面换代为 Aura图形引擎2.0（Rust）。旧 dt HTML 引擎
     #   (Aura渲染引擎.aua) 不再参与构建与打包。
@@ -187,11 +207,16 @@ if [ "${MINI_GUI:-0}" = 1 ]; then
         echo "  [MINI_GUI] 未找到 $DESKTOP_APP —— 本次镜像不带桌面（只出终端）"
     fi
     # 独立图形引擎共享服务包：内核引导期装载为共享窗，两套桌面加载期绑定 aura_gfx_*。
-    ENGINE_APP="$APP_RUN_ROOT/Aura图形引擎2.0/Aura图形引擎2.0.aua"
+    ENGINE_APP="$SVC_RUN_ROOT/Aura图形引擎2.0/Aura图形引擎2.0.aua"
     if [ -f "$ENGINE_APP" ]; then
         aura_files+=("$ENGINE_APP")
     else
         echo "  [MINI_GUI] 缺少 $ENGINE_APP —— 桌面将无法绑定共享图形引擎" >&2
+    fi
+    # 包管理器（pkg 命令前端）：/run/aura系统服务/包管理器/包管理器.aua。
+    PKG_APP="$SVC_RUN_ROOT/包管理器/包管理器.aua"
+    if [ -f "$PKG_APP" ]; then
+        aura_files+=("$PKG_APP")
     fi
     if [ "${AURA_MATERIAL:-0}" = 1 ]; then
         MATERIAL_APP="$OUT_ROOT/Material/Material桌面/Material桌面.aua"
@@ -218,24 +243,24 @@ if [ "${MINI_GUI:-0}" = 1 ]; then
 fi
 
 # 【R15】BRIDGE_TEST=1：交界层严格自检 B8 要真跑一个"main 直接返回"的既有包，
-#   run/debin/debin.aua 是唯一满足条件的（tty/图形引擎/软件包服务都是常驻主循环）。
+#   run/aura系统服务/deb软件兼容层/debin.aua 是唯一满足条件的（tty/图形引擎/软件包服务都是常驻主循环）。
 #   它在默认 EXCLUDE_AS 里，这里按需追加，不污染日常镜像。
-if [ "${BRIDGE_TEST:-0}" = 1 ] && [ -f "$APP_RUN_ROOT/debin/debin.aua" ]; then
+if [ "${BRIDGE_TEST:-0}" = 1 ] && [ -f "$SVC_RUN_ROOT/deb软件兼容层/debin.aua" ]; then
     _have=0
     for _f in "${aura_files[@]}"; do
         [ "$(basename "$_f")" = "debin.aua" ] && _have=1
     done
     if [ "$_have" = 0 ]; then
-        aura_files+=("$APP_RUN_ROOT/debin/debin.aua")
-        echo "  [BRIDGE_TEST] 追加 run/debin/debin.aua (完整加载链路用)"
+        aura_files+=("$SVC_RUN_ROOT/deb软件兼容层/debin.aua")
+        echo "  [BRIDGE_TEST] 追加 run/aura系统服务/deb软件兼容层/debin.aua (完整加载链路用)"
     fi
 fi
 
-# 【系统服务】/run/aura服务/*.aua：图像/视频解码等用户态共享服务库。
+# 【系统服务】/run/aura系统服务/*：图像/视频解码与图形引擎等用户态共享服务库。
 #   MINI_GUI / CONSOLE_ONLY 会清空 aura_files，故在两段之后、MODULE_LINES 之前
 #   统一追加（带去重，默认模式收集循环已包含时不重复）。
 for _svc in 图像解码服务 视频解码服务; do
-    _f="$APP_RUN_ROOT/aura服务/$_svc.aua"
+    _f="$SVC_RUN_ROOT/媒体解码服务/$_svc.aua"
     [ -f "$_f" ] || continue
     _have=0
     for _g in "${aura_files[@]}"; do
@@ -251,13 +276,21 @@ done
 # 2026-10-31 系统目录树改造：ISO 内程序统一放 run/（原 as/ + cm/ 合并），
 #   module_string 统一带 "run/" 前缀，install_iso_apps 据此注册到 VFS run/。
 SW_DIR_NAME="run"
+AURA_SVC_DIR_NAME="aura系统服务"
+AURA_FONT_DIR_NAME="aura字库"
 USER_DIR_NAME="usr"
 MODULE_LINES=""
 if [ ${#aura_files[@]} -gt 0 ]; then
     for hf in "${aura_files[@]}"; do
         bn="$(basename "$hf")"
-        # 每个应用在自己的子目录：run/<应用名>/<应用名>.aua
-        sub="$(basename "$(dirname "$hf")")"
+        # 相对 应用产物/ 的目录即 run/ 下的子目录：普通应用 <应用名>/，服务保留
+        # aura系统服务/<子目录>/ 结构（与 用户源码/服务/ 一致）；例外路径退回单层目录名。
+        _rel="${hf#$APP_RUN_ROOT/}"
+        if [ "$_rel" != "$hf" ]; then
+            sub="$(dirname "$_rel")"
+        else
+            sub="$(basename "$(dirname "$hf")")"
+        fi
         MODULE_LINES="${MODULE_LINES}    module_path: odd(1:):/${SW_DIR_NAME}/${sub}/${bn}"$'\n'
         MODULE_LINES="${MODULE_LINES}    module_string: ${SW_DIR_NAME}/${sub}/${bn}"$'\n'
     done
@@ -290,33 +323,11 @@ if [ "$CONSOLE_ONLY" != 1 ]; then
     done
 fi
 
-# ---------- 6x2b. 包管理器命令包 run/命令/pkg.ml + 预置安装包 run/安装包/*.aua ----------
-# 包管理器程序本身（应用产物/包管理器/包管理器.aua，hidden=1）装成命令包 pkg.ml：
-#   终端内置命令 pkg 按路径 run/命令/pkg.ml 同步加载它（.ml 内容就是 .aua，
-#   加载器按 AURA 魔数识别，不看后缀）。
-# 安装包目录 run/安装包/ 里放的是【未被安装的安装包】：用户不输入 pkg install
-#   就不会落到 run/<应用名>/，桌面上也不会出现图标。
+# ---------- 6x2b. 预置安装包 run/安装包/*.aua ----------
+# 包管理器已迁到 aura系统服务/包管理器/包管理器.aua（终端 pkg 命令按该路径加载），
+# 不再作为 run/命令/pkg.ml 或桌面可见应用安装；安装包目录 run/安装包/ 里放的是
+# 【未被安装的安装包】：用户不输入 pkg install 就不会落到 run/<应用名>/。
 if [ "$CONSOLE_ONLY" != 1 ]; then
-    _pkgmgr="$APP_RUN_ROOT/包管理器/包管理器.aua"
-    if [ -f "$_pkgmgr" ]; then
-        mkdir -p "$ISO_DIR/${SW_DIR_NAME}/命令"
-        cp "$_pkgmgr" "$STAGE_DIR/pkg.ml"
-        cp "$STAGE_DIR/pkg.ml" "$ISO_DIR/${SW_DIR_NAME}/命令/pkg.ml"
-        MODULE_LINES="${MODULE_LINES}    module_path: odd(1:):/${SW_DIR_NAME}/命令/pkg.ml"$'\n'
-        MODULE_LINES="${MODULE_LINES}    module_string: ${SW_DIR_NAME}/命令/pkg.ml"$'\n'
-        echo "  命令包: run/命令/pkg.ml (包管理器)"
-    else
-        echo "  !! 缺少 $_pkgmgr —— 终端 pkg 命令不可用" >&2
-    fi
-    # 包管理器主程序本身也装成【可见应用】run/包管理器/包管理器.aua（目录名==文件名），
-    # 这样开始菜单出现"包管理器"，双击由桌面内置安装向导（码 5）打开图形安装界面。
-    if [ -f "$STAGE_DIR/pkg.ml" ]; then
-        mkdir -p "$ISO_DIR/${SW_DIR_NAME}/包管理器"
-        cp "$STAGE_DIR/pkg.ml" "$ISO_DIR/${SW_DIR_NAME}/包管理器/包管理器.aua"
-        MODULE_LINES="${MODULE_LINES}    module_path: odd(1:):/${SW_DIR_NAME}/包管理器/包管理器.aua"$'\n'
-        MODULE_LINES="${MODULE_LINES}    module_string: ${SW_DIR_NAME}/包管理器/包管理器.aua"$'\n'
-        echo "  包管理器应用: run/包管理器/包管理器.aua（开始菜单 → 图形安装向导）"
-    fi
     _pkgdir="$ISO_DIR/${SW_DIR_NAME}/安装包"
     mkdir -p "$_pkgdir"
     _calc="$APP_RUN_ROOT/计算器/计算器.aua"
@@ -328,6 +339,18 @@ if [ "$CONSOLE_ONLY" != 1 ]; then
         echo "  预置安装包: run/安装包/计算器.aua"
     else
         echo "  !! 缺少 $_calc —— 计算器安装包未预置" >&2
+    fi
+    # 输入法安装包：装到 /run/Aura输入法/Aura输入法.aua 后托盘输入法列表收录，
+    # 选中"Aura输入法"即可在桌面输入框用离线拼音打字。
+    _ime="$APP_RUN_ROOT/Aura输入法/Aura输入法.aua"
+    if [ -f "$_ime" ]; then
+        cp "$_ime" "$STAGE_DIR/pkg_ime.aua"
+        cp "$STAGE_DIR/pkg_ime.aua" "$_pkgdir/Aura输入法.aua"
+        MODULE_LINES="${MODULE_LINES}    module_path: odd(1:):/${SW_DIR_NAME}/安装包/Aura输入法.aua"$'\n'
+        MODULE_LINES="${MODULE_LINES}    module_string: ${SW_DIR_NAME}/安装包/Aura输入法.aua"$'\n'
+        echo "  预置安装包: run/安装包/Aura输入法.aua"
+    else
+        echo "  !! 缺少 $_ime —— 输入法安装包未预置" >&2
     fi
 fi
 
@@ -380,34 +403,34 @@ PKEOF
     MODULE_LINES="${MODULE_LINES}    module_string: ${SW_DIR_NAME}/命令.pack"$'\n'
 fi
 
-# ---------- 5y. 全量 UTF-8 点阵字库 → run/utf-8字库/GNU_Unifont字库_18.0.01.hdf ----------
+# ---------- 5y. 全量 UTF-8 点阵字库 → run/aura系统服务/aura字库/GNU_Unifont字库_18.0.01.hdf ----------
 #   来源 GNU Unifont 18.0.01（Unicode 18.0 全码点空间，126743 字形 16x16），由
 #   脚本工具/make_utf8_font.py 转成 .hdf（4.8MB）。不编进内核，运行时由
 #   install_iso_apps 作为全量字形来源装载。
-FONT_SRC="$SCRIPT_DIR/字库源/GNU_Unifont字库_18.0.01.hdf"
+FONT_SRC="$REPO_ROOT/内核源码/字库源/GNU_Unifont字库_18.0.01.hdf"
 if [ -f "$FONT_SRC" ]; then
-    MODULE_LINES="${MODULE_LINES}    module_path: odd(1:):/${SW_DIR_NAME}/utf-8字库/GNU_Unifont字库_18.0.01.hdf"$'\n'
-    MODULE_LINES="${MODULE_LINES}    module_string: ${SW_DIR_NAME}/utf-8字库/GNU_Unifont字库_18.0.01.hdf"$'\n'
+    MODULE_LINES="${MODULE_LINES}    module_path: odd(1:):/${SW_DIR_NAME}/${AURA_SVC_DIR_NAME}/${AURA_FONT_DIR_NAME}/GNU_Unifont字库_18.0.01.hdf"$'\n'
+    MODULE_LINES="${MODULE_LINES}    module_string: ${SW_DIR_NAME}/${AURA_SVC_DIR_NAME}/${AURA_FONT_DIR_NAME}/GNU_Unifont字库_18.0.01.hdf"$'\n'
 else
     echo "   (跳过字库: 未找到 字库源/GNU_Unifont字库_18.0.01.hdf，可用 脚本工具/make_utf8_font.py 生成)"
 fi
-# ---------- 5z. Aura 自有字库覆盖层 → run/utf-8字库/Aura字体.hdf ----------
+# ---------- 5z. Aura 自有字库覆盖层 → run/aura系统服务/aura字库/Aura字体.hdf ----------
 #   GNU Unifont 主库 GNU_Unifont字库_18.0.01.hdf 保持只读不改；个别自定义字形（如 U+262F 太极图）放这里，
 #   内核 fbcon 按【覆盖层优先、GNU Unifont 主库兜底】查找。由 脚本工具/make_aura_font.py 生成。
-AURA_FONT_SRC="$SCRIPT_DIR/字库源/Aura字体.hdf"
+AURA_FONT_SRC="$REPO_ROOT/内核源码/字库源/Aura字体.hdf"
 if [ -f "$AURA_FONT_SRC" ]; then
-    MODULE_LINES="${MODULE_LINES}    module_path: odd(1:):/${SW_DIR_NAME}/utf-8字库/Aura字体.hdf"$'\n'
-    MODULE_LINES="${MODULE_LINES}    module_string: ${SW_DIR_NAME}/utf-8字库/Aura字体.hdf"$'\n'
+    MODULE_LINES="${MODULE_LINES}    module_path: odd(1:):/${SW_DIR_NAME}/${AURA_SVC_DIR_NAME}/${AURA_FONT_DIR_NAME}/Aura字体.hdf"$'\n'
+    MODULE_LINES="${MODULE_LINES}    module_string: ${SW_DIR_NAME}/${AURA_SVC_DIR_NAME}/${AURA_FONT_DIR_NAME}/Aura字体.hdf"$'\n'
 else
     echo "   (跳过 Aura 覆盖字库: 未找到 字库源/Aura字体.hdf，可用 脚本工具/make_aura_font.py 生成)"
 fi
-# ---------- 5z2. Aura 彩色表情字库 → run/utf-8字库/Aura表情.hdf ----------
+# ---------- 5z2. Aura 彩色表情字库 → run/aura系统服务/aura字库/Aura表情.hdf ----------
 #   HDFC1 彩色位图(ARGB8888)，内核按文件头魔数识别为彩色字库，与单色点阵并存：
 #   文字仍走 GNU_Unifont字库_18.0.01.hdf，emoji 等彩色图标走这里(glyph 优先)。由 脚本工具/make_emoji_font.py 生成。
-EMOJI_FONT_SRC="$SCRIPT_DIR/字库源/Aura表情.hdf"
+EMOJI_FONT_SRC="$REPO_ROOT/内核源码/字库源/Aura表情.hdf"
 if [ -f "$EMOJI_FONT_SRC" ]; then
-    MODULE_LINES="${MODULE_LINES}    module_path: odd(1:):/${SW_DIR_NAME}/utf-8字库/Aura表情.hdf"$'\n'
-    MODULE_LINES="${MODULE_LINES}    module_string: ${SW_DIR_NAME}/utf-8字库/Aura表情.hdf"$'\n'
+    MODULE_LINES="${MODULE_LINES}    module_path: odd(1:):/${SW_DIR_NAME}/${AURA_SVC_DIR_NAME}/${AURA_FONT_DIR_NAME}/Aura表情.hdf"$'\n'
+    MODULE_LINES="${MODULE_LINES}    module_string: ${SW_DIR_NAME}/${AURA_SVC_DIR_NAME}/${AURA_FONT_DIR_NAME}/Aura表情.hdf"$'\n'
 else
     echo "   (跳过 Aura 表情字库: 未找到 字库源/Aura表情.hdf，可用 脚本工具/make_emoji_font.py 生成)"
 fi
@@ -415,7 +438,7 @@ fi
 #   AUBG1 资源(5字节魔数 + u32 宽 + u32 高 + RGB565 小端)，由
 #   终端源码/工具/png_to_bg.py 从 终端背景.png 生成。内核安装时按魔数识别
 #   (不认文件名)，fbcon 按当前分辨率最近邻采样 —— 分辨率/缩放变化自动适配。
-TTY_BG_SRC="$SCRIPT_DIR/../终端源码/终端模块/背景.bin"
+TTY_BG_SRC="$REPO_ROOT/终端源码/终端模块/背景.bin"
 if [ -f "$TTY_BG_SRC" ]; then
     mkdir -p "$ISO_DIR/${SW_DIR_NAME}/Aura终端tty"
     cp -f "$TTY_BG_SRC" "$ISO_DIR/${SW_DIR_NAME}/Aura终端tty/背景.bin"
@@ -426,7 +449,7 @@ else
     echo "   (跳过终端背景: 未找到 终端源码/终端模块/背景.bin, 用 工具/png_to_bg.py 生成)"
 fi
 # ---------- 5z4. 第二张终端背景图 → run/Aura终端tty/背景2.bin ----------
-TTY_BG2_SRC="$SCRIPT_DIR/../终端源码/终端模块/背景2.bin"
+TTY_BG2_SRC="$REPO_ROOT/终端源码/终端模块/背景2.bin"
 if [ -f "$TTY_BG2_SRC" ]; then
     mkdir -p "$ISO_DIR/${SW_DIR_NAME}/Aura终端tty"
     cp -f "$TTY_BG2_SRC" "$ISO_DIR/${SW_DIR_NAME}/Aura终端tty/背景2.bin"
@@ -445,7 +468,7 @@ fi
 # 各软件自己的图标（含文件管理器的用户目录图标与文件夹字形、设置的分页图标）跟随应用
 # 放在 run/<应用>/图标/（见 6x4）。目录与文件名就是源码里的样子，
 # 桌面包里 图标池::目录图标文件 与本布局一一对应。
-AURA_RES_SRC="$SCRIPT_DIR/../用户源码/Aura桌面2.0/Aura桌面资源"
+AURA_RES_SRC="$REPO_ROOT/用户源码/Aura桌面2.0/Aura桌面资源"
 
 # 按源码结构拷桌面自带图标：Aura桌面图标
 copy_icon_tree() {
@@ -500,7 +523,7 @@ fi
 # 桌面包里的图标池对这些槽位写死绝对路径（如 /run/设置/图标/设置.png），
 # 不再从桌面自己的 Aura桌面资源 里取别的软件的图标。
 #   系统应用源码 → 运行目录名（与 build_zm.sh 封包时的 <应用>/<应用>.aua 一致）
-APP_ICON_ROOT="$SCRIPT_DIR/../用户源码/系统应用"
+APP_ICON_ROOT="$REPO_ROOT/用户源码/系统应用"
 copy_app_icons() {
     local src="$1" dst="$2" _f _rel
     [ -d "$src" ] || return 0
@@ -517,19 +540,17 @@ if [ "$CONSOLE_ONLY" != 1 ]; then
     copy_app_icons "$APP_ICON_ROOT/Aura设置2.0/图标"       "$ISO_DIR/run/设置/图标"
     copy_app_icons "$APP_ICON_ROOT/Aura文件管理器2.0/图标" "$ISO_DIR/run/文件管理器/图标"
     copy_app_icons "$APP_ICON_ROOT/Aura记事本2.0/图标"     "$ISO_DIR/run/记事本/图标"
-    # 计算器：本体是 run/安装包/计算器.aua，安装后落在 run/计算器/ —— 图标先就位，
-    #   用户装完就能从自己的目录读到；装到其它目录时桌面回退用包内自带图标。
-    copy_app_icons "$APP_ICON_ROOT/Aura计算器2.0/图标"     "$ISO_DIR/run/计算器/图标"
+    # 计算器不预装：未安装前 run/计算器 不存在（图标随安装包解压后才落位）。
     # 终端：应用目录是 run/Aura终端tty/（背景.bin 也在这里）
-    copy_app_icons "$SCRIPT_DIR/../终端源码/终端模块/图标" "$ISO_DIR/run/Aura终端tty/图标"
+    copy_app_icons "$REPO_ROOT/终端源码/终端模块/图标" "$ISO_DIR/run/Aura终端tty/图标"
     # 尚未实现的应用（可选源码/应用/<名>/图标/）：只有图标、还没有软件本体，
     #   桌面上的占位图标仍按 run/<名>/图标/ 取图，将来做出应用直接落到同一目录。
-    for _opt in "$SCRIPT_DIR/../可选源码/应用"/*/; do
+    for _opt in "$REPO_ROOT/可选源码/应用"/*/; do
         [ -d "$_opt" ] || continue
         _on="$(basename "$_opt")"
         copy_app_icons "$_opt/图标" "$ISO_DIR/run/$_on/图标"
     done
-    echo "  应用图标 → run/<应用>/图标/（任务管理器/设置/文件管理器/记事本/计算器/终端/可选应用）"
+    echo "  应用图标 → run/<应用>/图标/（任务管理器/设置/文件管理器/记事本/终端/可选应用）"
 fi
 
 # ---------- 6y. 根文件系统包 rootfs/rootfs.pack ----------
@@ -540,10 +561,10 @@ fi
 # 内核只按条目路径建树，不含任何目录名/账户名 —— 与 Linux 的根文件系统一致。
 # 目录条目用 "路径/ 0" 表达空目录(pack 格式扩展, 见 register_pack_tree)。
 # ROOTFS=0 可关闭(内核将得到空根, 终端无家目录 —— 仅供调试)。
-ROOTFS_SRC="$SCRIPT_DIR/../用户源码/rootfs"
+ROOTFS_SRC="$REPO_ROOT/用户源码/rootfs"
 ROOTFS_ITEMS="${ROOTFS_ITEMS:-lib64/ld-linux-x86-64.so.2 lib/x86_64-linux-gnu/libc.so.6 tmp/hello}"
 EXTRA_ASSET_ROOT="$AS_SRC_ROOT/dt/Aura桌面"
-DEB_SRC="$SCRIPT_DIR/../用户源码/deb包"
+DEB_SRC="$REPO_ROOT/用户源码/deb包"
 # 账户真值源: "用户名|显示名" 列表；标准子目录顺序即 桌面/文档/下载/图片/视频/音乐
 # 2026-11-02: 账户/目录名统一小写 —— 管理员账户 = root，子目录 = zm/wd/xz/tp/sp/yy。
 AURA_ACCOUNTS="${AURA_ACCOUNTS:-root|管理员}"
@@ -565,7 +586,7 @@ if [ "${ROOTFS:-1}" = 1 ]; then
     AURA_ACCOUNTS="$AURA_ACCOUNTS" AURA_USER_SUBDIRS="$AURA_USER_SUBDIRS" \
     AURA_DESKTOP_APPS="$AURA_DESKTOP_APPS" AURA_APP_RUN_ROOT="$APP_RUN_ROOT" \
     ROOTFS_ITEMS="$ROOTFS_ITEMS" \
-    python3 - "$ROOTFS_PACK" "$SCRIPT_DIR" "$ROOTFS_SRC" "$EXTRA_ASSET_ROOT" "$DEB_SRC" "$ISO_DIR/run" << 'RPEOF'
+    python3 - "$ROOTFS_PACK" "$REPO_ROOT/内核源码" "$ROOTFS_SRC" "$EXTRA_ASSET_ROOT" "$DEB_SRC" "$ISO_DIR/run" << 'RPEOF'
 import sys, os, re, glob
 
 out, kdir, src, extra, debsrc, res_root = sys.argv[1:7]
@@ -805,7 +826,7 @@ fi
 # 【2026-11-06】测试 deb(aura-hello) 无实际用途，默认不再进 ISO；
 #   需要时 DEB_ASSETS=1。
 DEB_ASSETS="${DEB_ASSETS:-0}"
-DEBSRC="$SCRIPT_DIR/../用户源码/deb包"
+DEBSRC="$REPO_ROOT/用户源码/deb包"
 _ACCT0="${AURA_ACCOUNTS%%|*}"
 _DOC0="$(echo "$AURA_USER_SUBDIRS" | awk '{print $2}')"
 ISODEB="$ISO_DIR/usr/${_ACCT0}/${_DOC0:-WD}"
@@ -833,10 +854,10 @@ fi
 # 壁纸取"内核源码/主题/"目录（引导界面素材目录），找不到再回退桌面壁纸。
 #   GRUB 主题文件（theme.txt / background.png / select_*.png）由下面 python 段
 #   生成到 boot/grub/themes/auraos/；此处只定位源图。
-# 排查开关: NO_WALLPAPER=1 bash build_iso.sh —— 纯色背景。
+# 排查开关: NO_WALLPAPER=1 bash 脚本工具/内核脚本/build_iso.sh —— 纯色背景。
 WALLPAPER_SRC=""
-for _wp in "$SCRIPT_DIR/主题/壁纸2.png" \
-            "$SCRIPT_DIR/主题/壁纸.png" \
+for _wp in "$REPO_ROOT/内核源码/主题/壁纸2.png" \
+            "$REPO_ROOT/内核源码/主题/壁纸.png" \
             "$AS_SRC_ROOT/dt/Aura桌面/Aura壁纸/壁纸2.png"; do
     if [ -f "$_wp" ]; then WALLPAPER_SRC="$_wp"; break; fi
 done
@@ -1127,8 +1148,8 @@ else
     echo "!! 警告: ${SW_DIR_NAME}/命令/ 下没有任何 .ml（请先运行 终端源码/build_cmds.sh）"
 fi
 
-# 4.3 全量 UTF-8 点阵字库 → run/utf-8字库/GNU_Unifont字库_18.0.01.hdf（内核装载为 fbcon 扩展字库）
-FONTDIR="$ISO_DIR/${SW_DIR_NAME}/utf-8字库"
+# 4.3 全量 UTF-8 点阵字库 → run/aura系统服务/aura字库/（内核装载为 fbcon 扩展字库）
+FONTDIR="$ISO_DIR/${SW_DIR_NAME}/${AURA_SVC_DIR_NAME}/${AURA_FONT_DIR_NAME}"
 mkdir -p "$FONTDIR"
 if [ -f "$FONT_SRC" ]; then
     cp -f "$FONT_SRC" "$FONTDIR/GNU_Unifont字库_18.0.01.hdf"
@@ -1156,7 +1177,12 @@ mkdir -p "$SW"
 if [ ${#aura_files[@]} -gt 0 ]; then
     for hf in "${aura_files[@]}"; do
         bn="$(basename "$hf")"
-        sub="$(basename "$(dirname "$hf")")"
+        _rel="${hf#$APP_RUN_ROOT/}"
+        if [ "$_rel" != "$hf" ]; then
+            sub="$(dirname "$_rel")"
+        else
+            sub="$(basename "$(dirname "$hf")")"
+        fi
         # 英文名中转 (未登记的英文名包保持原名)
         stage_name="${AURA_RENAME[$bn]:-$bn}"
         mkdir -p "$SW/$sub"

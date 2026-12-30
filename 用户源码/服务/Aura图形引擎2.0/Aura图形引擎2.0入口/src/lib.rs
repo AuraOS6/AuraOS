@@ -64,7 +64,7 @@ static mut 快捷方式缓冲: [u8; 路径容量] = [0; 路径容量];
 static mut 壁纸配置缓冲: [u8; 路径容量] = [0; 路径容量];
 static mut 设置路径缓冲: [u8; 路径容量] = [0; 路径容量];
 /// 安装包整包暂存（BSS 静态区，必定可写；不再依赖大块 kmalloc）。
-static mut 安装缓冲: [u8; 4 * 1024 * 1024] = [0; 4 * 1024 * 1024];
+static mut 安装缓冲: [u8; 8 * 1024 * 1024] = [0; 8 * 1024 * 1024];
 
 /// 与内核 SchedTaskInfo ABI 对齐，仅用于内置任务管理器采样只读快照。
 #[repr(C)]
@@ -157,14 +157,55 @@ fn 元字段(buf: &[u8], key: &str, out: &mut [u8]) -> usize {
     0
 }
 
-/// 安装一个 .aua：整包读入 → 校验 → 写到 <目录>/<名>/<名>.aua → 写 usr/root/zm 桌面快捷方式。
-/// `目录` 为向导里填写的安装位置（空 = /run）；整套安装在一个函数内完成，
-/// GUI 向导与终端各自触发；落位规则与后端口径一致。
+fn 读小端16(b: &[u8], i: usize) -> usize {
+    (b[i] as usize) | ((b[i + 1] as usize) << 8)
+}
+
+fn 读小端32(b: &[u8], i: usize) -> usize {
+    (b[i] as usize)
+        | ((b[i + 1] as usize) << 8)
+        | ((b[i + 2] as usize) << 16)
+        | ((b[i + 3] as usize) << 24)
+}
+
+/// 归档内相对路径安全校验：非空、非绝对、无 '\\'、无 '.'/'..' 段。
+fn 归档路径安全(p: &[u8]) -> bool {
+    if p.is_empty() || p[0] == b'/' || p.contains(&b'\\') || p[p.len() - 1] == b'/' {
+        return false;
+    }
+    for 段 in p.split(|&b| b == b'/') {
+        if 段.is_empty() || 段 == b"." || 段 == b".." {
+            return false;
+        }
+    }
+    true
+}
+
+/// 按路径里的 '/' 逐级建父目录（路径须 NUL 结尾）。
+fn 建父目录链(路径: &[u8]) {
+    let mut i = 0usize;
+    while i < 路径.len() && 路径[i] != 0 {
+        if 路径[i] == b'/' && i > 0 {
+            let mut 段 = [0u8; 256];
+            let n = i.min(段.len() - 1);
+            段[..n].copy_from_slice(&路径[..n]);
+            段[n] = 0;
+            let _ = 运行时::建目录(&段[..=n]);
+        }
+        i += 1;
+    }
+}
+
+/// 安装一个 .aua：
+///   AURP 归档安装包 → 逐文件解压到 <目录>/<包名>/（可含任意多文件/子目录）
+///   AURA 执行包      → 直接放到 <目录>/<包名>/<包名>.aua（兼容旧式单文件包）
+/// 非 hidden=1 且含入口包时写 usr/root/zm 桌面快捷方式。
+/// `目录` 为向导里填写的安装位置（空 = /run）；GUI 向导与终端各自触发。
 fn 安装应用包(路径: &str, 目录: &str) -> bool {
     let 串 = unsafe { &mut *core::ptr::addr_of_mut!(路径缓冲) };
     let 长 = 写Nul(串, 路径);
     let 总 = 运行时::文件长度(&串[..=长]) as usize;
-    let 上限 = 4 * 1024 * 1024usize;
+    let 上限 = 8 * 1024 * 1024usize;
     if 总 < 12 || 总 > 上限 {
         return false;
     }
@@ -178,7 +219,13 @@ fn 安装应用包(路径: &str, 目录: &str) -> bool {
         }
         读 += n;
     }
-    if 读 != 总 || buf[0] != b'A' || buf[1] != b'U' || buf[2] != b'R' || buf[3] != b'A' {
+    if 读 != 总 {
+        return false;
+    }
+    let 魔 = &buf[..4];
+    let 是归档 = 魔 == &b"AURP"[..];
+    let 是应用 = 魔 == &b"AURA"[..];
+    if !是归档 && !是应用 {
         return false;
     }
     let 名 = match 路径.rfind('/') {
@@ -199,8 +246,7 @@ fn 安装应用包(路径: &str, 目录: &str) -> bool {
     let mut vbuf = [0u8; 8];
     let vn = 元字段(&buf[..读], "hidden", &mut vbuf);
     let 隐藏 = (vn == 1 && vbuf[0] == b'1') || (vn == 4 && &vbuf[..4] == &b"true"[..]);
-    // 安装位置：向导里可自定义（默认 /run）。去掉首尾空白与多余的 '/'，
-    // 逐级建目录后按 <目录>/<基>/<基>.aua 落位。
+    // 安装位置：向导里可自定义（默认 /run）。去掉首尾空白与多余的 '/'。
     let 输入 = 目录.trim().trim_matches('/');
     let 根 = if 输入.is_empty() { "run" } else { 输入 };
     let mut 目 = [0u8; 192];
@@ -218,30 +264,98 @@ fn 安装应用包(路径: &str, 目录: &str) -> bool {
         Ok(s) => s,
         Err(_) => "run/",
     };
-    // <目录>/<名> 目录
+    // <目录>/<包名> 目录
     let mut p = [0u8; 192];
     let mut pl = 0usize;
     if !追加段(&mut p, &mut pl, 目串) || !追加段(&mut p, &mut pl, 基) {
         return false;
     }
     let _ = 运行时::建目录(&p[..=pl]);
-    // <目录>/<名>/<名>.aua（整包含包尾图标一起落位）
-    let mut fp = [0u8; 256];
-    let mut fl = 0usize;
-    if !追加段(&mut fp, &mut fl, 目串)
-        || !追加段(&mut fp, &mut fl, 基)
-        || !追加段(&mut fp, &mut fl, "/")
-        || !追加段(&mut fp, &mut fl, 基)
-        || !追加段(&mut fp, &mut fl, ".aua")
-    {
-        return false;
+
+    let mut 有入口 = false;
+    if 是归档 {
+        // AURP: [12B 头 + meta][u32 文件数][u16 路径长 + 路径 + u32 数据长 + 数据]*
+        let 元长 = 读小端32(&buf[..读], 5);
+        let mut pos = match 12usize.checked_add(元长) {
+            Some(v) if v + 4 <= 读 => v,
+            _ => return false,
+        };
+        let 文件数 = 读小端32(&buf[..读], pos);
+        pos += 4;
+        if 文件数 == 0 || 文件数 > 4096 {
+            return false;
+        }
+        let mut 写数 = 0usize;
+        for _ in 0..文件数 {
+            if pos + 2 > 读 {
+                return false;
+            }
+            let plen = 读小端16(&buf[..读], pos);
+            pos += 2;
+            if plen == 0 || plen > 512 || pos + plen + 4 > 读 {
+                return false;
+            }
+            let 原路 = &buf[pos..pos + plen];
+            pos += plen;
+            let dlen = 读小端32(&buf[..读], pos);
+            pos += 4;
+            if pos + dlen > 读 {
+                return false;
+            }
+            let 数据 = &buf[pos..pos + dlen];
+            pos += dlen;
+            if !归档路径安全(原路) {
+                continue;
+            }
+            let 相对 = match core::str::from_utf8(原路) {
+                Ok(s) => s,
+                Err(_) => continue,
+            };
+            let mut fp = [0u8; 384];
+            let mut fl = 0usize;
+            if !追加段(&mut fp, &mut fl, 目串)
+                || !追加段(&mut fp, &mut fl, 基)
+                || !追加段(&mut fp, &mut fl, "/")
+                || !追加段(&mut fp, &mut fl, 相对)
+            {
+                return false;
+            }
+            建父目录链(&fp[..=fl]);
+            let _ = 运行时::删文件(&fp[..=fl]);
+            if !运行时::写文件(&fp[..=fl], 数据) {
+                return false;
+            }
+            写数 += 1;
+            if 相对.len() == 基.len() + 4
+                && &相对.as_bytes()[..基.len()] == 基.as_bytes()
+                && &相对.as_bytes()[基.len()..] == &b".aua"[..]
+            {
+                有入口 = true;
+            }
+        }
+        if 写数 == 0 {
+            return false;
+        }
+    } else {
+        // AURA 执行包：整包含包尾图标一起落位到 <目录>/<包名>/<包名>.aua
+        let mut fp = [0u8; 256];
+        let mut fl = 0usize;
+        if !追加段(&mut fp, &mut fl, 目串)
+            || !追加段(&mut fp, &mut fl, 基)
+            || !追加段(&mut fp, &mut fl, "/")
+            || !追加段(&mut fp, &mut fl, 基)
+            || !追加段(&mut fp, &mut fl, ".aua")
+        {
+            return false;
+        }
+        let _ = 运行时::删文件(&fp[..=fl]);
+        if !运行时::写文件(&fp[..=fl], &buf[..读]) {
+            return false;
+        }
+        有入口 = true;
     }
-    let _ = 运行时::删文件(&fp[..=fl]);
-    if !运行时::写文件(&fp[..=fl], &buf[..读]) {
-        return false;
-    }
-    // 桌面快捷方式（hidden=1 的内部组件不写）
-    if !隐藏 {
+    // 桌面快捷方式（hidden=1 的内部组件/系统软件不写）
+    if !隐藏 && 有入口 {
         let _ = 运行时::建目录(b"usr/root\0");
         let _ = 运行时::建目录(b"usr/root/zm\0");
         let mut sc = [0u8; 192];

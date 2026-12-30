@@ -1184,7 +1184,8 @@ void kernel_main(void) {
                 }
                 m->size = sz;
                 int k = 0;
-                for (; k < 63 && k < (int)str_cap && mstr[k]; k++) m->cmdline[k] = mstr[k];
+                int cl_cap = (int)sizeof(m->cmdline) - 1;
+                for (; k < cl_cap && k < (int)str_cap && mstr[k]; k++) m->cmdline[k] = mstr[k];
                 m->cmdline[k] = 0;
                 g_mb2_module_count++;
             }
@@ -1740,7 +1741,7 @@ void kernel_main(void) {
     /* 【A 档 应用动态映射灰度开关】
        默认关闭，行为与恒等映射(VA=PA)完全一致；加 dynmap=1 才为每个应用的
        keep 区分配独立物理页帧并映射 VA→PA。构建测试镜像可用：
-         CMDLINE_EXTRA="dynmap=1 bootlog=1" bash build_iso.sh
+         CMDLINE_EXTRA="dynmap=1 bootlog=1" bash 脚本工具/内核脚本/build_iso.sh
        打印这一行是为了在串口/屏幕上能直接确认开关确实生效。 */
     if (cmdline_has(g_boot_cmdline, "dynmap=1")) {
         g_app_dynmap = 1;          /* 声明见 Aura内核唯一总契约头.h（单点真值源） */

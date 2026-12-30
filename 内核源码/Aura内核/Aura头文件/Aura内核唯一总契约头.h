@@ -119,7 +119,7 @@ extern int g_app_dynmap;
                             * 解耦栈会让切表前后同一 VA 落到不同物理页。 */
 #define PT_KEEP_DEVICE 8   /* 共享设备/MMIO 恒等映射窗（例如帧缓冲）：
                             * 允许落在应用/动态区之外，dynmap 不复制它。 */
-#define PT_KEEP_SHARED 16  /* 用户态共享服务库窗（/run/aura服务 下 .aua）：
+#define PT_KEEP_SHARED 16  /* 用户态共享服务库窗（/run/aura系统服务 下 .aua）：
                             * 恒等映射、U=1、owned=0，所有应用共享同一物理页，
                             * 退出不回收；dynmap=1 也不复制它。 */
 

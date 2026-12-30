@@ -59,7 +59,7 @@ if not WORKSPACE:
 ROOT = os.path.join(WORKSPACE, '内核源码')       # 内核源码/
 USER_DIR = os.path.join(WORKSPACE, '用户源码')
 
-# 用户态通用旗标（取自 用户源码/build_real.sh 的真机编译标志；
+# 用户态通用旗标（取自 用户源码/Makefile 的真机编译标志；
 # 不加 -w —— 真实构建静默告警，IDE 应当把真实问题显示出来）。
 USER_CFLAGS = [
     '-ffreestanding', '-fno-builtin', '-fno-stack-protector', '-mno-red-zone', '-m64',

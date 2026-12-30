@@ -15,6 +15,54 @@ static mut 池: [[u8; 每槽字节]; 槽数] = [[0u8; 每槽字节]; 槽数];
 static mut 规格: [(u32, u32); 槽数] = [(0, 0); 槽数];
 static mut 用量: usize = 0;
 
+/// 安装向导大图标：独立静态槽，不占应用图标池的 8 个槽位。
+static mut 向导图标像素: [u8; 每槽字节] = [0u8; 每槽字节];
+static mut 向导图标规格: (u32, u32) = (0, 0);
+
+/// 清空安装向导大图标（切换安装包/关闭向导时调用）。
+pub fn 清向导图标() {
+    // SAFETY: 单线程桌面主循环；只清规格，像素留待下次覆盖。
+    unsafe {
+        向导图标规格 = (0, 0);
+    }
+}
+
+/// 读入安装包尾图标（`宽×高×4` BGRA），尺寸超限或读取不足返回 false。
+pub fn 装向导图标(宽: u32, 高: u32, 读取: impl FnOnce(&mut [u8]) -> usize) -> bool {
+    // SAFETY: 清失败状态。
+    unsafe {
+        向导图标规格 = (0, 0);
+    }
+    if 宽 == 0 || 高 == 0 || 宽 > 边长上限 || 高 > 边长上限 {
+        return false;
+    }
+    let 需 = (宽 as usize) * (高 as usize) * 4;
+    // SAFETY: 单线程写入专用静态缓冲。
+    let 缓冲 = unsafe { &mut *core::ptr::addr_of_mut!(向导图标像素) };
+    if 读取(&mut 缓冲[..需]) != 需 {
+        return false;
+    }
+    // SAFETY: 写完像素后再发布规格。
+    unsafe {
+        向导图标规格 = (宽, 高);
+    }
+    true
+}
+
+/// 取安装向导大图标：返回 (像素 `宽×高×4`, 宽, 高)。
+pub fn 取向导图标() -> Option<(&'static [u8], u32, u32)> {
+    // SAFETY: 只读已发布的规格与像素。
+    unsafe {
+        let (宽, 高) = 向导图标规格;
+        if 宽 == 0 || 高 == 0 {
+            return None;
+        }
+        let 长 = (宽 as usize) * (高 as usize) * 4;
+        let p = core::ptr::addr_of!(向导图标像素) as *const u8;
+        Some((core::slice::from_raw_parts(p, 长), 宽, 高))
+    }
+}
+
 /// 扫描开始：槽位重新分配（像素不必擦，写入时覆盖）。
 pub fn 重置() {
     // SAFETY: 单线程桌面主循环，调用点不在任何 `取` 的借用期内。

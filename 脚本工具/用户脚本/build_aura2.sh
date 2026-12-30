@@ -13,8 +13,9 @@
 # ============================================================================
 set -e
 
-ROOT="$(cd "$(dirname "$0")" && pwd)"
-REPO_ROOT="$(cd "$ROOT/.." && pwd)"
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
+ROOT="$REPO_ROOT/用户源码"
 OUT_ROOT="$REPO_ROOT/编译产物"
 BUILD_OUT="$OUT_ROOT/用户构建"
 APP_OUT="$OUT_ROOT/应用产物"
@@ -46,11 +47,11 @@ if [ "${1:-}" = --material ]; then
 fi
 STATIC_LIB="$RUST_OUT/$TARGET/release/libaura_desktop_2_entry.a"
 mkdir -p "$BUILD_OUT" "$RUST_OUT"
-# [共享服务库] PNG/BMP 解码由 /run/aura服务/ 下的用户态共享服务库（用户源码/Makefile
-# 的 图像解码服务/视频解码服务 目标）提供；桌面不再静态链接 服务/媒体/图像解码器.c 与 服务/媒体/解压.c，
+# [共享服务库] PNG/BMP 解码由 /run/aura系统服务/ 下的用户态共享服务库（用户源码/Makefile
+# 的 图像解码服务/视频解码服务 目标，位于 媒体解码服务/ 子目录）提供；桌面不再静态链接 服务/媒体解码服务/图像解码器.c 与 服务/媒体解码服务/解压.c，
 # 运行时直调 aura_img_decode（同一 CPL3/CR3 普通函数调用，不经内核）；服务/媒体/ 源文件与内存缓冲区逻辑保留不动。
 # [独立图形引擎] 液态玻璃与核心光栅下沉到 Aura图形引擎2.0.aua，先构建它再编桌面。
-bash "$ROOT/build_engine.sh"
+bash "$SCRIPT_DIR/build_engine.sh"
 
 cd "$WORKSPACE"
 RUSTFLAGS="-C relocation-model=static -C code-model=large" \
@@ -80,5 +81,5 @@ if [ "${1:-}" = --material ]; then
 else
     _meta="name=AURA2;display=Aura桌面2.0;icon=0;color=0xFF4FC3F7;version=2.0;hidden=1;heap_size=$HEAP_SIZE"
 fi
-./pack_aura.sh "$OUT_ELF" "$OUT_AUA" "$_meta"
+"$SCRIPT_DIR/pack_aura.sh" "$OUT_ELF" "$OUT_AUA" "$_meta"
 echo "[aura2] 完成: $OUT_AUA"

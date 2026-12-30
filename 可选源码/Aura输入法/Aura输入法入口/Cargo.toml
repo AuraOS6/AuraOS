@@ -1,0 +1,25 @@
+[workspace]
+
+[package]
+name = "aura-ime-entry"
+version = "0.1.0"
+edition = "2021"
+description = "Aura 输入法 —— 安装包入口"
+
+[lib]
+name = "aura_ime_entry"
+path = "src/lib.rs"
+crate-type = ["staticlib"]
+
+[dependencies]
+aura-ime = { path = "../Aura输入法" }
+aura-runtime-2 = { path = "../../../用户源码/Aura桌面2.0/Aura运行时2.0" }
+aura-graphics-engine-2 = { path = "../../../用户源码/服务/Aura图形引擎2.0" }
+
+[profile.dev]
+panic = "abort"
+
+[profile.release]
+panic = "abort"
+opt-level = 2
+lto = true

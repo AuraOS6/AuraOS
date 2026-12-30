@@ -26,6 +26,7 @@ dependencies = [
  "aura-calculator-2",
  "aura-file-picker-2",
  "aura-graphics-engine-2",
+ "aura-ime",
  "aura-notepad-2",
  "aura-runtime-2",
 ]
@@ -72,6 +73,14 @@ name = "aura-graphics-engine-2-service"
 version = "0.1.0"
 dependencies = [
  "aura-graphics-engine-2",
+]
+
+[[package]]
+name = "aura-ime"
+version = "0.1.0"
+dependencies = [
+ "aura-graphics-engine-2",
+ "aura-runtime-2",
 ]
 
 [[package]]

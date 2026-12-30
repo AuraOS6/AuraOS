@@ -1,6 +1,6 @@
 #!/bin/sh
 # ============================================================================
-# 构建 Aura 图形引擎 2.0 共享服务库 → Aura图形引擎2.0.aua
+# 构建 Aura 图形引擎 2.0 共享服务库 → 编译产物/应用产物/aura系统服务/Aura图形引擎2.0/Aura图形引擎2.0.aua
 # ----------------------------------------------------------------------------
 # 两套桌面（Aura桌面2.0 / Material桌面）不各自携带液态玻璃与核心光栅实现，
 # 而是加载期由内核 ELF 加载器直接绑定本服务导出的 aura_gfx_* 符号。
@@ -9,15 +9,18 @@
 # ============================================================================
 set -e
 
-ROOT="$(cd "$(dirname "$0")" && pwd)"
-REPO_ROOT="$(cd "$ROOT/.." && pwd)"
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
+ROOT="$REPO_ROOT/用户源码"
 OUT_ROOT="$REPO_ROOT/编译产物"
 BUILD_OUT="$OUT_ROOT/用户构建"
 APP_OUT="$OUT_ROOT/应用产物"
 CARGO="${CARGO:-$HOME/.cargo/bin/cargo}"
 TARGET=x86_64-unknown-linux-gnu
 OUT_ELF="$BUILD_OUT/Aura图形引擎服务.elf"
-OUT_AUA="$APP_OUT/Aura图形引擎2.0/Aura图形引擎2.0.aua"
+# 图形引擎属于系统服务：产物统一放 应用产物/aura系统服务/，并保留 服务/ 下的目录名，
+# 即 服务/Aura图形引擎2.0/ → 应用产物/aura系统服务/Aura图形引擎2.0/Aura图形引擎2.0.aua。
+OUT_AUA="$APP_OUT/aura系统服务/Aura图形引擎2.0/Aura图形引擎2.0.aua"
 RUST_OUT="$BUILD_OUT/Rust"
 WORKSPACE="$ROOT"
 STATIC_LIB="$RUST_OUT/$TARGET/release/libaura_graphics_engine_2_service.a"
@@ -52,6 +55,8 @@ fi
 readelf -sW "$OUT_ELF" | grep -E ' aura_gfx_' | head -10
 
 mkdir -p "$(dirname "$OUT_AUA")"
-./pack_aura.sh "$OUT_ELF" "$OUT_AUA" \
+"$SCRIPT_DIR/pack_aura.sh" "$OUT_ELF" "$OUT_AUA" \
     "name=AURAGFX;display=Aura图形引擎2.0;icon=0;color=0xFF4FC3F7;version=2.0;hidden=1"
+# 清理旧布局产物（aura服务/ 与更早的 Aura图形引擎2.0/），避免被 build_iso 扫描重打。
+rm -rf "$APP_OUT/Aura图形引擎2.0" "$APP_OUT/aura服务"
 echo "[engine] 完成: $OUT_AUA"

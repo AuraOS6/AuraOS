@@ -106,15 +106,15 @@ extern int   mm_free_pages_addr(void *addr, unsigned int order);
 #define BR_PTE_USER      0x4ULL
 #define BR_MMIO_VA       0xFFFF840000000000ULL
 #define BR_BAD_PKG       "/bridge_bad.aua"
-#define BR_DBG_APP       "run/debin/debin.aua"   /* 唯一 main 直接 return 的既有应用 */
+#define BR_DBG_APP       "run/aura系统服务/deb软件兼容层/debin.aua"   /* 唯一 main 直接 return 的既有应用 */
 
 /* ISO 里可能存在的 .aua 包（默认精简集 + BRIDGE_TEST=1 追加项） */
 static const char *br_apps[] = {
     "run/Aura终端tty/Aura终端tty.aua",
-    "run/软件包服务/软件包服务.aua",
+    "run/aura系统服务/软件包服务.aua",
     BR_DBG_APP,
     "run/Aura任务管理器/Aura任务管理器.aua",
-    "run/Aura图形引擎2.0/Aura图形引擎2.0.aua",
+    "run/aura系统服务/Aura图形引擎2.0/Aura图形引擎2.0.aua",
     "run/文件管理器/文件管理器.aua",
     "run/设置/设置.aua",
     NULL

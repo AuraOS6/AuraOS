@@ -1096,7 +1096,7 @@ int deb_install_from_mem(const uint8_t *deb, size_t size, bool force) {
     return deb_install_to_mem(deb, size, force, NULL);
 }
 
-/* 安装内嵌的真实 deb（ tree_2.1.1 由 deb_payload.c 嵌入） */
+/* 安装内嵌的真实 deb（ tree_2.1.1 由 deb软件兼容层/deb_payload.c 嵌入） */
 int deb_install_embedded(bool force) {
     extern const unsigned char g_tree_deb_payload[];
     extern unsigned int g_tree_deb_payload_len;

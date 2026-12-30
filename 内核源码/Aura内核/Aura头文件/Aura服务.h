@@ -1,8 +1,8 @@
 /* ============================================================================
- * Aura服务.h — AuraOS 系统级用户态服务（/run/aura服务/ 下 .aua）调用契约
+ * Aura服务.h — AuraOS 系统级用户态服务（/run/aura系统服务/ 下 .aua）调用契约
  * ----------------------------------------------------------------------------
  * 目标：图像解码、视频解码等基础能力不静态链进桌面/各应用，而是编译成
- *       /run/aura服务/ 下的 .aua 服务包；内核引导阶段把它们作为“用户态共享
+ *       /run/aura系统服务/ 下的 .aua 服务包（保持 用户源码/服务/ 的子目录结构）；内核引导阶段把它们作为“用户态共享
  *       服务库”装载到镜像区固定窗口（服务共享.c），并在创建每个应用的私有
  *       页表时以 U=1、共享物理页映射进该应用地址空间；应用加载期的未定义
  *       符号若匹配服务导出名字，直接绑定到服务函数地址。
@@ -20,14 +20,14 @@
 
 #include <stdint.h>
 
-/* ---- 图像解码服务（/run/aura服务/图像解码服务.aua） ---- */
+/* ---- 图像解码服务（/run/aura系统服务/媒体解码服务/图像解码服务.aua） ---- */
 extern long aura_img_size(const void *输入, uint32_t 输入长度,
                           uint32_t *宽, uint32_t *高);
 extern long aura_img_decode(const void *输入, uint32_t 输入长度,
                             void *输出, uint32_t 输出容量,
                             uint32_t *宽, uint32_t *高, uint32_t *所需);
 
-/* ---- 视频解码服务（/run/aura服务/视频解码服务.aua） ---- */
+/* ---- 视频解码服务（/run/aura系统服务/媒体解码服务/视频解码服务.aua） ---- */
 /* 内部结构 AviInfo 由调用方按 视频解码器.h 布局提供（工作区存放帧索引表）。 */
 extern long aura_jpeg_decode(const void *输入, uint32_t 输入长度,
                              void *输出, uint32_t 输出容量,
@@ -45,7 +45,7 @@ extern long aura_avi_frame(const void *输入, uint32_t 输入长度, uint32_t �
                            uint32_t *帧数);
 extern const char *aura_codec_version(void);
 
-/* ---- 图形引擎服务（run/Aura图形引擎2.0/Aura图形引擎2.0.aua） ---- */
+/* ---- 图形引擎服务（run/aura系统服务/Aura图形引擎2.0/Aura图形引擎2.0.aua） ---- */
 /* 目标帧缓冲为调用方线性 ARGB（跨距=每行 u32 数），服务原地绘制、零分配。 */
 extern int aura_gfx_fill_rect(void *基址, uint32_t 宽, uint32_t 高, uint32_t 跨距,
                               int x, int y, uint32_t w, uint32_t h, uint32_t argb);

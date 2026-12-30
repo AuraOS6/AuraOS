@@ -315,14 +315,14 @@ $(BUILD_DIR)/%.o: $(SRC_DIR)/%.c
 
 
 iso: $(KERNEL_BIN)
-	@bash build_iso.sh
+	@bash ../脚本工具/内核脚本/build_iso.sh
 
 # [瘦身] 纯命令行版 ISO: 只含 内核 + 终端模块(含命令包), 不打包桌面应用,
 #   grub.cfg 只保留终端与关机等条目。
 #   产物是 编译产物/AuraOS-console.iso —— 【不再覆盖】编译产物/AuraOS.iso,
 #   否则"同一路径一会儿有桌面一会儿没有", 极容易挂错 ISO 排查半天。
 iso-console: $(KERNEL_BIN)
-	@CONSOLE_ONLY=1 bash build_iso.sh
+	@CONSOLE_ONLY=1 bash ../脚本工具/内核脚本/build_iso.sh
 
 clean:
 	@rm -rf "$(BUILD_DIR)" "$(ISO_DIR)"

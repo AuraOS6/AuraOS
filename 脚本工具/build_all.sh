@@ -22,7 +22,7 @@ fi
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 APP="$ROOT/用户源码"
 KRN="$ROOT/内核源码"
-CMD="$ROOT/终端源码"
+USR_SCRIPTS="$ROOT/脚本工具/用户脚本"
 OUT_ROOT="$ROOT/编译产物"
 LOG_DIR="$OUT_ROOT/构建日志"
 mkdir -p "$LOG_DIR"
@@ -59,13 +59,13 @@ step() {   # step <描述> <日志> <命令...>
 
 step "1) 用户态应用：构建全部 .aua" "$LOG_DIR/用户态应用.log" make -C "$APP"
 
-step "2) 终端：构建 Aura终端tty.aua" "$LOG_DIR/终端.log" bash "$CMD/build.sh"
+step "2) 终端：构建 Aura终端tty.aua" "$LOG_DIR/终端.log" bash "$USR_SCRIPTS/终端build.sh"
 
 # 2b) Rust 桌面（可选）：ISO 需要 编译产物/应用产物/Aura桌面2.0/Aura桌面2.0.aua，
 #     由命令行 `gui -1` 启动；缺它会少一个应用包。
 if command -v cargo > /dev/null 2>&1; then
     step "2b) Rust 桌面：构建 Aura桌面2.0.aua" "$LOG_DIR/桌面.log" \
-         bash "$APP/build_aura2.sh"
+         bash "$USR_SCRIPTS/build_aura2.sh"
 else
     echo "=== 2b) 跳过 Rust 桌面（未找到 cargo）==="
     echo "  提示：没有 Rust 工具链时 ISO 仍可生成，但桌面包缺失。"
@@ -76,9 +76,17 @@ fi
 # 开始菜单/桌面图标/快捷键找不到任何 Aura 应用。
 if command -v cargo > /dev/null 2>&1; then
     step "2c) Rust 内置应用：任务管理器 / 设置 / 文件管理器 / 计算器 / 记事本" "$LOG_DIR/内置应用.log" \
-         bash "$APP/build_zm.sh"
+         bash "$USR_SCRIPTS/build_zm.sh"
 else
     echo "=== 2c) 跳过 Rust 内置应用（未找到 cargo）==="
+fi
+
+# 2c2) Aura输入法安装包（可选源码/Aura输入法 → run/安装包/Aura输入法.aua，由安装向导/包管理器安装）。
+if command -v cargo > /dev/null 2>&1; then
+    step "2c2) Aura输入法安装包：Aura输入法.aua" "$LOG_DIR/Aura输入法.log" \
+         bash "$USR_SCRIPTS/build_ime.sh"
+else
+    echo "=== 2c2) 跳过 Aura输入法安装包（未找到 cargo）==="
 fi
 
 # 2d) Material 桌面（可选源码）默认不再参与构建：一次 make 只产出 Aura桌面2.0 单桌面 ISO。

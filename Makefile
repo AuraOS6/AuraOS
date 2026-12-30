@@ -26,18 +26,18 @@ apps:
 	$(MAKE) -C 用户源码
 
 terminal:
-	@bash 终端源码/build.sh
+	@bash 脚本工具/用户脚本/终端build.sh
 
 desktop:
-	@bash 用户源码/build_aura2.sh
+	@bash 脚本工具/用户脚本/build_aura2.sh
 
-# 共享图形引擎独立构建：产出 run/Aura图形引擎2.0/Aura图形引擎2.0.aua，
+# 共享图形引擎独立构建：产出 run/aura系统服务/Aura图形引擎2.0/Aura图形引擎2.0.aua，
 # 两套桌面加载期绑定 aura_gfx_*，不再各自携带液态玻璃与光栅实现。
 engine:
-	@bash 用户源码/build_engine.sh
+	@bash 脚本工具/用户脚本/build_engine.sh
 
 builtin-apps: apps
-	@bash 用户源码/build_zm.sh
+	@bash 脚本工具/用户脚本/build_zm.sh
 
 kernel:
 	$(MAKE) -C 内核源码
@@ -53,12 +53,12 @@ iso:
 .PHONY: material-iso
 material-iso: desktop builtin-apps terminal kernel
 	@python3 可选源码/Material桌面/准备.py
-	@bash 用户源码/build_aura2.sh --material
+	@bash 脚本工具/用户脚本/build_aura2.sh --material
 	@MINI_GUI=1 MINI_GUI_EXTRA= AURA_MATERIAL=1 $(MAKE) -C 内核源码 iso
 	@ls -lh 编译产物/AuraOS.iso
 
 test:
-	@bash 测试用例/run_scheduler.sh
+	@bash 脚本工具/用户脚本/run_scheduler.sh
 
 clean:
 	# 中间产物全部在 编译产物/ 内。编译产物/ 目录本身与最终 ISO 一律保留，

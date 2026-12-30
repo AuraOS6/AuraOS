@@ -333,7 +333,29 @@ impl 记事本 {
         match *输入 {
             事件::按下 { 位置, 键: 按键::左, .. } => self.鼠标按下(位置),
             事件::键盘 { 码, 按下: true, 修饰, .. } => self.键盘(码, 修饰),
+            事件::滚轮 { 增量, .. } => self.滚轮(增量),
             _ => {}
+        }
+    }
+
+    /// 滚轮：选择器打开时滚网格，否则按 3 行/档滚动编辑区。
+    pub fn 滚轮(&mut self, 增量: i16) {
+        if 增量 == 0 { return; }
+        if self.选择器.已打开() {
+            self.选择器.滚动(增量);
+            self.脏 = true;
+            return;
+        }
+        if self.菜单开 { return; }
+        let 可视行 = ((self.高 as i32 - 顶部高 - 状态高 - 16).max(24) / 行高).max(1) as usize;
+        let 最大 = self.当前().行号数().saturating_sub(可视行);
+        if 最大 == 0 { return; }
+        let 步 = (增量 as i32).abs().clamp(1, 8) as usize * 3;
+        let 旧 = self.当前().滚动;
+        let 新 = if 增量 > 0 { 旧.saturating_add(步) } else { 旧.saturating_sub(步) }.min(最大);
+        if 新 != 旧 {
+            self.当前可变().滚动 = 新;
+            self.脏 = true;
         }
     }
 

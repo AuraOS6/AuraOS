@@ -73,12 +73,14 @@ static uint8_t ps2_aux_read_resp(void) {
 void mouse_wheel_push(int8_t dz);
 
 /* ---------- 鼠标包状态机 ---------- */
-static uint8_t m_pkt[3];
+static uint8_t m_pkt[4];
 static int m_stage = 0;
+/* 3=标准 PS/2 三字节包; 4=IntelliMouse 四字节包(第 4 字节低 4 位为滚轮)。 */
+static int m_pkt_size = 3;
 static uint64_t m_last_us = 0;                 /* 上一字节到达时刻(µs) */
 #define MOUSE_BYTE_GAP_US     5000ULL          /* 包内字节是连续发出的(µs 级), 超过 5ms 视为新包边界 */
 
-/* 喂一个 AUX 数据字节, 凑齐 3 字节后上报鼠标状态
+/* 喂一个 AUX 数据字节, 凑齐一包(m_pkt_size 字节)后上报鼠标状态
    byte0: bit3=标志(必为1), bit4/5=X/Y 符号(9 位位移的第 9 位), bit6/7=溢出,
           bit0/1/2=左/右/中键
    byte1: dx 低 8 位   byte2: dy 低 8 位(正=向上, 见下)
@@ -104,10 +106,12 @@ static void mouse_feed_byte(uint8_t b) {
     if (m_stage == 0) {
         if (!(b & 0x08)) return;   /* 首字节 bit3 必为 1, 否则丢弃 */
         m_pkt[0] = b; m_stage = 1;
-    } else if (m_stage == 1) {
-        m_pkt[1] = b; m_stage = 2;
     } else {
-        m_pkt[2] = b; m_stage = 0;
+        m_pkt[m_stage] = b; m_stage++;
+    }
+    if (m_stage < m_pkt_size) return;
+    m_stage = 0;
+    {
         uint8_t flags = m_pkt[0];
         /* PS/2 位移是【9 位补码】: 低 8 位在数据字节, 第 9 位(符号)在 flags 的
            bit4(X)/bit5(Y)。原实现直接 (int8_t) 截断 —— |位移| >= 128 时数据字节
@@ -123,12 +127,17 @@ static void mouse_feed_byte(uint8_t b) {
         if (flags & 0x40) dx = (dx < 0) ? -255 : 255;
         if (flags & 0x80) dy = (dy < 0) ? -255 : 255;
         uint8_t buttons = flags & 0x07;      /* bit0=左 bit1=右 bit2=中 */
+        if (m_pkt_size >= 4) {
+            /* IntelliMouse 第 4 字节: 低 4 位是滚轮增量(4 位补码, 正=向上)。
+               桌面约定正增量=向下滚, 故取反后推入滚轮累计值。 */
+            int z = (int)(m_pkt[3] & 0x0F);
+            if (z & 0x08) z -= 16;
+            if (z != 0) mouse_wheel_push((int8_t)(-z));
+        }
         mouse_update_state(dx, (int16_t)(-dy), buttons);   /* PS/2: 正=上 → 取反成屏幕坐标 */
-        /* 标准 3 字节 PS/2 包没有滚轮字节（IntelliMouse 需魔数序列启用 4 字节包，
-         * 在 VirtualBox 的 8042 模拟上会打乱现有状态机）。中键按住 + 上下移动
-         * 作为回退输入：每 8 像素一档，走同一条滚轮事件链路。USB HID 有真滚轮时
-         * 也可直接调 mouse_wheel_push()，两者累加到同一个累计值。 */
-        if (buttons & 0x04) {
+        /* 标准 3 字节 PS/2 包没有滚轮字节；只有未启用 IntelliMouse(3 字节)时,
+           中键按住 + 上下移动作为回退滚轮输入：每 8 像素一档。 */
+        if (m_pkt_size < 4 && (buttons & 0x04)) {
             static int s_wheel_rem;
             s_wheel_rem += (int)(-dy);
             if (s_wheel_rem > 64) s_wheel_rem = 64;
@@ -567,6 +576,57 @@ static void ps2_aux_consume_ack(void) {
     }
 }
 
+/* 非阻塞读一个 AUX 字节(有限超时)；成功返回 1。 */
+static int ps2_aux_read_byte(uint8_t *out) {
+    for (int i = 0; i < 60000; i++) {
+        uint8_t st = ps2_inb(0x64);
+        if (st & 0x01) {
+            uint8_t b = ps2_inb(0x60);
+            if (st & 0x20) { *out = b; return 1; }
+            continue;                      /* 非鼠标字节，忽略 */
+        }
+        for (int k = 0; k < 8; k++) __asm__ __volatile__("pause");
+    }
+    return 0;
+}
+
+/* 等一个 0xFA 应答(最多 8 字节，跳过数据/残留字节)。 */
+static int ps2_aux_expect_ack(void) {
+    uint8_t b;
+    for (int i = 0; i < 8; i++) {
+        if (!ps2_aux_read_byte(&b)) return 0;
+        if (b == 0xFA) return 1;
+        if (b == 0xFE) return 0;           /* 设备要求重发 */
+    }
+    return 0;
+}
+
+/* 发带参数的命令字节(命令与参数各有一次 ACK)。 */
+static int ps2_aux_cmd_arg(uint8_t cmd, uint8_t arg) {
+    ps2_aux_write(cmd);
+    if (!ps2_aux_expect_ack()) return 0;
+    ps2_aux_write(arg);
+    return ps2_aux_expect_ack();
+}
+
+/* 识别 IntelliMouse(4 字节带滚轮包)：魔数采样率 200/100/80 后读设备 ID。
+   仅 ID=3(IntelliMouse) / 4(Explorer) 切 4 字节状态机，其余保持 3 字节包。 */
+static void ps2_detect_intellimouse(void) {
+    m_pkt_size = 3;
+    m_stage = 0;
+    if (!ps2_aux_cmd_arg(0xF3, 200)) return;
+    if (!ps2_aux_cmd_arg(0xF3, 100)) return;
+    if (!ps2_aux_cmd_arg(0xF3, 80)) return;
+    ps2_aux_write(0xF2);                   /* Get Device ID */
+    if (!ps2_aux_expect_ack()) return;
+    uint8_t id = 0;
+    if (!ps2_aux_read_byte(&id)) return;
+    if (id == 3 || id == 4) {
+        m_pkt_size = 4;
+        printk("键盘鼠标: IntelliMouse 滚轮协议已启用(ID=%u)\n", (unsigned)id);
+    }
+}
+
 int keyboard_mouse_init(void) {
     /* 鼠标初始位置: 按实际分辨率取中心(原写死 960/540, 低分辨率下初始点在屏外) */
     {
@@ -587,6 +647,10 @@ int keyboard_mouse_init(void) {
          发 0xF4 启用鼠标数据流上报, 否则 8042 缓冲里没有鼠标字节、poll 读不到。
          应答用下方【有限次非阻塞】的 ps2_aux_consume_ack 消费，不调用会卡死的
          ps2_wait_output 死等。 */
+    ps2_aux_write(0xF5);             /* 识别前先关数据上报，避免数据包混进应答 */
+    ps2_aux_consume_ack();
+    ps2_detect_intellimouse();
+    m_stage = 0;
     ps2_aux_write(0xF4);             /* 鼠标: Enable Data Reporting(AUX) */
     /* 必须把这条命令的 0xFA 应答消费掉，否则它会被当成鼠标包首字节 */
     ps2_aux_consume_ack();

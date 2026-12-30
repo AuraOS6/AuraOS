@@ -116,7 +116,7 @@ const 缩略宽: u32 = 64;
 const 缩略高: u32 = 36;
 const 缩略像素: usize = (缩略宽 as usize) * (缩略高 as usize);
 
-/* 内置壁纸预览图：由共享服务库 /run/aura服务/图像解码服务.aua 的 aura_img_decode
+/* 内置壁纸预览图：由共享服务库 /run/aura系统服务/媒体解码服务/图像解码服务.aua 的 aura_img_decode
    直接解码 PNG 后最近邻缩到 64×36（BSS，约 36KB）。 */
 static mut 壁纸缩略图: [[u32; 缩略像素]; 4] = [[0; 缩略像素]; 4];
 static mut 壁纸缩略有: [bool; 4] = [false; 4];

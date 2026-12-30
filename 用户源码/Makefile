@@ -64,7 +64,7 @@ LDFLAGS = -nostdlib -static -T link_user.ld -z max-page-size=0x1000 \
 # 加载时内核剥壳直接执行内嵌 ELF, 元数据供桌面/任务栏动态展示(无需硬编码)。
 # 元数据文本(key=value): name=拼音token display=中文显示名 icon=内置图标type
 #                        color=ARGB颜色 version=版本 [deps=依赖,逗号分隔]
-PACK_AURA = ./pack_aura.sh
+PACK_AURA = ../脚本工具/用户脚本/pack_aura.sh
 
 # 所有编译中间文件、ELF 与 .aua 包统一放入仓库根的 编译产物/。
 OUT_DIR = ../编译产物
@@ -93,7 +93,7 @@ TERM_APP_OBJS = $(BUILD_DIR)/ZDJR/终端软件.o
 #   应用运行地址由内核地址空间分配器按窗分配（统一链接基址 BASE_LINK），
 #   不需要人工排布基址。
 # ==================== 媒体库(用户态) ====================
-# 由 内核源码/ 迁入 服务/媒体/ 并在用户态启用:
+# 由 内核源码/ 迁入 服务/媒体解码服务/ 并在用户态启用:
 #   视频解码器.c = baseline JPEG + MJPEG AVI 解码(定点整数 IDCT: 无浮点/无 SIMD)
 #   图像解码器.c = PNG/BMP 解码(复用 解压.c 的 inflate_raw)
 #   解压.c       = DEFLATE/gzip(图像解码器 PNG 与浏览器网页 gzip 共用)
@@ -101,7 +101,7 @@ TERM_APP_OBJS = $(BUILD_DIR)/ZDJR/终端软件.o
 # 这些模块 include 内核头并调用内核导出符号(kmalloc/kfree/sys_*), 加载期由
 # 内核导出符号表绑定; printk 宏在应用侧映射为本地 printf(-Dprintk_impl=printf)。
 MEDIA_CFLAGS = $(CFLAGS) $(KDIR_INC) -Dprintk_impl=printf
-$(BUILD_DIR)/媒体/%.o: 服务/媒体/%.c
+$(BUILD_DIR)/媒体/%.o: 服务/媒体解码服务/%.c
 	@mkdir -p "$(dir $@)"
 	$(CC) $(MEDIA_CFLAGS) -c $< -o $@
 
@@ -137,28 +137,31 @@ DESKTOP_OBJS = $(addprefix $(BUILD_DIR)/,dt/转发.o dt/Aura图形渲染引擎/�
                dt/Aura图形渲染引擎/paint.o dt/Aura图形渲染引擎/doc.o \
                dt/Aura图形渲染引擎/view.o dt/Aura图形渲染引擎/图像解码器.o \
                dt/Aura图形渲染引擎/解压.o dt/Aura图形渲染引擎/svg.o dt/Aura图形渲染引擎/raster.o)
-# 用户态服务：软件包服务（服务/软件包管理.c + 服务/deb_payload.c）
+# 用户态服务：软件包服务（服务/软件包管理.c + 服务/deb软件兼容层/deb_payload.c）
 #   目前接 pkg_list_installed 转发口，其余待接入。
-SVC_PKG_OBJS = $(addprefix $(BUILD_DIR)/,服务/软件包服务.o 服务/软件包管理.o 服务/deb_payload.o)
+SVC_PKG_OBJS = $(addprefix $(BUILD_DIR)/,服务/软件包服务.o 服务/软件包管理.o 服务/deb软件兼容层/deb_payload.o)
 # 用户态服务：窗口管理服务。承载 窗口管理模块.c（定义 window_/wm_/gc_/desktop_
 #   系列全部 handler）+ 本服务主程序（注册+驻留）。
 #   该服务默认不启动 —— 实现体已随 桌面.aua 常驻；本变量与规则保留，
 #   便于需要时按"服务模式"单独验证。
 SVC_WM_OBJS = $(addprefix $(BUILD_DIR)/,dt/Aura图形渲染引擎/窗口管理模块.o dt/Aura图形渲染引擎/窗口管理服务.o)
 
-# 终端构建：Aura终端tty.elf/.aua 由 终端源码/build.sh 构建（源码在
+# 终端构建：Aura终端tty.elf/.aua 由 脚本工具/用户脚本/终端build.sh 构建（源码在
 #   终端源码/终端模块/），本 Makefile 不承担该规则。
 #
 # 默认清单之外的组件（源码保留，需要时把目标名加回对应变量即可）：
 #   · 窗口管理服务.elf —— 实现体已并入 桌面.elf，不作为独立服务进程随开机启动
 #   · 文件管理器 / 任务管理器 / 设置 —— 功能由 as/桌面.html 内的 HTML 应用承担
 #   · 旧 dt HTML 桌面引擎(Aura渲染引擎) —— 桌面已换为 Rust 的 Aura图形引擎2.0.aua
-ELFS = $(addsuffix .elf,$(USR_APPS)) 软件包服务.elf
+# debin / 软件包服务 属于系统服务，产物布局见下方 AURA_SVC_DIR 规则。
+ELFS = $(BUILD_DIR)/debin.elf $(BUILD_DIR)/软件包服务.elf
 
-# .aua 执行包(自描述包): 编译后由内核/桌面直接执行, 无需硬编码路径
-# 每个应用在自己的子目录：编译产物/应用产物/<应用名>/<应用名>.aua。
-AURAS_STD = $(ELFS:.elf=.aua)
-AURAS = $(foreach a,$(AURAS_STD),$(APP_RUN)/$(basename $(a))/$(a))
+# 服务类产物统一落在 编译产物/应用产物/aura系统服务/，并保留 服务/ 下的子目录结构。
+AURA_SVC_DIR = $(APP_RUN)/aura系统服务
+SVC_IMG_AUA   = $(AURA_SVC_DIR)/媒体解码服务/图像解码服务.aua
+SVC_VID_AUA   = $(AURA_SVC_DIR)/媒体解码服务/视频解码服务.aua
+SVC_PKG_AUA   = $(AURA_SVC_DIR)/软件包服务.aua
+SVC_DEBIN_AUA = $(AURA_SVC_DIR)/deb软件兼容层/debin.aua
 
 # 各应用自描述元数据(name=拼音token display=中文显示名 icon=内置图标type color=ARGB version=版本)
 # icon 0~9 与 as/dt/任务栏.c 内置图标枚举一致; color 为 ARGB 磁贴背景色
@@ -181,7 +184,7 @@ name=DEBIN;display=本地deb安装;icon=2;color=0xFF8D6E63;version=1.0;hidden=1
 endef
 # hidden=1 = 内部组件/服务 —— 不作为用户应用出现在桌面图标、开始菜单、
 #   任务栏里（桌面主程序读元数据里的这个标记后跳过，不硬编码包名）。
-# 桌面宿主统一由 Rust 的 Aura图形引擎2.0 承担（见 用户源码/build_aura2.sh），
+# 桌面宿主统一由 Rust 的 Aura图形引擎2.0 承担（见 脚本工具/用户脚本/build_aura2.sh），
 #   第 1 代 dt HTML 桌面宿主不再编包，故无 meta_Aura渲染引擎。
 define meta_软件包服务
 name=YHBR;display=软件包服务;icon=2;color=0xFF58736b;version=1.0;hidden=1
@@ -202,7 +205,7 @@ BASE_LINK = 0x1000
 
 
 .PHONY: all clean
-all: $(AURAS)
+all:
 
 $(BUILD_DIR)/%.o: %.c
 	@mkdir -p "$(dir $@)"
@@ -222,13 +225,13 @@ $(BUILD_DIR)/服务/软件包管理.o: 服务/软件包管理.c
 	@mkdir -p "$(dir $@)"
 	$(CC) $(CFLAGS) $(KDIR_INC) -c $< -o $@
 
-# DNS客户端.c include 内核头 Aura内核唯一总契约头.h(用 net_*/socket 接口)，
+# 服务/网络支持服务/DNS客户端.c include 内核头 Aura内核唯一总契约头.h(用 net_*/socket 接口)，
 # 故与窗口管理模块/软件包管理同款加内核头路径。
-$(BUILD_DIR)/服务/DNS客户端.o: 服务/DNS客户端.c
+$(BUILD_DIR)/服务/网络支持服务/DNS客户端.o: 服务/网络支持服务/DNS客户端.c
 	@mkdir -p "$(dir $@)"
 	$(CC) $(CFLAGS) $(KDIR_INC) -c $< -o $@
 
-# 图像解码器/解压 在引擎目录内自带（渲染引擎自带图像解码，不借 服务/媒体/）。
+# 图像解码器/解压 在引擎目录内自带（渲染引擎自带图像解码，不借 服务/媒体解码服务/）。
 # 它们 include 内核头 Aura内核唯一总契约头.h(kmalloc/kfree/inflate_raw), 故加内核头路径。
 $(BUILD_DIR)/dt/Aura图形渲染引擎/图像解码器.o: dt/Aura图形渲染引擎/图像解码器.c
 	@mkdir -p "$(dir $@)"
@@ -285,21 +288,21 @@ $(BUILD_DIR)/视频播放器.elf: $(PLAYER_OBJS) $(LIBC_OBJS)
 #
 # 第 1 代 dt HTML 渲染引擎包（Aura渲染引擎.elf/.aua）不提供构建目标：
 #   · 默认清单(ELFS/AURAS)不含它；
-#   · 内核源码/build_iso.sh 的 应用产物/ 收集循环按目录名排除残留的旧 .aua；
+#   · 脚本工具/内核脚本/build_iso.sh 的 应用产物/ 收集循环按目录名排除残留的旧 .aua；
 #   · dt/ 源码保留在工作区供查阅，引擎能力已由 Rust 2.0 重写。
 #   DESKTOP_OBJS / SVC_WM_OBJS / dt/%.o 只是历史变量与模式规则，
 #   没有任何目标依赖它们，make / make all 不会触碰 dt/ 目录。
 
-# --- [系统服务] 用户态共享服务库: 产物 应用产物/aura服务/<名>.aua ---
+# --- [系统服务] 产物统一放 应用产物/aura系统服务/，并保留 服务/ 下的目录结构 ---
 # 图像解码/视频解码从桌面静态链接里迁出，作为独立 .aua 服务包；内核引导期
 # 以“共享服务库”映射进每个应用地址空间，应用加载期绑定 aura_* 符号并直接调用
-# （不经内核桥）。不进 AURAS 默认清单（不摆桌面）。
-SVC_IMG_OBJS = $(BUILD_DIR)/服务/图像解码服务.o $(BUILD_DIR)/媒体/图像解码器.o $(BUILD_DIR)/媒体/解压.o
-SVC_VID_OBJS = $(BUILD_DIR)/服务/视频解码服务.o $(BUILD_DIR)/媒体/视频解码器.o
-$(BUILD_DIR)/服务/图像解码服务.o: 服务/图像解码服务.c
+# （不经内核桥）。产物 应用产物/aura系统服务/媒体解码服务/<名>.aua。
+SVC_IMG_OBJS = $(BUILD_DIR)/服务/媒体解码服务/图像解码服务.o $(BUILD_DIR)/媒体/图像解码器.o $(BUILD_DIR)/媒体/解压.o
+SVC_VID_OBJS = $(BUILD_DIR)/服务/媒体解码服务/视频解码服务.o $(BUILD_DIR)/媒体/视频解码器.o
+$(BUILD_DIR)/服务/媒体解码服务/图像解码服务.o: 服务/媒体解码服务/图像解码服务.c
 	@mkdir -p "$(dir $@)"
 	$(CC) $(CFLAGS) $(KDIR_INC) -Dprintk_impl=printf -c $< -o $@
-$(BUILD_DIR)/服务/视频解码服务.o: 服务/视频解码服务.c
+$(BUILD_DIR)/服务/媒体解码服务/视频解码服务.o: 服务/媒体解码服务/视频解码服务.c
 	@mkdir -p "$(dir $@)"
 	$(CC) $(CFLAGS) $(KDIR_INC) -Dprintk_impl=printf -c $< -o $@
 $(BUILD_DIR)/图像解码服务.elf: $(SVC_IMG_OBJS) $(LIBC_OBJS)
@@ -314,12 +317,23 @@ endef
 define meta_视频解码服务
 name=SHIPINJIEMA;display=视频解码服务;icon=0;color=0xFF26A69A;version=1.0;hidden=1;heap_size=0x00800000
 endef
-AURA_SVC_DIR = $(APP_RUN)/aura服务
-SVC_AURAS = $(AURA_SVC_DIR)/图像解码服务.aua $(AURA_SVC_DIR)/视频解码服务.aua
-$(AURA_SVC_DIR)/%.aua: $(BUILD_DIR)/%.elf pack_aura.sh
+# AURA_SVC_DIR 已在文件上方定义（$(APP_RUN)/aura系统服务）。
+# 服务产物布局镜像 用户源码/服务/：
+#   媒体解码服务/图像解码服务.aua, 媒体解码服务/视频解码服务.aua
+#   软件包服务.aua, deb软件兼容层/debin.aua, 包管理器/包管理器.aua
+SVC_AURAS = $(SVC_IMG_AUA) $(SVC_VID_AUA) $(SVC_PKG_AUA) $(SVC_DEBIN_AUA)
+$(AURA_SVC_DIR)/媒体解码服务/%.aua: $(BUILD_DIR)/%.elf $(PACK_AURA)
 	@mkdir -p "$(dir $@)"
 	@echo "== 封包 .aua 服务: $@ =="
 	$(PACK_AURA) $< $@ "$(meta_$*)"
+$(SVC_PKG_AUA): $(BUILD_DIR)/软件包服务.elf $(PACK_AURA)
+	@mkdir -p "$(dir $@)"
+	@echo "== 封包 .aua 服务: $@ =="
+	$(PACK_AURA) $< $@ "$(meta_软件包服务)"
+$(SVC_DEBIN_AUA): $(BUILD_DIR)/debin.elf $(PACK_AURA)
+	@mkdir -p "$(dir $@)"
+	@echo "== 封包 .aua 服务: $@ =="
+	$(PACK_AURA) $< $@ "$(meta_debin)"
 all: $(SVC_AURAS)
 
 # --- [瘦身] 用户态服务程序: 软件包服务 (迁出内核的模块) ---
@@ -330,22 +344,22 @@ $(BUILD_DIR)/软件包服务.elf: $(SVC_PKG_OBJS) $(LIBC_OBJS)
 # --- 本地 deb 安装器（纯用户态，验证"本地 deb → 目录树 → 动态查找 → 安装"）---
 # 载荷 deb_local_payload.c 随仓库自带，不依赖 .deb 重新生成（否则 make 会因缺包中断）。
 # 若确实要从别的 .deb 重新生成：
-#     python3 ../脚本工具/gen_deb_app_payload.py <deb> 服务/deb_local_payload.c g_local_deb_payload
+#     python3 ../脚本工具/gen_deb_app_payload.py <deb> 服务/deb软件兼容层/deb_local_payload.c g_local_deb_payload
 # .deb 是用户态包，故放在 用户源码/deb包/（不是内核的一部分）。
-服务/deb_local_payload.c:
-	@echo "错误: 缺少 服务/deb_local_payload.c（仓库应自带该文件）" >&2; exit 1
+服务/deb软件兼容层/deb_local_payload.c:
+	@echo "错误: 缺少 服务/deb软件兼容层/deb_local_payload.c（仓库应自带该文件）" >&2; exit 1
 
-$(BUILD_DIR)/debin.elf: $(BUILD_DIR)/服务/debin.o $(BUILD_DIR)/服务/deb_local_payload.o $(LIBC_OBJS)
+$(BUILD_DIR)/debin.elf: $(BUILD_DIR)/服务/deb软件兼容层/debin.o $(BUILD_DIR)/服务/deb软件兼容层/deb_local_payload.o $(LIBC_OBJS)
 	@mkdir -p "$(dir $@)"
-	$(LD) $(LDFLAGS) --defsym=BASE=$(BASE_LINK) -o $@ $(BUILD_DIR)/服务/debin.o $(BUILD_DIR)/服务/deb_local_payload.o $(LIBC_OBJS)
+	$(LD) $(LDFLAGS) --defsym=BASE=$(BASE_LINK) -o $@ $(BUILD_DIR)/服务/deb软件兼容层/debin.o $(BUILD_DIR)/服务/deb软件兼容层/deb_local_payload.o $(LIBC_OBJS)
 
 # --- 包管理器（命令行前端）---
-# 产物 应用产物/包管理器/包管理器.aua，hidden=1（内部工具，不摆桌面图标）。
-# build_iso.sh 把它装成命令包 run/命令/pkg.ml；终端内置命令 pkg 按该路径同步加载。
+# 产物 应用产物/aura系统服务/包管理器/包管理器.aua，hidden=1（内部工具，不摆桌面图标）。
+# 安装到 /run/aura系统服务/包管理器/包管理器.aua；终端内置命令 pkg 按该路径同步加载。
 # 它只做"读 .aua 包头 → 复制到 run/<包名>/<包名>.aua → 写桌面快捷方式"这套通用落位，
 # 不认识任何具体应用名（安装位置与桌面扫描规则一致）。
 PKGMGR_ELF = $(BUILD_DIR)/包管理器.elf
-PKGMGR_AUA = $(APP_RUN)/包管理器/包管理器.aua
+PKGMGR_AUA = $(AURA_SVC_DIR)/包管理器/包管理器.aua
 $(BUILD_DIR)/服务/包管理器/包管理器.o: 服务/包管理器/包管理器.c
 	@mkdir -p "$(dir $@)"
 	$(CC) $(CFLAGS) -c $< -o $@
@@ -353,9 +367,9 @@ $(PKGMGR_ELF): $(BUILD_DIR)/服务/包管理器/包管理器.o $(LIBC_OBJS)
 	@mkdir -p "$(dir $@)"
 	$(LD) $(LDFLAGS) --defsym=BASE=$(BASE_LINK) -o $@ $(BUILD_DIR)/服务/包管理器/包管理器.o $(LIBC_OBJS)
 define meta_包管理器
-name=BAOGLQ;display=包管理器;icon=2;color=0xFF455A64;version=1.0
+name=BAOGLQ;display=包管理器;icon=2;color=0xFF455A64;version=1.0;hidden=1
 endef
-$(PKGMGR_AUA): $(PKGMGR_ELF) pack_aura.sh
+$(PKGMGR_AUA): $(PKGMGR_ELF) $(PACK_AURA)
 	@mkdir -p "$(dir $@)"
 	@echo "== 封包 .aua: $@ =="
 	$(PACK_AURA) $< $@ "$(meta_包管理器)"
@@ -368,16 +382,9 @@ $(BUILD_DIR)/窗口管理服务.elf: $(SVC_WM_OBJS) $(LIBC_OBJS)
 
 # --- .aua 封包 ---
 # 标准 ELF + 元数据 -> .aua 自描述执行包; 不得 strip(保留 .symtab/.rela 供内核重定位)
-# 产物直接进 编译产物/应用产物/<应用名>/<应用名>.aua，源码根不再留扁平副本。
-define AURA_PACK_RULE
-$(APP_RUN)/$(basename $(1))/$(1): $(BUILD_DIR)/$(basename $(1)).elf pack_aura.sh
-	@mkdir -p $$(dir $$@)
-	@echo "== 封包 .aua: $$@ =="
-	$(PACK_AURA) $$< $$@ "$(meta_$(basename $(1)))"
-endef
-$(foreach a,$(AURAS_STD),$(eval $(call AURA_PACK_RULE,$(a))))
+# 系统服务包由上方显式规则封包到 aura系统服务/；其它应用由各自构建脚本封包。
 
 clean:
 	rm -rf $(BUILD_DIR)
-	rm -f $(AURAS) $(SVC_AURAS)
-	rm -f *.o libc/*.o 终端模块/*.o ZDJR/*.o WJGLQ/*.o HHLLQ/*.o LLQYG/*.o RWGLQ/*.o SPBFQ/*.o SZ/*.o dt/*.o 服务/*.o dt/Aura图形渲染引擎/*.o $(ELFS) $(AURAS_STD)
+	rm -rf $(AURA_SVC_DIR)
+	rm -f *.o libc/*.o 终端模块/*.o ZDJR/*.o WJGLQ/*.o HHLLQ/*.o LLQYG/*.o RWGLQ/*.o SPBFQ/*.o SZ/*.o dt/*.o 服务/*.o dt/Aura图形渲染引擎/*.o $(ELFS)
