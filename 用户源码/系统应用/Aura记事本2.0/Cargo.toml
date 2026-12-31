@@ -12,4 +12,4 @@ crate-type = ["rlib"]
 [dependencies]
 aura-graphics-engine-2 = { path = "../../服务/Aura图形引擎2.0" }
 aura-runtime-2 = { path = "../../Aura桌面2.0/Aura运行时2.0" }
-aura-file-picker-2 = { path = "../Aura文件管理器2.0/文件选择器" }
+aura-file-picker-2 = { path = "文件选择器" }

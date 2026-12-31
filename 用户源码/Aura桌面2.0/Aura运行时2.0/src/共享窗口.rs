@@ -71,6 +71,12 @@ pub struct 共享区 {
 extern "C" {
     fn kmalloc(size: usize, flags: u32) -> *mut u8;
     fn kfree(p: *mut u8);
+    /// 全应用共享区：共享服务库 Aura图形引擎2.0 导出的静态数据段，内核把该服务窗
+    /// 以 PT_KEEP_SHARED 映射进每个应用的私有页表（同一物理页、同一虚拟地址）。
+    /// 加载器对未定义引用按名绑定到该地址，不需要任何内核新接口。
+    static mut aura_win_share_region: u8;
+    /// 全应用共享像素池（8MB，同一共享服务库内）：窗口像素缓冲从这里分配。
+    static mut aura_win_pixel_pool: u8;
 }
 
 /* kmalloc 极端失败时的本任务内兜底（不共享，但绝不返回空引用）。 */
@@ -170,6 +176,19 @@ fn 区() -> &'static mut 共享区 {
         if 已解析地址 != 0 {
             return &mut *(已解析地址 as *mut 共享区);
         }
+        /* 首选：共享服务库导出的全应用共享区（同一物理页、同一虚拟地址）。
+           所有应用（含 C 应用）在加载期按名绑定此符号，不再依赖 kmalloc 低区地址 ——
+           那些地址可能落在别的应用私有页表被窄化摘除的动态区区间里，访问即 #PF。 */
+        let 共享址 = core::ptr::addr_of_mut!(aura_win_share_region) as usize;
+        if 共享址 != 0 {
+            let 区 = 共享址 as *mut 共享区;
+            if (*区).魔数 != 共享魔数 {
+                ptr::write_bytes(共享址 as *mut u8, 0, core::mem::size_of::<共享区>());
+                (*区).魔数 = 共享魔数;
+            }
+            已解析地址 = 共享址;
+            return &mut *区;
+        }
         let 发布 = 读发布地址();
         if 发布 != 0 && *(发布 as *const u32) == 共享魔数 {
             已解析地址 = 发布;
@@ -207,6 +226,141 @@ fn 按号(z: &mut 共享区, 号: u32) -> Option<&mut 窗口槽> {
     z.槽.iter_mut().find(|s| s.已用 != 0 && s.号 == 号)
 }
 
+/* ==================== 共享像素池分配器 ====================
+   池位于共享服务库 .bss（aura_win_pixel_pool，8MB），所有应用私有页表都把它映射到
+   同一物理页：桌面合成器读到的像素与应用写入的像素是同一份内存。
+   池内布局：[0..16) 控制头 {魔数, 空闲链头(偏移+1)}，其后为 16 字节块头的分配块。
+   只有桌面进程（创建/设几何/销毁窗口的那一方）会调用这里的分配与释放。 */
+const 池魔数: u32 = 0x5049_5831; /* "PIX1" */
+const 池控制字节: usize = 16;
+const 池块头长: usize = 16;
+const 池总字节: usize = 8 * 1024 * 1024;
+const 池对齐: usize = 16;
+
+#[repr(C)]
+struct 池块头 {
+    大小: u32,   /* 负载字节数（16 对齐） */
+    已用: u32,
+    下一个: u32, /* 空闲链下一块偏移 + 1；0 = 结束 */
+    魔数: u32,
+}
+
+unsafe fn 像素池基() -> *mut u8 {
+    let a = core::ptr::addr_of_mut!(aura_win_pixel_pool) as usize;
+    if a == 0 {
+        return ptr::null_mut();
+    }
+    a as *mut u8
+}
+
+unsafe fn 像素池初始化(基: *mut u8) {
+    let 控 = 基 as *mut u32;
+    if *控 == 池魔数 {
+        return;
+    }
+    ptr::write_bytes(基, 0, 池总字节);
+    let 块 = 基.add(池控制字节) as *mut 池块头;
+    (*块).大小 = (池总字节 - 池控制字节 - 池块头长) as u32;
+    (*块).已用 = 0;
+    (*块).下一个 = 0;
+    (*块).魔数 = 池魔数;
+    *控 = 池魔数;
+    *控.add(1) = (池控制字节 + 1) as u32;
+}
+
+unsafe fn 像素池分配(字节: usize) -> *mut u8 {
+    let 基 = 像素池基();
+    if 基.is_null() || 字节 == 0 || 字节 > 池总字节 - 池控制字节 - 池块头长 {
+        return ptr::null_mut();
+    }
+    像素池初始化(基);
+    let 需 = (字节 + 池对齐 - 1) & !(池对齐 - 1);
+    let 控 = 基 as *mut u32;
+    let mut 前: *mut u32 = 控.add(1);
+    loop {
+        let 链 = *前 as usize;
+        if 链 == 0 {
+            return ptr::null_mut();
+        }
+        let 偏 = 链 - 1;
+        let 块 = 基.add(偏) as *mut 池块头;
+        if (*块).已用 == 0 && (*块).大小 as usize >= 需 {
+            let 余 = (*块).大小 as usize - 需;
+            if 余 >= 池块头长 + 池对齐 {
+                let 新偏 = 偏 + 池块头长 + 需;
+                let 新块 = 基.add(新偏) as *mut 池块头;
+                (*新块).大小 = (余 - 池块头长) as u32;
+                (*新块).已用 = 0;
+                (*新块).魔数 = 池魔数;
+                (*新块).下一个 = (*块).下一个;
+                (*块).大小 = 需 as u32;
+                (*块).已用 = 1;
+                (*块).下一个 = 0;
+                *前 = (新偏 + 1) as u32;
+            } else {
+                (*块).已用 = 1;
+                *前 = (*块).下一个;
+                (*块).下一个 = 0;
+            }
+            return (块 as *mut u8).add(池块头长);
+        }
+        前 = &mut (*块).下一个;
+    }
+}
+
+unsafe fn 像素池释放(p: *mut u8) {
+    let 基 = 像素池基();
+    if 基.is_null() || p.is_null() {
+        return;
+    }
+    let 基址 = 基 as usize;
+    let 地 = p as usize;
+    if 地 < 基址 + 池控制字节 + 池块头长 || 地 >= 基址 + 池总字节 {
+        return;
+    }
+    let 块 = p.sub(池块头长) as *mut 池块头;
+    if (*块).魔数 != 池魔数 || (*块).已用 == 0 {
+        return;
+    }
+    (*块).已用 = 0;
+    let 块偏 = (地 - 基址 - 池块头长) as u32;
+    let 控 = 基 as *mut u32;
+    let mut 前: *mut u32 = 控.add(1);
+    loop {
+        let 链 = *前 as usize;
+        if 链 == 0 || (链 - 1) > 块偏 as usize {
+            break;
+        }
+        前 = &mut (*(基.add(链 - 1) as *mut 池块头)).下一个;
+    }
+    (*块).下一个 = *前;
+    *前 = 块偏 + 1;
+    /* 与后继合并（空闲链按偏移升序，后继就是 (*块).下一个） */
+    let 后链 = (*块).下一个 as usize;
+    if 后链 != 0 {
+        let 后偏 = 后链 - 1;
+        if 块偏 as usize + 池块头长 + (*块).大小 as usize == 后偏 {
+            let 后块 = 基.add(后偏) as *mut 池块头;
+            (*块).大小 = (*块).大小 + 池块头长 as u32 + (*后块).大小;
+            (*块).下一个 = (*后块).下一个;
+            (*后块).魔数 = 0;
+        }
+    }
+}
+
+unsafe fn 释放像素(址: u32) {
+    if 址 == 0 {
+        return;
+    }
+    let 基 = 像素池基() as usize;
+    let a = 址 as usize;
+    if 基 != 0 && a >= 基 && a < 基 + 池总字节 {
+        像素池释放(a as *mut u8);
+    } else {
+        kfree(a as *mut u8);
+    }
+}
+
 /// 尺寸变化优先复用已分配缓冲：拖动每帧调一次，不能每次都重新分配 8MB。
 fn 分配像素(s: &mut 窗口槽, 宽: u32, 高: u32) -> bool {
     let 字节 = 宽 as u64 * 高 as u64 * 4;
@@ -219,12 +373,16 @@ fn 分配像素(s: &mut 窗口槽, 宽: u32, 高: u32) -> bool {
         if 翻倍 > 新 && 翻倍 <= 像素上限 {
             新 = 翻倍;
         }
-        let p = unsafe { kmalloc(新 as usize, 1) };
+        /* 优先从共享像素池分配（所有应用同一物理页）；池不可用才退回 kmalloc。 */
+        let mut p = unsafe { 像素池分配(新 as usize) };
+        if p.is_null() {
+            p = unsafe { kmalloc(新 as usize, 1) };
+        }
         if p.is_null() {
             return false;
         }
         if s.像素 != 0 {
-            unsafe { kfree(s.像素 as *mut u8) };
+            unsafe { 释放像素(s.像素) };
         }
         unsafe { ptr::write_bytes(p, 0, 新 as usize) };
         s.像素 = p as u32;
@@ -269,7 +427,7 @@ pub fn 销毁(号: u32) -> u32 {
     let z = 区();
     if let Some(s) = 按号(z, 号) {
         if s.像素 != 0 {
-            unsafe { kfree(s.像素 as *mut u8) };
+            unsafe { 释放像素(s.像素) };
         }
         unsafe { ptr::write_bytes(s as *mut 窗口槽 as *mut u8, 0, core::mem::size_of::<窗口槽>()) };
         return 1;

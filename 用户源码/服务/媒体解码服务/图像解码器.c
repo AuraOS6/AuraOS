@@ -2,12 +2,12 @@
  * 图像解码器.c —— 自研图像解码器（不依赖任何外部库）
  *
  * 支持格式：
- *   - PNG：非隔行；颜色类型 0(灰度)/2(RGB)/3(调色板)/4(灰度+Alpha)/6(RGBA)；
- *          位深 1/2/4/8（灰度/调色板）与 8/16（RGB/RGBA 系列，16bit 取高字节）；
+ *   - PNG：非隔行与 Adam7 隔行；颜色类型 0(灰度)/2(RGB)/3(调色板)/4(灰度+Alpha)/6(RGBA)；
+ *          位深 1/2/4/8（灰度/调色板）与 8/16（RGB/RGBA 系列，16bit 四舍五入到 8bit）；
  *          PLTE 调色板、tRNS 透明色/调色板 Alpha；
  *          IDAT 用 zlib 封装，本解码器复用已有的流式 inflate 做 DEFLATE。
- *   - BMP：8bit 调色板 / 16bit(555 或 BI_BITFIELDS) / 24bit / 32bit，
- *          支持自下而上与自上而下（负高度）。
+ *   - BMP：8bit 调色板 / 16bit(555、565 或 BI_BITFIELDS) / 24bit / 32bit，
+ *          支持自下而上与自上而下（负高度）；32bit BI_RGB 全零 alpha 视为不透明。
  *
  * 解码结果统一为 ARGB 像素(0xAARRGGBB，与窗口管理模块 gc_draw_bitmap 一致)。
  *
@@ -15,6 +15,13 @@
  * 写入调用方输出缓冲，供 /run/aura系统服务/媒体解码服务/图像解码服务.aua 的导出函数使用，
  * 调用发生在调用方进程的用户态，不经过内核。旧的 img_decode() 仍保留（内部
  * 用 kmalloc 包一层 Bitmap），供历史调用方使用。
+ *
+ * 【2026-12-30 性能/效果迭代】
+ *   · 解压侧：10 位 Huffman 快表 + 4KB 输入缓冲 + 32KB 整窗输出（见 解压.c）；
+ *   · PNG 行处理：按整行批量拷贝，滤波/转 ARGB 热路径按位深与通道特化，
+ *     调色板预展开 ARGB、RGBA8/RGB8 去每像素分支，16bit 改用四舍五入降位；
+ *   · 新增 Adam7 隔行 PNG 解码；
+ *   · BMP 16/32bit 位域快路径（555/565/BGRA）、32bit BI_RGB 全零 alpha 兼容。
  *
  * 严禁复制/参考任何第三方图像库源码；以下算法均为自研实现。
  * ========================================================================== */
@@ -43,36 +50,23 @@ static uint32_t rd32(const uint8_t *p) {
 static uint16_t rd16(const uint8_t *p) {
     return (uint16_t)(((uint16_t)p[0]) | ((uint16_t)p[1] << 8));
 }
+/* BMP 字段为小端 */
+static uint32_t le32(const uint8_t *p) {
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) |
+           ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+static uint16_t le16(const uint8_t *p) {
+    return (uint16_t)((uint16_t)p[0] | ((uint16_t)p[1] << 8));
+}
 
 /* 把 RGB(A) 像素写为 0xAARRGGBB */
 static inline uint32_t px(uint8_t r, uint8_t g, uint8_t b, uint8_t a) {
     return ((uint32_t)a << 24) | ((uint32_t)r << 16) | ((uint32_t)g << 8) | b;
 }
 
-/* ---------- Paeth 预测器（PNG 滤波器） ---------- */
-static int paeth(int a, int b, int c) {
-    int p = a + b - c;
-    int pa = p > a ? p - a : a - p;
-    int pb = p > b ? p - b : b - p;
-    int pc = p > c ? p - c : c - p;
-    if (pa <= pb && pa <= pc) return a;
-    if (pb <= pc) return b;
-    return c;
-}
-
-/* 从 PNG 扫描行里取第 x 个指定深度的样本（仅用于单通道的灰度/调色板）。 */
-static inline uint32_t png_sample(const uint8_t *row, uint32_t x, int depth) {
-    if (depth == 8) return row[x];
-    if (depth == 4) {
-        uint8_t byte = row[x >> 1];
-        return (x & 1u) ? (uint32_t)(byte & 0x0Fu) : (uint32_t)(byte >> 4);
-    }
-    if (depth == 2) {
-        uint8_t byte = row[x >> 2];
-        return (uint32_t)((byte >> (6 - 2 * (int)(x & 3u))) & 0x03u);
-    }
-    /* depth == 1 */
-    return (uint32_t)((row[x >> 3] >> (7 - (int)(x & 7u))) & 0x01u);
+/* 16bit 样本四舍五入到 8bit：round(v / 257) */
+static inline uint8_t u16_to_u8(uint32_t v) {
+    return (uint8_t)((v + 128u) / 257u);
 }
 
 /* ---------- PNG 头解析 ---------- */
@@ -131,7 +125,7 @@ static int png_parse(const uint8_t *buf, size_t len, PngInfo *pi) {
     }
     if (!found_ihdr || width == 0 || height == 0) return -1;
     if (width > 8192 || height > 8192) return -1;
-    if (interlace != 0) return -1;
+    if (interlace > 1) return -1;
     int ok_depth = 0;
     if (color_type == 0) ok_depth = (bit_depth == 1 || bit_depth == 2 || bit_depth == 4 ||
                                      bit_depth == 8 || bit_depth == 16);
@@ -202,7 +196,12 @@ static int png_src_byte(void *ctx) {
     }
 }
 
-/* ---------- PNG 逐行滤波 + 转 ARGB ---------- */
+/* ---------- PNG 逐行滤波 + 转 ARGB（含 Adam7 隔行） ---------- */
+static const uint8_t PNG_X0[7] = {0, 4, 0, 2, 0, 1, 0};
+static const uint8_t PNG_Y0[7] = {0, 0, 4, 0, 2, 0, 1};
+static const uint8_t PNG_DX[7] = {8, 8, 4, 4, 2, 2, 1};
+static const uint8_t PNG_DY[7] = {8, 8, 8, 4, 4, 2, 2};
+
 typedef struct {
     const PngInfo *pi;
     uint8_t  buf0[65536];
@@ -210,139 +209,273 @@ typedef struct {
     uint8_t *prev;
     uint8_t *cur;
     size_t   col;
+    size_t   stride;
     int      need_filter;
     int      filter;
-    uint32_t y;
-    uint32_t *out;
     int      done;
     int      has_key;
     uint32_t key_g;
     uint32_t key_r, key_gc, key_b;
+    uint32_t *out;
+    uint32_t pal_argb[256];
+    int      pass;
+    uint32_t pass_w, pass_h, pass_y;
+    uint32_t x0, y0, dx, dy;
 } PngRowCtx;
+
+/* 计算当前/下一非空 pass 的几何并切换，返回 1 成功，0 全部结束 */
+static int png_next_pass(PngRowCtx *r) {
+    const PngInfo *pi = r->pi;
+    for (;;) {
+        uint32_t x0, y0, dx, dy;
+        if (!pi->interlace) {
+            if (r->pass > 0) return 0;
+            x0 = 0; y0 = 0; dx = 1; dy = 1;
+            r->pass++;
+        } else {
+            if (r->pass >= 7) return 0;
+            int p = r->pass++;
+            x0 = PNG_X0[p]; y0 = PNG_Y0[p]; dx = PNG_DX[p]; dy = PNG_DY[p];
+        }
+        if (pi->width <= x0 || pi->height <= y0) continue;
+        uint32_t pw = (pi->width - x0 + dx - 1) / dx;
+        uint32_t ph = (pi->height - y0 + dy - 1) / dy;
+        if (pw == 0 || ph == 0) continue;
+        size_t stride = ((size_t)pw * (size_t)pi->bits_per_pixel + 7) / 8;
+        if (stride == 0 || stride > 65536) return 0;
+        r->x0 = x0; r->y0 = y0; r->dx = dx; r->dy = dy;
+        r->pass_w = pw; r->pass_h = ph; r->pass_y = 0;
+        r->stride = stride;
+        r->col = 0;
+        r->need_filter = 1;
+        memset(r->prev, 0, stride);
+        return 1;
+    }
+}
+
+static void png_unfilter_row(uint8_t *cur, const uint8_t *prev, size_t stride, int bpp, int filter) {
+    size_t bp = (size_t)bpp;
+    switch (filter) {
+    case 0:
+        break;
+    case 1:
+        for (size_t i = bp; i < stride; i++)
+            cur[i] = (uint8_t)(cur[i] + cur[i - bp]);
+        break;
+    case 2:
+        for (size_t i = 0; i < stride; i++)
+            cur[i] = (uint8_t)(cur[i] + prev[i]);
+        break;
+    case 3:
+        for (size_t i = 0; i < bp && i < stride; i++)
+            cur[i] = (uint8_t)(cur[i] + (prev[i] >> 1));
+        for (size_t i = bp; i < stride; i++)
+            cur[i] = (uint8_t)(cur[i] + ((cur[i - bp] + prev[i]) >> 1));
+        break;
+    default:
+        for (size_t i = 0; i < bp && i < stride; i++)
+            cur[i] = (uint8_t)(cur[i] + prev[i]);          /* Paeth(0,b,0)=b */
+        for (size_t i = bp; i < stride; i++) {
+            int a = cur[i - bp];
+            int b = prev[i];
+            int c = prev[i - bp];
+            int p = a + b - c;
+            int pa = p > a ? p - a : a - p;
+            int pb = p > b ? p - b : b - p;
+            int pc = p > c ? p - c : c - p;
+            int pr = (pa <= pb && pa <= pc) ? a : (pb <= pc ? b : c);
+            cur[i] = (uint8_t)(cur[i] + pr);
+        }
+        break;
+    }
+}
+
+/* 一行已反滤波的 PNG 样本 → ARGB 输出（按 pass 的 x0/y0/dx/dy 落位） */
+static void png_row_to_argb(PngRowCtx *r, const uint8_t *cur, uint32_t w) {
+    const PngInfo *pi = r->pi;
+    uint32_t *d = r->out + ((size_t)(r->y0 + r->pass_y * r->dy) * pi->width + r->x0);
+    uint32_t step = r->dx;
+    int depth = pi->bit_depth;
+
+    if (pi->color_type == 3) {
+        const uint32_t *pal = r->pal_argb;
+        if (depth == 8) {
+            for (uint32_t x = 0; x < w; x++, d += step) *d = pal[cur[x]];
+        } else if (depth == 4) {
+            for (uint32_t x = 0; x < w; x++, d += step) {
+                uint8_t b = cur[x >> 1];
+                *d = pal[(x & 1u) ? (b & 0x0Fu) : (b >> 4)];
+            }
+        } else if (depth == 2) {
+            for (uint32_t x = 0; x < w; x++, d += step) {
+                uint8_t b = cur[x >> 2];
+                *d = pal[(b >> (6 - 2 * (int)(x & 3u))) & 0x03u];
+            }
+        } else {
+            for (uint32_t x = 0; x < w; x++, d += step) {
+                uint8_t b = cur[x >> 3];
+                *d = pal[(b >> (7 - (int)(x & 7u))) & 0x01u];
+            }
+        }
+        return;
+    }
+
+    if (pi->color_type == 0) {
+        if (depth == 16) {
+            for (uint32_t x = 0; x < w; x++, d += step) {
+                uint32_t raw = ((uint32_t)cur[x * 2] << 8) | cur[x * 2 + 1];
+                uint8_t g = u16_to_u8(raw);
+                uint8_t a = (r->has_key && raw == r->key_g) ? 0 : 255;
+                *d = px(g, g, g, a);
+            }
+        } else if (depth == 8) {
+            if (!r->has_key) {
+                for (uint32_t x = 0; x < w; x++, d += step) {
+                    uint32_t g = cur[x];
+                    *d = 0xFF000000u | (g << 16) | (g << 8) | g;
+                }
+            } else {
+                for (uint32_t x = 0; x < w; x++, d += step) {
+                    uint32_t raw = cur[x];
+                    uint32_t g = raw;
+                    uint8_t a = (raw == r->key_g) ? 0 : 255;
+                    *d = px((uint8_t)g, (uint8_t)g, (uint8_t)g, a);
+                }
+            }
+        } else {
+            uint32_t scale = (depth == 4) ? 17u : (depth == 2) ? 85u : 255u;
+            for (uint32_t x = 0; x < w; x++, d += step) {
+                uint32_t raw;
+                if (depth == 4) {
+                    uint8_t b = cur[x >> 1];
+                    raw = (x & 1u) ? (b & 0x0Fu) : (b >> 4);
+                } else if (depth == 2) {
+                    raw = (cur[x >> 2] >> (6 - 2 * (int)(x & 3u))) & 0x03u;
+                } else {
+                    raw = (cur[x >> 3] >> (7 - (int)(x & 7u))) & 0x01u;
+                }
+                uint8_t g = (uint8_t)(raw ? (raw * scale) : 0);
+                uint8_t a = (r->has_key && raw == r->key_g) ? 0 : 255;
+                *d = px(g, g, g, a);
+            }
+        }
+        return;
+    }
+
+    if (pi->color_type == 2) {
+        if (depth == 16) {
+            for (uint32_t x = 0; x < w; x++, d += step) {
+                const uint8_t *p = cur + (size_t)x * 6;
+                uint32_t rv = ((uint32_t)p[0] << 8) | p[1];
+                uint32_t gv = ((uint32_t)p[2] << 8) | p[3];
+                uint32_t bv = ((uint32_t)p[4] << 8) | p[5];
+                uint8_t a = (r->has_key && rv == r->key_r && gv == r->key_gc && bv == r->key_b) ? 0 : 255;
+                *d = px(u16_to_u8(rv), u16_to_u8(gv), u16_to_u8(bv), a);
+            }
+        } else if (!r->has_key) {
+            const uint8_t *p = cur;
+            for (uint32_t x = 0; x < w; x++, p += 3, d += step)
+                *d = 0xFF000000u | ((uint32_t)p[0] << 16) | ((uint32_t)p[1] << 8) | p[2];
+        } else {
+            const uint8_t *p = cur;
+            for (uint32_t x = 0; x < w; x++, p += 3, d += step) {
+                uint32_t rv = p[0], gv = p[1], bv = p[2];
+                uint8_t a = (rv == r->key_r && gv == r->key_gc && bv == r->key_b) ? 0 : 255;
+                *d = px(p[0], p[1], p[2], a);
+            }
+        }
+        return;
+    }
+
+    if (pi->color_type == 4) {
+        if (depth == 16) {
+            for (uint32_t x = 0; x < w; x++, d += step) {
+                const uint8_t *p = cur + (size_t)x * 4;
+                uint8_t g = u16_to_u8(((uint32_t)p[0] << 8) | p[1]);
+                uint8_t a = u16_to_u8(((uint32_t)p[2] << 8) | p[3]);
+                *d = px(g, g, g, a);
+            }
+        } else {
+            const uint8_t *p = cur;
+            for (uint32_t x = 0; x < w; x++, p += 2, d += step) {
+                uint8_t g = p[0];
+                *d = ((uint32_t)p[1] << 24) | ((uint32_t)g << 16) | ((uint32_t)g << 8) | g;
+            }
+        }
+        return;
+    }
+
+    /* color_type == 6 (RGBA) */
+    if (depth == 16) {
+        for (uint32_t x = 0; x < w; x++, d += step) {
+            const uint8_t *p = cur + (size_t)x * 8;
+            *d = px(u16_to_u8(((uint32_t)p[0] << 8) | p[1]),
+                    u16_to_u8(((uint32_t)p[2] << 8) | p[3]),
+                    u16_to_u8(((uint32_t)p[4] << 8) | p[5]),
+                    u16_to_u8(((uint32_t)p[6] << 8) | p[7]));
+        }
+    } else {
+        const uint8_t *p = cur;
+        for (uint32_t x = 0; x < w; x++, p += 4, d += step) {
+            uint32_t v;
+            memcpy(&v, p, 4);   /* 小端内存: A B G R → 目标 0xAARRGGBB */
+            *d = (v & 0xFF000000u) | ((v & 0x000000FFu) << 16) |
+                 (v & 0x0000FF00u) | ((v >> 16) & 0x000000FFu);
+        }
+    }
+}
+
+static void png_finish_row(PngRowCtx *r) {
+    png_unfilter_row(r->cur, r->prev, r->stride, r->pi->filter_bpp, r->filter);
+    png_row_to_argb(r, r->cur, r->pass_w);
+    uint8_t *t = r->prev;
+    r->prev = r->cur;
+    r->cur = t;
+    r->pass_y++;
+    if (r->pass_y >= r->pass_h) {
+        if (!png_next_pass(r)) r->done = 1;
+        else r->done = 0;
+    }
+    r->col = 0;
+    r->need_filter = 1;
+}
 
 static int png_emit(void *ctx, const uint8_t *data, size_t len) {
     PngRowCtx *r = (PngRowCtx *)ctx;
-    const PngInfo *pi = r->pi;
-    for (size_t n = 0; n < len; n++) {
+    size_t off = 0;
+    while (off < len) {
         if (r->done) return -1;                           /* 输入行数超出图像高度 */
-        uint8_t byte = data[n];
         if (r->need_filter) {
-            r->filter = byte;
+            r->filter = data[off++];
             if (r->filter > 4) return -1;
             r->need_filter = 0;
             continue;
         }
-        r->cur[r->col++] = byte;
-        if (r->col < pi->raw_stride) continue;
-
-        /* 反滤波（原地，左邻是已还原的 cur[i-bpp]） */
-        int bpp = pi->filter_bpp;
-        size_t stride = pi->raw_stride;
-        switch (r->filter) {
-            case 0: break;
-            case 1:
-                for (size_t i = 0; i < stride; i++) {
-                    int a = (i >= (size_t)bpp) ? r->cur[i - bpp] : 0;
-                    r->cur[i] = (uint8_t)((r->cur[i] + a) & 0xFF);
-                }
-                break;
-            case 2:
-                for (size_t i = 0; i < stride; i++)
-                    r->cur[i] = (uint8_t)((r->cur[i] + r->prev[i]) & 0xFF);
-                break;
-            case 3:
-                for (size_t i = 0; i < stride; i++) {
-                    int a = (i >= (size_t)bpp) ? r->cur[i - bpp] : 0;
-                    r->cur[i] = (uint8_t)((r->cur[i] + ((a + r->prev[i]) >> 1)) & 0xFF);
-                }
-                break;
-            default:
-                for (size_t i = 0; i < stride; i++) {
-                    int a = (i >= (size_t)bpp) ? r->cur[i - bpp] : 0;
-                    int b = r->prev[i];
-                    int c = (i >= (size_t)bpp) ? r->prev[i - bpp] : 0;
-                    r->cur[i] = (uint8_t)((r->cur[i] + paeth(a, b, c)) & 0xFF);
-                }
-                break;
-        }
-
-        /* 转 ARGB，直接写入调用方输出缓冲的第 y 行 */
-        uint32_t *dst = r->out + (size_t)r->y * pi->width;
-        const uint8_t *cur = r->cur;
-        if (pi->color_type == 3) {
-            for (uint32_t x = 0; x < pi->width; x++) {
-                uint32_t idx = png_sample(cur, x, pi->bit_depth);
-                if (idx >= pi->pal_n) idx = 0;
-                const uint8_t *p = pi->pal + (size_t)idx * 3;
-                dst[x] = px(p[0], p[1], p[2], pi->pal_a[idx]);
-            }
-        } else if (pi->color_type == 0) {
-            for (uint32_t x = 0; x < pi->width; x++) {
-                uint32_t raw_v;
-                uint8_t gray;
-                if (pi->bit_depth == 16) {
-                    raw_v = ((uint32_t)cur[(size_t)x * 2] << 8) | cur[(size_t)x * 2 + 1];
-                    gray = (uint8_t)(raw_v >> 8);
-                } else {
-                    raw_v = png_sample(cur, x, pi->bit_depth);
-                    if (pi->bit_depth == 8) gray = (uint8_t)raw_v;
-                    else if (pi->bit_depth == 4) gray = (uint8_t)(raw_v * 17u);
-                    else if (pi->bit_depth == 2) gray = (uint8_t)(raw_v * 85u);
-                    else gray = raw_v ? 255 : 0;
-                }
-                uint8_t al = (r->has_key && raw_v == r->key_g) ? 0 : 255;
-                dst[x] = px(gray, gray, gray, al);
-            }
-        } else if (pi->color_type == 2) {
-            for (uint32_t x = 0; x < pi->width; x++) {
-                uint32_t rv, gv, bv;
-                if (pi->bit_depth == 16) {
-                    const uint8_t *p = cur + (size_t)x * 6;
-                    rv = ((uint32_t)p[0] << 8) | p[1];
-                    gv = ((uint32_t)p[2] << 8) | p[3];
-                    bv = ((uint32_t)p[4] << 8) | p[5];
-                    dst[x] = px((uint8_t)(rv >> 8), (uint8_t)(gv >> 8), (uint8_t)(bv >> 8),
-                                (r->has_key && rv == r->key_r && gv == r->key_gc && bv == r->key_b) ? 0 : 255);
-                } else {
-                    const uint8_t *p = cur + (size_t)x * 3;
-                    rv = p[0]; gv = p[1]; bv = p[2];
-                    dst[x] = px(p[0], p[1], p[2],
-                                (r->has_key && rv == r->key_r && gv == r->key_gc && bv == r->key_b) ? 0 : 255);
-                }
-            }
-        } else if (pi->color_type == 4) {
-            for (uint32_t x = 0; x < pi->width; x++) {
-                if (pi->bit_depth == 16) {
-                    const uint8_t *p = cur + (size_t)x * 4;
-                    uint8_t g = p[0];
-                    uint8_t a = p[2];
-                    dst[x] = px(g, g, g, a);
-                } else {
-                    const uint8_t *p = cur + (size_t)x * 2;
-                    dst[x] = px(p[0], p[0], p[0], p[1]);
-                }
-            }
-        } else {
-            for (uint32_t x = 0; x < pi->width; x++) {
-                if (pi->bit_depth == 16) {
-                    const uint8_t *p = cur + (size_t)x * 8;
-                    dst[x] = px(p[0], p[2], p[4], p[6]);
-                } else {
-                    const uint8_t *p = cur + (size_t)x * 4;
-                    dst[x] = px(p[0], p[1], p[2], p[3]);
-                }
-            }
-        }
-
-        r->y++;
-        uint8_t *t = r->prev;
-        r->prev = r->cur;
-        r->cur = t;
-        r->col = 0;
-        r->need_filter = 1;
-        if (r->y == pi->height) r->done = 1;
+        size_t rem = r->stride - r->col;
+        size_t take = len - off;
+        if (take > rem) take = rem;
+        memcpy(r->cur + r->col, data + off, take);
+        r->col += take;
+        off += take;
+        if (r->col == r->stride) png_finish_row(r);
     }
     return 0;
+}
+
+static size_t png_raw_total(const PngInfo *pi) {
+    if (!pi->interlace) return (pi->raw_stride + 1) * (size_t)pi->height;
+    size_t total = 0;
+    for (int p = 0; p < 7; p++) {
+        uint32_t x0 = PNG_X0[p], y0 = PNG_Y0[p];
+        uint32_t dx = PNG_DX[p], dy = PNG_DY[p];
+        if (pi->width <= x0 || pi->height <= y0) continue;
+        uint32_t pw = (pi->width - x0 + dx - 1) / dx;
+        uint32_t ph = (pi->height - y0 + dy - 1) / dy;
+        if (pw == 0 || ph == 0) continue;
+        size_t stride = ((size_t)pw * (size_t)pi->bits_per_pixel + 7) / 8;
+        total += (stride + 1) * (size_t)ph;
+    }
+    return total;
 }
 
 /* ---------- BMP 头解析 ---------- */
@@ -360,12 +493,12 @@ typedef struct {
 static int bmp_parse(const uint8_t *buf, size_t len, BmpInfo *bi) {
     if (!buf || !bi || len < 54) return -1;
     if (buf[0] != 'B' || buf[1] != 'M') return -1;
-    uint32_t data_off = rd32(buf + 10);
-    int32_t w_s = (int32_t)rd32(buf + 18);
-    int32_t h_s = (int32_t)rd32(buf + 22);
-    uint32_t header_size = rd32(buf + 14);
-    uint16_t bpp = rd16(buf + 28);
-    uint32_t comp = rd32(buf + 30);
+    uint32_t data_off = le32(buf + 10);
+    int32_t w_s = (int32_t)le32(buf + 18);
+    int32_t h_s = (int32_t)le32(buf + 22);
+    uint32_t header_size = le32(buf + 14);
+    uint16_t bpp = le16(buf + 28);
+    uint32_t comp = le32(buf + 30);
     if (w_s <= 0 || h_s == 0 || h_s == (-2147483647 - 1)) return -1;
     uint32_t w = (uint32_t)w_s;
     int neg = (h_s < 0);
@@ -429,7 +562,14 @@ long img_decode_to(const uint8_t *buf, size_t len, void *out, size_t out_cap,
         r.cur  = r.buf1;
         r.pi = &pi;
         r.out = (uint32_t *)out;
-        r.need_filter = 1;
+        r.pass = 0;
+        if (pi.color_type == 3) {
+            for (uint32_t i = 0; i < 256; i++) {
+                uint32_t idx = (i < pi.pal_n) ? i : 0;
+                const uint8_t *p = pi.pal + (size_t)idx * 3;
+                r.pal_argb[i] = px(p[0], p[1], p[2], pi.pal_a[idx]);
+            }
+        }
         if (pi.trns_len > 0 && pi.color_type == 0) {
             r.key_g = ((uint32_t)pi.trns[0] << 8) | pi.trns[1];
             r.has_key = 1;
@@ -439,15 +579,18 @@ long img_decode_to(const uint8_t *buf, size_t len, void *out, size_t out_cap,
             r.key_b  = ((uint32_t)pi.trns[4] << 8) | pi.trns[5];
             r.has_key = 1;
         }
+        if (!png_next_pass(&r)) return -1;
+
+        size_t raw_total = png_raw_total(&pi);
+        if (raw_total == 0) return -1;
 
         PngSrc s;
         s.buf = buf; s.len = len; s.pos = 8; s.left = 0; s.started = 0;
         if (png_src_byte(&s) < 0 || png_src_byte(&s) < 0) return -1;  /* zlib 2 字节头 */
-        size_t raw_total = (pi.raw_stride + 1) * (size_t)pi.height;
         size_t emitted = 0;
         int ir = inflate_deflate_stream(png_src_byte, &s, png_emit, &r,
                                         raw_total, &emitted);
-        if (ir != 0 || !r.done || r.y != pi.height) return -1;
+        if (ir != 0 || !r.done) return -1;
         return 0;
     }
     if (buf[0] == 'B' && buf[1] == 'M') {
@@ -461,79 +604,124 @@ long img_decode_to(const uint8_t *buf, size_t len, void *out, size_t out_cap,
         if (!out) return -22;
         if (need64 > (uint64_t)out_cap) return -28;
 
-        const uint8_t *pal = NULL;
+        uint32_t pal_argb[256];
         uint32_t pal_n = 0;
-        size_t pal_step = (bi.header_size >= 40) ? 4 : 3;
         if (bi.bpp == 8) {
+            size_t pal_step = (bi.header_size >= 40) ? 4 : 3;
             size_t pal_off = 14 + (size_t)bi.header_size;
             pal_n = (uint32_t)((bi.data_off - pal_off) / pal_step);
             if (pal_n > 256) pal_n = 256;
-            pal = buf + pal_off;
+            const uint8_t *pal = buf + pal_off;
+            for (uint32_t i = 0; i < 256; i++) {
+                uint32_t idx = (i < pal_n) ? i : 0;
+                const uint8_t *p = pal + (size_t)idx * pal_step;
+                pal_argb[i] = px(p[2], p[1], p[0], 255);
+            }
         }
         uint32_t rmask = 0, gmask = 0, bmask = 0, amask = 0;
         int use_masks = 0;
         if (bi.bpp == 16) {
             use_masks = 1;
             if (bi.comp == 3 && len >= 66) {
-                rmask = rd32(buf + 54);
-                gmask = rd32(buf + 58);
-                bmask = rd32(buf + 62);
+                rmask = le32(buf + 54);
+                gmask = le32(buf + 58);
+                bmask = le32(buf + 62);
             } else {
                 rmask = 0x7C00u; gmask = 0x03E0u; bmask = 0x001Fu;
             }
         } else if (bi.bpp == 32 && bi.comp == 3 && len >= 66) {
             use_masks = 1;
-            rmask = rd32(buf + 54);
-            gmask = rd32(buf + 58);
-            bmask = rd32(buf + 62);
-            amask = (bi.header_size >= 56 && len >= 70) ? rd32(buf + 66) : 0xFF000000u;
+            rmask = le32(buf + 54);
+            gmask = le32(buf + 58);
+            bmask = le32(buf + 62);
+            amask = (bi.header_size >= 56 && len >= 70) ? le32(buf + 66) : 0xFF000000u;
             if (rmask == 0 || gmask == 0 || bmask == 0) {
                 rmask = 0x00FF0000u; gmask = 0x0000FF00u; bmask = 0x000000FFu;
             }
         }
+        /* 32bit BI_RGB 的第 4 字节规范上是未定义；全图 alpha 全 0 时按不透明处理，
+           否则保留其 alpha（避免常见 32bit BMP 被整张解成全透明）。 */
+        int bmp32_any_alpha = 0;
+        if (bi.bpp == 32 && !use_masks) {
+            size_t total = bi.row_bytes * (size_t)bi.H;
+            for (size_t i = 3; i < total; i += 4) {
+                if (buf[bi.data_off + i] != 0) { bmp32_any_alpha = 1; break; }
+            }
+        }
 
         uint32_t *out32 = (uint32_t *)out;
+        int fast16_555 = (bi.bpp == 16 && rmask == 0x7C00u && gmask == 0x03E0u && bmask == 0x001Fu);
+        int fast16_565 = (bi.bpp == 16 && rmask == 0xF800u && gmask == 0x07E0u && bmask == 0x001Fu);
+        int fast32_bgra = (bi.bpp == 32 && use_masks &&
+                           rmask == 0x00FF0000u && gmask == 0x0000FF00u && bmask == 0x000000FFu &&
+                           (amask == 0xFF000000u || amask == 0u));
+        int fast32_bgrx = (bi.bpp == 32 && use_masks &&
+                           rmask == 0xFF000000u && gmask == 0x00FF0000u && bmask == 0x0000FF00u &&
+                           amask == 0x000000FFu);
         for (uint32_t y = 0; y < bi.H; y++) {
             uint32_t src_row = bi.neg ? y : (bi.H - 1 - y);
             const uint8_t *row = buf + bi.data_off + (size_t)src_row * bi.row_bytes;
             uint32_t *dst = out32 + (size_t)y * bi.w;
             if (bi.bpp == 8) {
-                for (uint32_t x = 0; x < bi.w; x++) {
-                    uint32_t idx = row[x];
-                    if (idx >= pal_n) idx = 0;
-                    const uint8_t *p = pal + (size_t)idx * pal_step;
-                    dst[x] = px(p[2], p[1], p[0], 255);
+                for (uint32_t x = 0; x < bi.w; x++) dst[x] = pal_argb[row[x]];
+            } else if (bi.bpp == 16 && fast16_555) {
+                const uint8_t *r = row;
+                for (uint32_t x = 0; x < bi.w; x++, r += 2) {
+                    uint32_t v = (uint32_t)r[0] | ((uint32_t)r[1] << 8);
+                    uint32_t r5 = (v >> 10) & 31u, g5 = (v >> 5) & 31u, b5 = v & 31u;
+                    dst[x] = px((uint8_t)((r5 << 3) | (r5 >> 2)),
+                                (uint8_t)((g5 << 3) | (g5 >> 2)),
+                                (uint8_t)((b5 << 3) | (b5 >> 2)), 255);
+                }
+            } else if (bi.bpp == 16 && fast16_565) {
+                const uint8_t *r = row;
+                for (uint32_t x = 0; x < bi.w; x++, r += 2) {
+                    uint32_t v = (uint32_t)r[0] | ((uint32_t)r[1] << 8);
+                    uint32_t r5 = (v >> 11) & 31u, g6 = (v >> 5) & 63u, b5 = v & 31u;
+                    dst[x] = px((uint8_t)((r5 << 3) | (r5 >> 2)),
+                                (uint8_t)((g6 << 2) | (g6 >> 4)),
+                                (uint8_t)((b5 << 3) | (b5 >> 2)), 255);
                 }
             } else if (bi.bpp == 16) {
                 const uint8_t *r = row;
-                for (uint32_t x = 0; x < bi.w; x++) {
+                for (uint32_t x = 0; x < bi.w; x++, r += 2) {
                     uint32_t v = (uint32_t)r[0] | ((uint32_t)r[1] << 8);
-                    r += 2;
                     dst[x] = px(mask_extract(v, rmask), mask_extract(v, gmask),
                                 mask_extract(v, bmask), 255);
                 }
+            } else if (bi.bpp == 32 && fast32_bgra) {
+                const uint8_t *r = row;
+                for (uint32_t x = 0; x < bi.w; x++, r += 4) {
+                    uint32_t v;
+                    memcpy(&v, r, 4);
+                    dst[x] = (amask == 0xFF000000u) ? v : (0xFF000000u | (v & 0x00FFFFFFu));
+                }
+            } else if (bi.bpp == 32 && fast32_bgrx) {
+                const uint8_t *r = row;
+                for (uint32_t x = 0; x < bi.w; x++, r += 4) {
+                    uint32_t v;
+                    memcpy(&v, r, 4);
+                    dst[x] = ((v & 0x000000FFu) << 24) | ((v & 0xFFFFFF00u) >> 8);
+                }
             } else if (bi.bpp == 32 && use_masks) {
                 const uint8_t *r = row;
-                for (uint32_t x = 0; x < bi.w; x++) {
+                for (uint32_t x = 0; x < bi.w; x++, r += 4) {
                     uint32_t v = (uint32_t)r[0] | ((uint32_t)r[1] << 8) |
                                  ((uint32_t)r[2] << 16) | ((uint32_t)r[3] << 24);
-                    r += 4;
                     uint8_t a = amask ? mask_extract(v, amask) : 255;
                     dst[x] = px(mask_extract(v, rmask), mask_extract(v, gmask),
                                 mask_extract(v, bmask), a);
                 }
             } else if (bi.bpp == 32) {
                 const uint8_t *r = row;
-                for (uint32_t x = 0; x < bi.w; x++) {
-                    dst[x] = px(r[2], r[1], r[0], r[3]);
-                    r += 4;
+                if (bmp32_any_alpha) {
+                    for (uint32_t x = 0; x < bi.w; x++, r += 4) dst[x] = px(r[2], r[1], r[0], r[3]);
+                } else {
+                    for (uint32_t x = 0; x < bi.w; x++, r += 4) dst[x] = px(r[2], r[1], r[0], 255);
                 }
             } else {
                 const uint8_t *r = row;
-                for (uint32_t x = 0; x < bi.w; x++) {
-                    dst[x] = px(r[2], r[1], r[0], 255);
-                    r += 3;
-                }
+                for (uint32_t x = 0; x < bi.w; x++, r += 3) dst[x] = px(r[2], r[1], r[0], 255);
             }
         }
         return 0;

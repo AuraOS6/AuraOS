@@ -45,31 +45,37 @@ impl 运行窗口项 {
 // 主题
 // ============================================================================
 
-/// 浅色 / 深色 / 液态玻璃。色值照搬第 1 代 `th_*` 系列。
-/// 浅色、深色为实色界面；液态玻璃沿用深色观感并启用液态玻璃面板材质。
+/// 浅色 / 深色 / 液态玻璃 / 毛玻璃 / 亚克力。色值照搬第 1 代 `th_*` 系列。
+/// 浅色、深色为实色界面；后三种沿用深色观感并启用各自的玻璃/磨砂材质。
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum 主题 {
     浅色,
     深色,
     液态玻璃,
+    毛玻璃,
+    亚克力,
 }
 
 impl 主题 {
-    /// 持久化到 settings.json 的数字：0=浅色，1=深色，2=液态玻璃。
+    /// 持久化到 settings.json 的数字：0=浅色，1=深色，2=液态玻璃，3=毛玻璃，4=亚克力。
     pub const fn 号(self) -> u32 {
         match self {
             self::主题::浅色 => 0,
             self::主题::深色 => 1,
             self::主题::液态玻璃 => 2,
+            self::主题::毛玻璃 => 3,
+            self::主题::亚克力 => 4,
         }
     }
 
-    /// 外观主题子页的行下标：0=浅色，1=深色，2=液态玻璃。
+    /// 外观主题子页的行下标：0=浅色，1=深色，2=液态玻璃，3=毛玻璃，4=亚克力。
     pub const fn 匹配下标(下标: usize) -> Self {
         match 下标 {
             0 => self::主题::浅色,
             1 => self::主题::深色,
-            _ => self::主题::液态玻璃,
+            2 => self::主题::液态玻璃,
+            3 => self::主题::毛玻璃,
+            _ => self::主题::亚克力,
         }
     }
 
@@ -77,6 +83,9 @@ impl 主题 {
         match 号 {
             0 => self::主题::浅色,
             1 => self::主题::深色,
+            2 => self::主题::液态玻璃,
+            3 => self::主题::毛玻璃,
+            4 => self::主题::亚克力,
             _ => self::主题::液态玻璃,
         }
     }
@@ -86,9 +95,27 @@ impl 主题 {
         matches!(self, self::主题::液态玻璃)
     }
 
-    /// 是否采用深色配色（深色与液态玻璃共用同一套深色底）。
+    /// 是否启用毛玻璃材质（经典磨砂，无颗粒噪声增强）。
+    pub const fn 是毛玻璃(self) -> bool {
+        matches!(self, self::主题::毛玻璃)
+    }
+
+    /// 是否启用亚克力材质（近似高斯模糊 + 提饱和/提亮 + 颗粒噪声）。
+    pub const fn 是亚克力(self) -> bool {
+        matches!(self, self::主题::亚克力)
+    }
+
+    /// 是否使用磨砂类玻璃材质（液态玻璃/毛玻璃/亚克力）。
+    pub const fn 是玻璃态(self) -> bool {
+        matches!(self, self::主题::液态玻璃 | self::主题::毛玻璃 | self::主题::亚克力)
+    }
+
+    /// 是否采用深色配色（深色与三种玻璃主题共用同一套深色底）。
     pub const fn 是深色(self) -> bool {
-        matches!(self, self::主题::深色 | self::主题::液态玻璃)
+        matches!(
+            self,
+            self::主题::深色 | self::主题::液态玻璃 | self::主题::毛玻璃 | self::主题::亚克力
+        )
     }
 
     pub const fn 名称(self) -> &'static str {
@@ -96,6 +123,8 @@ impl 主题 {
             self::主题::浅色 => "浅色",
             self::主题::深色 => "深色",
             self::主题::液态玻璃 => "液态玻璃",
+            self::主题::毛玻璃 => "毛玻璃",
+            self::主题::亚克力 => "亚克力",
         }
     }
 
@@ -103,7 +132,9 @@ impl 主题 {
         match self {
             self::主题::浅色 => self::主题::深色,
             self::主题::深色 => self::主题::液态玻璃,
-            self::主题::液态玻璃 => self::主题::浅色,
+            self::主题::液态玻璃 => self::主题::毛玻璃,
+            self::主题::毛玻璃 => self::主题::亚克力,
+            self::主题::亚克力 => self::主题::浅色,
         }
     }
 
@@ -190,6 +221,57 @@ impl 主题 {
 impl Default for 主题 {
     fn default() -> Self {
         主题::液态玻璃
+    }
+}
+
+/// 底栏布局：默认居中浮动 Dock / Windows 风格全宽任务栏。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum 底栏模式 {
+    Dock,
+    任务栏,
+}
+
+impl 底栏模式 {
+    /// 持久化到 settings.json 的数字：0=Dock，1=任务栏。
+    pub const fn 号(self) -> u32 {
+        match self {
+            self::底栏模式::Dock => 0,
+            self::底栏模式::任务栏 => 1,
+        }
+    }
+
+    pub const fn 从号(号: u32) -> Self {
+        if 号 == 1 {
+            self::底栏模式::任务栏
+        } else {
+            self::底栏模式::Dock
+        }
+    }
+
+    /// 底栏设置子页的行下标：0=Dock，1=任务栏。
+    pub const fn 匹配下标(下标: usize) -> Self {
+        if 下标 == 0 {
+            self::底栏模式::Dock
+        } else {
+            self::底栏模式::任务栏
+        }
+    }
+
+    pub const fn 名称(self) -> &'static str {
+        match self {
+            self::底栏模式::Dock => "dock栏",
+            self::底栏模式::任务栏 => "任务栏",
+        }
+    }
+
+    pub const fn 是任务栏(self) -> bool {
+        matches!(self, self::底栏模式::任务栏)
+    }
+}
+
+impl Default for 底栏模式 {
+    fn default() -> Self {
+        底栏模式::Dock
     }
 }
 
@@ -286,6 +368,9 @@ impl 重命名态 {
 pub struct 桌面状态 {
     pub 屏幕: 尺寸,
     pub 主题: 主题,
+    pub 底栏模式: 底栏模式,
+    /// 自动隐藏底栏：平时收起，指针贴近屏幕底边或弹层打开时显示。
+    pub 自动隐藏底栏: bool,
     pub 图标: [桌面项; 桌面项最多],
     pub 图标数: usize,
     /// 图标边长档位：小/中/大（见 `布局::图标尺寸*`）。
@@ -303,6 +388,10 @@ pub struct 桌面状态 {
     /// 二级菜单内悬停项。
     pub 右键子菜单悬停: Option<usize>,
     pub 磁贴悬停: Option<usize>,
+    /// 开始菜单底栏左账户按钮是否悬停、账户小面板是否展开、面板项是否悬停。
+    pub 账户按钮悬停: bool,
+    pub 账户菜单开: bool,
+    pub 账户悬停: bool,
     /// 开始菜单底栏的电源按钮是否悬停。
     pub 电源按钮悬停: bool,
     /// 电源弹层是否展开。
@@ -366,6 +455,8 @@ impl 桌面状态 {
         Self {
             屏幕,
             主题: 主题::液态玻璃,
+            底栏模式: 底栏模式::Dock,
+            自动隐藏底栏: false,
             图标: [桌面项::空(); 桌面项最多],
             图标数: 0,
             图标尺寸: 布局::图标尺寸中,
@@ -379,6 +470,9 @@ impl 桌面状态 {
             右键子菜单: None,
             右键子菜单悬停: None,
             磁贴悬停: None,
+            账户按钮悬停: false,
+            账户菜单开: false,
+            账户悬停: false,
             电源按钮悬停: false,
             电源菜单开: false,
             电源悬停: None,

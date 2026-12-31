@@ -40,7 +40,7 @@ int 内存模块注册总线(void);
 #define PFN_ALIGN(x)        (((unsigned long)(x) + (PAGE_SIZE - 1)) & PAGE_MASK)
 
 // ==================== 常量定义 ====================
-#define MAX_ORDER           13   /* 真机2560x1600离屏16MB需order 12，原12恰被拒 */
+#define MAX_ORDER           15   /* order 0..14：最大 64MB 连续块（rootfs.pack 39MB 转存需 order 14）；原 13 上限仅 16MB */
 #define MAX_NR_ZONES        3                           // DMA, NORMAL, HIGHMEM
 #define MAX_NUMNODES        1                           // 单NUMA节点简化
 #define MEM_MAP_SIZE        (1024 * 1024)               // 支持4GB内存 (4GB/4KB)
@@ -439,10 +439,18 @@ static inline void put_page(struct page *page) {
        页永久泄漏且无人报警。 */
     if (!page) return;
     /* 【稳定性】page->private 是 union 字段，页缓存/私有数据也会占用它：
-       若低 32 位恰好落在合法阶范围内，就会按"错误阶"释放整块，连带把相邻
-       仍在使用的页还给伙伴系统 → 静默内存踩踏。越界阶一律按 0 阶释放。 */
-    unsigned int o = (unsigned int)page->private;
-    if (o >= MAX_ORDER) o = 0;
+       只有已标记 PG_head 的复合页头才可把 private 当作分配阶；普通页与块中页
+       一律按 0 阶走校验路径（块中页由 __free_pages 拒绝并计数），
+       避免 private 恰落在合法阶范围时按"错误阶"归还整块连累相邻在用页。 */
+    if (test_page_flag(page, PG_tail)) {
+        __free_pages(page, 0);          /* PG_tail：交给校验路径拒绝并计数 */
+        return;
+    }
+    unsigned int o = 0;
+    if (test_page_flag(page, PG_head)) {
+        o = (unsigned int)page->private;
+        if (o == 0 || o >= MAX_ORDER) o = 0;
+    }
     __free_pages(page, o);
 }
 
@@ -555,32 +563,52 @@ static struct mm_ev g_mm_ev[MM_EV_N];
 static unsigned long g_mm_ev_seq = 0;
 
 static void mm_ev_add(unsigned char kind, unsigned long pfn, unsigned int order, unsigned long ra) {
-    struct mm_ev *e = &g_mm_ev[g_mm_ev_seq & (MM_EV_N - 1)];
+    /* 槽位由原子自增分配：多核同时分配/释放不会覆盖同一槽位的序号 */
+    unsigned long seq = __atomic_fetch_add(&g_mm_ev_seq, 1UL, __ATOMIC_RELAXED);
+    struct mm_ev *e = &g_mm_ev[seq & (MM_EV_N - 1)];
     e->kind = kind; e->pfn = pfn; e->order = order; e->ra = ra;
-    g_mm_ev_seq++;
 }
 static void mm_ev_dump(void) {
-    unsigned long n = g_mm_ev_seq < MM_EV_N ? g_mm_ev_seq : MM_EV_N;
+    unsigned long seq = __atomic_load_n(&g_mm_ev_seq, __ATOMIC_ACQUIRE);
+    unsigned long n = seq < MM_EV_N ? seq : MM_EV_N;
     printk("[MM-EV] 最近 %lu 条事件(序号 类型 pfn order 调用点):\n", n);
     for (unsigned long i = 0; i < n; i++) {
-        unsigned long k = g_mm_ev_seq - n + i;
+        unsigned long k = seq - n + i;
         struct mm_ev *e = &g_mm_ev[k & (MM_EV_N - 1)];
         printk("[MM-EV] %lu %s pfn=%lx order=%u RA=%lx\n",
                k, e->kind ? "FREE" : "ALLOC", e->pfn, e->order, e->ra);
     }
 }
 /* 取证输出只打一次，避免刷屏拖垮串口 */
-static bool g_mm_bug_reported = false;
+static int g_mm_bug_reported = 0;
 static unsigned long g_mm_bug_pfn = 0;
 static unsigned int  g_mm_bug_order = 0;
 static unsigned long g_mm_bug_ra = 0;
+#define MM_BUG_PFN_BUSY (~0UL)   /* 物理页帧号不可能取到全 1：用作"写入中"占位 */
+
+/* 记录一次"空闲链/合并目标里含在用页"（多核可见：CAS 抢第一条记录，
+   先写附属字段再以 release 发布 pfn；只有赢家写附属字段，不互相覆盖）。 */
+static inline void mm_bug_note(unsigned long pfn, unsigned int order, unsigned long ra) {
+    if (__atomic_load_n(&g_mm_bug_pfn, __ATOMIC_RELAXED) != 0) return;
+    unsigned long expected = 0;
+    if (!__atomic_compare_exchange_n(&g_mm_bug_pfn, &expected, MM_BUG_PFN_BUSY,
+                                     false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
+        return;
+    g_mm_bug_order = order;
+    g_mm_bug_ra = ra;
+    __atomic_store_n(&g_mm_bug_pfn, pfn, __ATOMIC_RELEASE);
+}
 
 /* 报告一次"空闲链/合并目标里含在用页" */
 static void mm_bug_report(const char *where) {
-    if (g_mm_bug_reported || !g_mm_bug_pfn) return;
-    g_mm_bug_reported = true;
+    unsigned long pfn = __atomic_load_n(&g_mm_bug_pfn, __ATOMIC_ACQUIRE);
+    if (!pfn || pfn == MM_BUG_PFN_BUSY) return;
+    int expected = 0;
+    if (!__atomic_compare_exchange_n(&g_mm_bug_reported, &expected, 1,
+                                     false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
+        return;
     printk("[MM-BUG] %s: 目标块含在用页 head=%lx order=%u caller=%lx\n",
-           where, g_mm_bug_pfn, g_mm_bug_order, g_mm_bug_ra);
+           where, pfn, g_mm_bug_order, g_mm_bug_ra);
     mm_ev_dump();
 }
 
@@ -602,6 +630,7 @@ struct page *alloc_pages_from_buddy(struct zone *zone, unsigned int order, gfp_t
     struct page *page = NULL;
     unsigned int current_order;
 
+    (void)gfp;   /* 区域选择/清零由 alloc_pages 按 gfp 处理，此处只管伙伴取块 */
     if (!zone || order >= MAX_ORDER) return NULL;
 
     /* 锁内不得提前 return（带着 cli 返回会造成"中断永久关闭"）。 */
@@ -620,11 +649,7 @@ struct page *alloc_pages_from_buddy(struct zone *zone, unsigned int order, gfp_t
             struct page *cand = list_entry(pos, struct page, buddy_list);
             unsigned long cpfn = page_to_pfn(cand);
             if (mm_shadow_any(cpfn, 1UL << current_order)) {
-                if (!g_mm_bug_pfn) {
-                    g_mm_bug_pfn = cpfn;
-                    g_mm_bug_order = current_order;
-                    g_mm_bug_ra = (unsigned long)__builtin_return_address(0);
-                }
+                mm_bug_note(cpfn, current_order, (unsigned long)__builtin_return_address(0));
                 continue;                       /* 含在用页：不可发出 */
             }
             pick = cand;
@@ -642,6 +667,7 @@ struct page *alloc_pages_from_buddy(struct zone *zone, unsigned int order, gfp_t
             struct page *buddy = page + (1UL << current_order);
             set_page_flag(buddy, PG_buddy);
             clear_page_flag(buddy, PG_tail);   /* 空闲块头不是复合页尾 */
+            clear_page_flag(buddy, PG_head);   /* 空闲块头不是已分配的复合页头 */
             buddy->private = current_order;
             list_add(&buddy->buddy_list, &zone->free_area[current_order]);
             zone->nr_free[current_order]++;
@@ -657,8 +683,15 @@ struct page *alloc_pages_from_buddy(struct zone *zone, unsigned int order, gfp_t
                此前所有页 private=0，order>0 块的第 2 页去释放时 order=0 恰好
                等于其 private，粒度校验形同虚设 ⇒ 伙伴把块中页单独入链，
                整块随后被重复发放（同一物理页发给两个调用方）。 */
-            if (i == 0) clear_page_flag(p, PG_tail);
-            else        set_page_flag(p, PG_tail);
+            if (i == 0) {
+                clear_page_flag(p, PG_tail);
+                /* 复合页头标记：put_page 仅对 PG_head 页信任 private 中的分配阶 */
+                if (order > 0) set_page_flag(p, PG_head);
+                else           clear_page_flag(p, PG_head);
+            } else {
+                set_page_flag(p, PG_tail);
+                clear_page_flag(p, PG_head);
+            }
         }
         /* 头页在循环后重设 order，否则 put_page 归还时 order 恒 0、大块必然泄漏。 */
         page->private = order;
@@ -672,9 +705,13 @@ struct page *alloc_pages_from_buddy(struct zone *zone, unsigned int order, gfp_t
     return page; // NULL = 分配失败
 }
 
-/* 非法状态转移计数（静默吞掉会让问题在别处以崩溃复发）。 */
+/* 非法状态转移计数（静默吞掉会让问题在别处以崩溃复发）。
+   多核同时走拒绝路径：计数用原子自增，打印阈值取各自拿到的序号。 */
 static unsigned long g_mm_reject_bad_free    = 0;   /* 释放未分配/非唯一引用页 */
 static unsigned long g_mm_reject_bad_order   = 0;   /* 【新增】释放粒度与分配粒度不符 */
+static inline unsigned long mm_reject_inc(unsigned long *ctr) {
+    return __atomic_add_fetch(ctr, 1UL, __ATOMIC_RELAXED);
+}
 
 /* 临界区原语见上方伙伴系统一节（取锁即关中断，解锁即恢复）。 */
 
@@ -689,6 +726,7 @@ static bool __free_pages_to_buddy_locked(struct page *page, unsigned int order) 
     if (test_page_flag(page, PG_buddy)) return false;
 
     set_page_flag(page, PG_buddy);   /* 标记为伙伴系统页面 */
+    clear_page_flag(page, PG_head);  /* 已归还的块头不再是已分配复合页头 */
 
     while (order < MAX_ORDER - 1) {
         unsigned long buddy_pfn_val = buddy_pfn(pfn, order);
@@ -701,11 +739,7 @@ static bool __free_pages_to_buddy_locked(struct page *page, unsigned int order) 
 
         /* 诊断：伙伴块若仍含在用页，说明空闲链与使用状态不一致 —— 拒绝合并。 */
         if (mm_shadow_any(buddy_pfn_val, 1UL << order)) {
-            if (!g_mm_bug_pfn) {
-                g_mm_bug_pfn = buddy_pfn_val;
-                g_mm_bug_order = order;
-                g_mm_bug_ra = (unsigned long)__builtin_return_address(0);
-            }
+            mm_bug_note(buddy_pfn_val, order, (unsigned long)__builtin_return_address(0));
             break;
         }
 
@@ -715,7 +749,9 @@ static bool __free_pages_to_buddy_locked(struct page *page, unsigned int order) 
            低地址 buddy 成为新块头时旧 page 仍带标志+旧阶，下次合并会重复入链
            ⇒ 同一物理页"既在空闲链又在用"（实测 pfn=79400 两次发放）。 */
         clear_page_flag(buddy, PG_buddy);
+        clear_page_flag(buddy, PG_head);
         clear_page_flag(page, PG_buddy);
+        clear_page_flag(page, PG_head);
 
         /* 取低地址作为新块头，否则 private/标志会留在非头页。 */
         if (buddy_pfn_val < pfn) {
@@ -736,27 +772,50 @@ static bool __free_pages_to_buddy_locked(struct page *page, unsigned int order) 
 
 /* 【修复】归还裁决需可被调用方看见：原 void 让 mm_free_pages_addr 无论
    成功还是被拒都 return 0。内部实现改为返回 bool（true=确实已入空闲链），
-   对外 void free_pages_to_buddy 的契约与 ABI 不变。 */
+   对外 void free_pages_to_buddy 的契约与 ABI 不变。
+   结构校验（PG_tail/对齐/引用计数）全部在 zone 锁内完成：锁外判定期间页可能
+   已被并发重新分配或释放；拒绝打印放在解锁之后（持锁 printk 会拖住其它核）。 */
 static bool free_pages_to_buddy_status(struct page *page, unsigned int order) {
     if (!page || order >= MAX_ORDER) return false;
+
+    struct zone *zone = page->zone;
+    if (!zone) return false;
+
+    unsigned long irq_flags = mm_lock_irq(zone);
 
     /* 块中页不是分配单元：直接调用本函数也必须拒绝（__free_pages
        已先判过一次，这里覆盖绕过它直接调用的路径）。 */
     if (test_page_flag(page, PG_tail)) {
-        unsigned long n = ++g_mm_reject_bad_order;
+        mm_unlock_irq(zone, irq_flags);
+        unsigned long n = mm_reject_inc(&g_mm_reject_bad_order);
         if (n <= 5)
             printk("[MM] 拒绝释放: page=%p 是复合页的块中页（只能释放块首页）\n",
                    (void *)page);
         return false;
     }
 
-    struct zone *zone = page->zone;
-    if (!zone) return false;
-
     /* 释放块必须 2^order 对齐，否则 buddy 计算错位、链表被破坏 */
-    if (page_to_pfn(page) & ((1UL << order) - 1)) return false;
+    if (page_to_pfn(page) & ((1UL << order) - 1)) {
+        mm_unlock_irq(zone, irq_flags);
+        unsigned long n = mm_reject_inc(&g_mm_reject_bad_order);
+        if (n <= 5)
+            printk("[MM] 拒绝释放: page=%p order=%u 与块对齐不符(pfn=%lx)\n",
+                   (void *)page, order, (unsigned long)page_to_pfn(page));
+        return false;
+    }
 
-    unsigned long irq_flags = mm_lock_irq(zone);
+    /* 公开入口不得绕过引用计数：只有引用已归零（__free_pages_status 原子减到 0
+       并整块清零）的页才能进入伙伴空闲链，否则会把仍在使用的页发出去。 */
+    if (atomic_load(&page->_refcount) != 0) {
+        int rc = atomic_load(&page->_refcount);
+        mm_unlock_irq(zone, irq_flags);
+        unsigned long n = mm_reject_inc(&g_mm_reject_bad_free);
+        if (n <= 5)
+            printk("[MM] 拒绝释放: page=%p 引用计数=%d 未归零（不能用 free_pages_to_buddy）\n",
+                   (void *)page, rc);
+        return false;
+    }
+
     bool ok = __free_pages_to_buddy_locked(page, order);
     if (ok) {
         /* 成功归还即清阴影位：否则经 free_pages/put_page 释放的页会留下
@@ -770,7 +829,7 @@ static bool free_pages_to_buddy_status(struct page *page, unsigned int order) {
 
     if (!ok) {
         /* 诊断打印必须在解锁之后：持锁 printk 会让其它核在自旋锁上干等。 */
-        unsigned long n = ++g_mm_reject_bad_free;
+        unsigned long n = mm_reject_inc(&g_mm_reject_bad_free);
         if (n <= 5)
             printk("[MM] 拒绝释放: page=%p 已在空闲链上(重复释放), 累计 %lu\n",
                    (void *)page, n);
@@ -784,19 +843,25 @@ void free_pages_to_buddy(struct page *page, unsigned int order) {
 
 // ==================== 页面分配接口 ====================
 struct page *alloc_pages(gfp_t gfp, unsigned int order) {
-    // 简化实现：只使用ZONE_NORMAL
     struct pglist_data *pgdat = node_data[0];
     if (!pgdat) return NULL;
     if (order >= MAX_ORDER) return NULL;
 
-    struct zone *zone = &pgdat->node_zones[ZONE_NORMAL];
-
     /* 原水位线逻辑调用空回收 + sched_yield，并在 <min/2 时直接拒绝分配；
        改为直接尝试，回收语义待接入。
-       DMA 区作为低阶兜底：否则移交到 DMA 区的空闲页永远无法分配。 */
-    struct page *page = alloc_pages_from_buddy(zone, order, gfp);
-    if (!page)
+       - GFP_DMA：调用方要求物理低端地址，只从 DMA 区取，不得静默给 NORMAL 页；
+       - 其余：先 NORMAL，失败再以 DMA 区作为低阶兜底（否则移交到 DMA 区的空闲页
+         永远无法分配）。
+       - GFP_ATOMIC/NOWAIT/NOIO/NOFS：本分配器从不睡眠、不触发回收，语义天然满足；
+       - GFP_ZERO：下方分配成功后清零。 */
+    struct page *page;
+    if (gfp & GFP_DMA) {
         page = alloc_pages_from_buddy(&pgdat->node_zones[ZONE_DMA], order, gfp);
+    } else {
+        page = alloc_pages_from_buddy(&pgdat->node_zones[ZONE_NORMAL], order, gfp);
+        if (!page)
+            page = alloc_pages_from_buddy(&pgdat->node_zones[ZONE_DMA], order, gfp);
+    }
 
     if (page && (gfp & GFP_ZERO)) {
         /* 高半区同一块内页地址连续，一次清零即可（原逐页调用 page_to_virt）。 */
@@ -809,8 +874,10 @@ struct page *alloc_pages(gfp_t gfp, unsigned int order) {
 
 /* 【修复】释放是否真的落地必须可被调用方看见（原 void 让
    mm_free_pages_addr 无条件 return 0，被拒的释放被当成功：页永久泄漏且
-   阴影位已被提前清空，现场被抹掉）。返回 true 仅当整块确实回到伙伴空闲链；
-   false = 被拒（块中页/阶不符/非块首页/重复释放/未分配）或仅减了引用。
+   阴影位已被提前清空，现场被抹掉）。
+   true = 本次释放请求已生效：整块确实回到伙伴空闲链，或引用计数仍 >1
+        仅消费了本次一份引用（页仍归其余持有者，调用方不得重试再减引用）；
+   false = 被拒（块中页/阶不符/非块首页/重复释放/未分配）。
    对外 void __free_pages 契约与 ABI 不变。 */
 static bool __free_pages_status(struct page *page, unsigned int order) {
     if (!page || order >= MAX_ORDER) return false;
@@ -819,8 +886,8 @@ static bool __free_pages_status(struct page *page, unsigned int order) {
        必须在 order 校验之前判 —— 尾页 private=0 会让 order=0 的释放
        看起来"粒度一致"而蒙混过关。 */
     if (test_page_flag(page, PG_tail)) {
-        g_mm_reject_bad_order++;
-        if (g_mm_reject_bad_order <= 5)
+        unsigned long n = mm_reject_inc(&g_mm_reject_bad_order);
+        if (n <= 5)
             printk("[MM] 拒绝释放: page=%p 是复合页的块中页（只能释放块首页）\n",
                    (void *)page);
         return false;
@@ -832,8 +899,8 @@ static bool __free_pages_status(struct page *page, unsigned int order) {
     {
         unsigned int alloc_order = (unsigned int)page->private;
         if (alloc_order != order) {
-            g_mm_reject_bad_order++;
-            if (g_mm_reject_bad_order <= 5)
+            unsigned long n = mm_reject_inc(&g_mm_reject_bad_order);
+            if (n <= 5)
                 printk("[MM] 拒绝释放: page=%p 释放 order=%u 但分配时 order=%u"
                        "（释放粒度必须与分配一致）\n",
                        (void *)page, order, alloc_order);
@@ -841,26 +908,40 @@ static bool __free_pages_status(struct page *page, unsigned int order) {
         }
     }
 
-    /* 引用计数三态：rc==1 归还伙伴；rc>1 只减引用；rc==0 属非法释放，
-       拒绝并计数（原实现静默放行，是 double-free 的入口）。 */
+    /* 引用计数用单条原子 RMW 判定最后持有者：
+       原实现先 atomic_load 再分情况 fetch_sub/atomic_store，多核同时 put 时
+       两线程都可能读到 1 并各自清零（或都读到 >1 各减一次导致漏减、页永不回收）；
+       更糟的是读到 1 清零后、尚未入伙伴链前，重复释放方可能绕过检查把同一页
+       当块头二次入链。fetch_sub 保证恰好一个线程拿到旧值 1。 */
+    if (atomic_load(&page->_refcount) <= 0) {
+        /* 快速拒绝：明显未分配/已释放，不改计数（避免把空闲页减成负数）。
+           真正判定仍以下面的原子减法为准。 */
+        unsigned long n = mm_reject_inc(&g_mm_reject_bad_free);
+        if (n <= 5)
+            printk("[MM] 拒绝释放: page=%p 引用计数=0(未分配/已释放), 累计 %lu\n",
+                   (void *)page, n);
+        return false;
+    }
     {
-        int rc = (int)atomic_load(&page->_refcount);
-        if (rc == 0) {
-            g_mm_reject_bad_free++;
-            if (g_mm_reject_bad_free <= 5)
-                printk("[MM] 拒绝释放: page=%p 引用计数=0(未分配/已释放), 累计 %lu\n",
-                       (void *)page, (unsigned long)g_mm_reject_bad_free);
+        int prev = atomic_fetch_sub(&page->_refcount, 1);
+        if (prev <= 0) {
+            /* 与另一释放者竞态输掉（已归零/下溢）：不恢复计数，页已由对方接管 */
+            (void)mm_reject_inc(&g_mm_reject_bad_free);
             return false;
         }
-        if (rc > 1) {
-            atomic_fetch_sub(&page->_refcount, 1);   /* 只减引用, 未归零前不归还伙伴 */
-            return false;                            /* 页仍在用，不算释放成功 */
+        if (prev > 1) {
+            /* 引用未归零：本次已消费一份引用（请求生效），页仍归其余持有者。
+               原实现返回 false 被 mm_free_pages_addr 当成失败 → 上层重试会再减
+               一份引用破坏计数，故此处按"已生效"返回。阴影位保持置位直到归零。 */
+            return true;
         }
     }
 
-    /* rc==1 路径必须先归零再入链：否则二次释放仍看到 rc==1，会被 list_add
-       两次 ⇒ 空闲链损坏、同一页发给两个调用方。顺序不可颠倒。 */
-    atomic_store(&page->_refcount, 0);
+    /* 整块（含尾页）引用计数清零：分配时循环给块内每页置 1，原实现释放只清
+       头页，尾页残留 1 —— 拆分后这些页成为新空闲块头时带着陈旧计数，破坏
+       "空闲页 rc=0" 不变式，也让重复释放/误释放更难被 rc 检查拦下。 */
+    for (unsigned long i = 0; i < (1UL << order); i++)
+        atomic_store(&page[i]._refcount, 0);
     return free_pages_to_buddy_status(page, order);
 }
 
@@ -882,38 +963,56 @@ void free_pages(void *addr, unsigned int order) {
 struct kmem_cache *kmem_cache_create(const char *name, size_t size,
                                       size_t align, unsigned int flags,
                                       void (*ctor)(void *)) {
+    if (size == 0) return NULL;
     struct kmem_cache *cache = kmalloc(sizeof(struct kmem_cache), GFP_KERNEL);
     if (!cache) return NULL;
-    
-    cache->name = name;
+    memset(cache, 0, sizeof(*cache));
+
+    /* 名称复制一份自有副本：原实现直接存调用方指针，短命字符串/栈缓冲
+       释放后变成悬垂指针，失败日志与诊断打印会读到野内存。 */
+    if (name) {
+        size_t n = strlen(name) + 1;
+        char *nm = kmalloc(n, GFP_KERNEL);
+        if (!nm) { kfree(cache); return NULL; }
+        memcpy(nm, name, n);
+        cache->name = nm;
+    }
     cache->size = size;
     cache->align = align ? align : 8;
     cache->flags = flags;
     cache->ctor = ctor;
     cache->dtor = NULL;
-    
+
     atomic_init(&cache->active_objs, 0);
     atomic_init(&cache->total_objs, 0);
-    
+
     return cache;
 }
 
 void kmem_cache_destroy(struct kmem_cache *cache) {
     if (!cache) return;
-    /* 无 slab 可释放，只释放结构本身（真 slab 在 运行库桩.c）。 */
+    /* 防真正使用中销毁：仍有活跃对象时销毁缓存会留下无法追踪的分配 */
+    int active = atomic_load(&cache->active_objs);
+    if (active > 0) {
+        printk("[MM] 拒绝销毁 kmem_cache(%s): 仍有 %d 个活跃对象\n",
+               cache->name ? cache->name : "?", active);
+        return;
+    }
+    /* 无 slab 可释放，只释放名称副本与结构本身（真 slab 在 运行库桩.c）。 */
+    if (cache->name) kfree((void *)cache->name);
     kfree(cache);
 }
 
 void *kmem_cache_alloc(struct kmem_cache *cache, gfp_t flags) {
     if (!cache) return NULL;
-    
+
     /* 非 slab 切分，直接 kmalloc；free 同走 kfree，配对无风险。 */
     void *obj = kmalloc(cache->size, flags);
     if (!obj) return NULL;
     if (cache->ctor) {
         cache->ctor(obj);
     }
-    
+
     atomic_fetch_add(&cache->active_objs, 1);
     atomic_fetch_add(&cache->total_objs, 1);   /* 累计分配次数 */
     return obj;
@@ -921,13 +1020,21 @@ void *kmem_cache_alloc(struct kmem_cache *cache, gfp_t flags) {
 
 void kmem_cache_free(struct kmem_cache *cache, void *obj) {
     if (!cache || !obj) return;
-    
+
+    /* 归属/重复释放防线：本实现无 slab 元数据可反查对象归属，用 active_objs
+       计数兜底 —— 计数已为 0 说明该对象不属于本缓存或已被释放，直接拒绝，
+       原实现会把计数减成负数并 kfree 任意指针。 */
+    int prev = atomic_fetch_sub(&cache->active_objs, 1);
+    if (prev <= 0) {
+        atomic_fetch_add(&cache->active_objs, 1);
+        printk("[MM] 拒绝 kmem_cache_free(%s): 活跃对象计数为 0（重复释放/归属不符）\n",
+               cache->name ? cache->name : "?");
+        return;
+    }
     if (cache->dtor) {
         cache->dtor(obj);
     }
-    
     kfree(obj);
-    atomic_fetch_sub(&cache->active_objs, 1);
 }
 
 // ==================== 内存映射 (mmap) ====================
@@ -1000,6 +1107,25 @@ extern void mm_bitmap_mark_used(unsigned long idx);
 extern void mm_set_buddy_bridge(void *(*fn)(size_t bytes));
 void *page_address(struct page *page);
 
+/* 分配跟踪统一入口：事件日志 + 阴影位登记（mm_buddy_alloc_bytes 与
+   mm_alloc_pages_order 共用，保证两条路径口径一致）。 */
+static void mm_track_alloc(struct page *p, unsigned int order, unsigned long ra) {
+    if (!p) return;
+    unsigned long pfn = page_to_pfn(p);
+    mm_ev_add(0, pfn, order, ra);
+    for (unsigned long i = 0; i < (1UL << order); i++) {
+        if (mm_shadow_test(pfn + i)) {
+            static unsigned long n = 0;
+            unsigned long k = __atomic_add_fetch(&n, 1UL, __ATOMIC_RELAXED);
+            if (k <= 10)
+                printk("[MM-OVERLAP] 重复分配 order=%u pfn=%lx (第%lu次)\n",
+                       order, (unsigned long)(pfn + i), k);
+            break;
+        }
+        mm_shadow_set(pfn + i);
+    }
+}
+
 static void *mm_buddy_alloc_bytes(size_t bytes) {
     if (!node_data[0]) return NULL;                    /* 伙伴未就绪 → 如实失败 */
     unsigned long pages = (bytes + PAGE_SIZE - 1) / PAGE_SIZE;
@@ -1010,13 +1136,8 @@ static void *mm_buddy_alloc_bytes(size_t bytes) {
     struct zone *z = &node_data[0]->node_zones[ZONE_NORMAL];
     struct page *pg = alloc_pages_from_buddy(z, order, GFP_KERNEL);
     if (!pg) pg = alloc_pages_from_buddy(&node_data[0]->node_zones[ZONE_DMA], order, GFP_KERNEL);
-    if (pg) {
-        /* 桥接分配也登记阴影位，与 mm_alloc_pages_order 同一口径。 */
-        unsigned long pfn = page_to_pfn(pg);
-        mm_ev_add(0, pfn, order, (unsigned long)__builtin_return_address(0));
-        for (unsigned long i = 0; i < (1UL << order); i++)
-            mm_shadow_set(pfn + i);
-    }
+    if (pg)
+        mm_track_alloc(pg, order, (unsigned long)__builtin_return_address(0));
     return pg ? page_address(pg) : NULL;
 }
 
@@ -1042,7 +1163,12 @@ int mm_init(unsigned long total_pages) {
         return -1;
     }
     if (total_pages < MIN_PAGE_COUNT) {
-        total_pages = MIN_PAGE_COUNT;
+        /* 不足下限一律判失败，不得抬升成 MIN_PAGE_COUNT：抬升会让 mem_map 描述
+           物理上不存在的页，伙伴系统随后可把不存在的 pfn 发出去。 */
+        printk("[MM] 致命: 物理内存探测结果仅 %lu 页(<%d), 拒绝初始化\n",
+               (unsigned long)total_pages, MIN_PAGE_COUNT);
+        mm_state = 0;
+        return -1;
     }
     g_total_pages = total_pages;
 
@@ -1056,6 +1182,9 @@ int mm_init(unsigned long total_pages) {
         mm_state = 0;                    /* 【修复】失败回退：允许重试 */
         return -1;
     }
+    /* 位图分配的物理基址（迁移到 physmap 别名只换虚拟指针，物理位置不变）：
+       pgdat 失败回滚时按它逐页归还。 */
+    uintptr_t map_phys = (uintptr_t)mem_map;
     /* 【启动日志查出】把 mem_map 从低半区搬到 physmap 别名。
        ------------------------------------------------------------------
        问题：page_alloc_contig 的位图路径返回的是【物理地址当指针】
@@ -1087,7 +1216,16 @@ int mm_init(unsigned long total_pages) {
     // 初始化NUMA节点
     struct pglist_data *pgdat = kcalloc(1, sizeof(struct pglist_data), GFP_KERNEL);
     if (!pgdat) {
-        /* mem_map 已占用位图页，无法逐页归还（伙伴未建立）；保留占用 */
+        /* 伙伴未建立，只能走位图释放：把 mem_map 占用的连续页逐页归还，
+           避免每次重试都泄漏一整块 mem_map（重试时允许再次分配）。 */
+        extern void page_free(void *page);
+        size_t npages = (map_bytes + PAGE_SIZE - 1) / PAGE_SIZE;
+        printk("[MM] 致命: pgdat 分配失败, 归还 mem_map 占用 %lu 页\n",
+               (unsigned long)npages);
+        for (size_t i = 0; i < npages; i++)
+            page_free((void *)(map_phys + i * PAGE_SIZE));
+        mem_map = NULL;
+        g_total_pages = 0;
         mm_state = 0;                    /* 【修复】失败回退：允许重试 */
         return -1;
     }
@@ -1115,8 +1253,9 @@ int mm_init(unsigned long total_pages) {
     pgdat->node_zones[ZONE_HIGHMEM].zone_pgdat = pgdat;
 
     /* mem_map 已整体清零（flags/mapping/index/private 无需再逐个写）；
-       virtual 按基址递推，避免每页一次 mm_phys_base()（百万次调用）。 */
-    uintptr_t vbase = page_phys_to_virt((uintptr_t)mm_phys_base());
+       virtual 每页按唯一换算点计算：物理 ≥2GB 的页必须走 physmap 窗口，
+       原实现用 vbase + i*4K 线性外推，跨过 2GB 边界后会与高半区偏移相加回绕成 0
+       （page->virtual 当前无人读取，但留着错值迟早被当成可用地址）。 */
     for (unsigned long i = 0; i < total_pages; i++) {
         struct page *page = &mem_map[i];
         page->pfn = i;
@@ -1128,7 +1267,8 @@ int mm_init(unsigned long total_pages) {
         INIT_LIST_HEAD(&page->lru);
         INIT_LIST_HEAD(&page->buddy_list);
         /* + 高半区线性映射（换算走单一实现 page_phys_to_virt） */
-        page->virtual = (void *)(vbase + (i << PAGE_SHIFT));
+        page->virtual = (void *)page_phys_to_virt((uintptr_t)mm_phys_base() +
+                                                  (i << PAGE_SHIFT));
     }
 
     /* 位图空闲页逐页交给伙伴（自动合并成大块），移交后同步在位图置占用：
@@ -1175,23 +1315,11 @@ void *page_address(struct page *page) {
 void *mm_alloc_pages_order(unsigned int order) {
     struct page *p = alloc_pages(GFP_KERNEL, order);
 
-    /* 【诊断·临时】分配打标 + 事件日志（见文件上方 mm_shadow_*）。
+    /* 分配跟踪：事件日志 + 阴影位（与桥接分配共用 mm_track_alloc，同一口径）。
        alloc_pages_from_buddy 已拒绝发放含在用页的块；这里若仍看到重复，
        说明位图/事件日志口径需要复核。 */
-    if (p) {
-        unsigned long pfn = page_to_pfn(p);
-        mm_ev_add(0, pfn, order, (unsigned long)__builtin_return_address(0));
-        for (unsigned long i = 0; i < (1UL << order); i++) {
-            if (mm_shadow_test(pfn + i)) {
-                static unsigned long n = 0;
-                if (++n <= 10)
-                    printk("[MM-OVERLAP] 重复分配 order=%u pfn=%lx (第%lu次)\n",
-                           order, (unsigned long)(pfn + i), n);
-                break;
-            }
-            mm_shadow_set(pfn + i);
-        }
-    }
+    if (p)
+        mm_track_alloc(p, order, (unsigned long)__builtin_return_address(0));
     mm_bug_report("分配");   /* 若本次分配在扫描空闲链时发现损坏块，打印一次取证 */
 
     /* 诊断 ：order≥10 失败时打印各阶空闲块，判断高阶合并是否失效。 */
@@ -1202,11 +1330,13 @@ void *mm_alloc_pages_order(unsigned int order) {
             struct zone *z = node_data[0] ? &node_data[0]->node_zones[ZONE_NORMAL] : NULL;
             if (z) {
                 printk("[MM-DBG] 大块分配失败 order=%u ready=%d "
-                       "nr_free[10]=%lu [11]=%lu [12]=%lu\n",
+                       "nr_free[10]=%lu [11]=%lu [12]=%lu [13]=%lu [14]=%lu\n",
                        order, (int)g_buddy_ready,
                        (unsigned long)z->nr_free[10],
                        (unsigned long)z->nr_free[11],
-                       (unsigned long)z->nr_free[12]);
+                       (unsigned long)z->nr_free[12],
+                       (unsigned long)z->nr_free[13],
+                       (unsigned long)z->nr_free[14]);
             } else {
                 printk("[MM-DBG] 大块分配失败 order=%u node_data=NULL\n", order);
             }
@@ -1233,9 +1363,12 @@ int mm_free_pages_addr(void *addr, unsigned int order) {
     /* 诊断：事件先记；阴影位只在真正归还成功后清 —— 原实现先清后释放，
        释放被拒时现场已被抹掉，泄漏无人报警。 */
     mm_ev_add(1, pfn, order, (unsigned long)__builtin_return_address(0));
-    if (!__free_pages_status(pg, order)) return -1;   /* 被拒：如实报错，不改阴影位 */
-    for (unsigned long i = 0; i < (1UL << order); i++)
-        mm_shadow_clear(pfn + i);
+    /* 被拒返回 -1；引用计数 >1 时仅消费本次一份引用也返回 0（已生效），
+       调用方看到 0 不得重试释放。 */
+    if (!__free_pages_status(pg, order)) return -1;
+    /* 阴影位只在整块真正归还伙伴时由 free_pages_to_buddy_status 在 zone 锁内
+       清零；引用未归零（仅消费一份引用）时页仍在使用，阴影位保持置位。
+       不可在锁外重复清 —— 页可能已被另一核重新分配并置位。 */
     mm_bug_report("释放合并");   /* 若合并目标含在用页(已拒绝合并), 打印取证 */
     return 0;
 }
@@ -1253,12 +1386,16 @@ unsigned long nr_free_pages(void) {
     unsigned long free = 0;
     struct pglist_data *pgdat = node_data[0];
     if (!pgdat) return 0;
-    
+
+    /* 逐 zone 在锁内取快照：nr_free[] 在分配/释放中增减，锁外直读会读到
+       更新中的中间态（多核并发时尤其明显）。锁只覆盖单次求和，开销极小。 */
     for (int z = 0; z < pgdat->nr_zones; z++) {
         struct zone *zone = &pgdat->node_zones[z];
+        unsigned long fl = mm_lock_irq(zone);
         for (int o = 0; o < MAX_ORDER; o++) {
             free += zone->nr_free[o] * (1UL << o);
         }
+        mm_unlock_irq(zone, fl);
     }
     return free;
 }
@@ -1269,26 +1406,43 @@ unsigned long nr_total_pages(void) {
 }
 
 // ==================== 地址空间操作 ====================
+/* 页缓存成员挂接/摘除共用一把锁：mapping/index/nrpages 是三元组，必须一起变更。
+   本内核尚未实现页缓存基数树，这里至少保证计数与指针的一致性。 */
+static aura_spinlock_t g_pagecache_lock;
+
 int add_to_page_cache(struct page *page, struct address_space *mapping,
                       unsigned long offset, gfp_t gfp) {
+    (void)gfp;
     if (!page || !mapping) return -1;
-    
+
+    unsigned long fl = aura_spin_lock_irqsave(&g_pagecache_lock);
+    if (page->mapping) {
+        /* 已挂在某地址空间上：拒绝重复挂入，否则同一页会被两个 mapping
+           计两次 nrpages、remove 只能减回一个。 */
+        aura_spin_unlock_irqrestore(&g_pagecache_lock, fl);
+        return -1;
+    }
     page->mapping = mapping;
     page->index = offset;
     atomic_fetch_add(&mapping->nrpages, 1);
-    
+    aura_spin_unlock_irqrestore(&g_pagecache_lock, fl);
+
     return 0;
 }
 
 void remove_from_page_cache(struct page *page) {
     if (!page) return;
-    /* 先取 mapping 快照：两次独立读之间该字段可能被改，会误减别的 address_space。 */
+
+    unsigned long fl = aura_spin_lock_irqsave(&g_pagecache_lock);
+    /* 锁内读取并清空：原实现在锁外取快照，两次独立读之间可能被改，
+       会误减别的 address_space 或重复减计数。 */
     struct address_space *mapping = page->mapping;
-    if (!mapping) return;
-    
-    atomic_fetch_sub(&mapping->nrpages, 1);
-    page->mapping = NULL;
-    page->index = 0;
+    if (mapping) {
+        atomic_fetch_sub(&mapping->nrpages, 1);
+        page->mapping = NULL;
+        page->index = 0;
+    }
+    aura_spin_unlock_irqrestore(&g_pagecache_lock, fl);
 }
 
 // ==================== 页面回收 (简化) ====================

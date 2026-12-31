@@ -65,6 +65,7 @@ LDFLAGS = -nostdlib -static -T link_user.ld -z max-page-size=0x1000 \
 # 元数据文本(key=value): name=拼音token display=中文显示名 icon=内置图标type
 #                        color=ARGB颜色 version=版本 [deps=依赖,逗号分隔]
 PACK_AURA = ../脚本工具/用户脚本/pack_aura.sh
+PACK_INSTALLER = ../脚本工具/用户脚本/pack_installer.sh
 
 # 所有编译中间文件、ELF 与 .aua 包统一放入仓库根的 编译产物/。
 OUT_DIR = ../编译产物
@@ -374,6 +375,12 @@ $(PKGMGR_AUA): $(PKGMGR_ELF) $(PACK_AURA)
 	@echo "== 封包 .aua: $@ =="
 	$(PACK_AURA) $< $@ "$(meta_包管理器)"
 all: $(PKGMGR_AUA)
+
+# --- 用户态通用中间层（服务/中间层）---
+# 运行在用户态的通用「用户态 ↔ 内核」支撑层：所有 .aua 都可链接其对象。
+# 源码：服务/中间层/中间层.c（syscall 边界 + 通用原语）、中间层窗口.c（共享窗口桥）。
+# 不修改内核；接口见 服务/中间层/中间层.h。
+MID_OBJS = $(addprefix $(BUILD_DIR)/,服务/中间层/中间层.o 服务/中间层/中间层窗口.o)
 
 # --- [瘦身] 用户态服务程序: 窗口管理服务 (迁出内核的模块) ---
 $(BUILD_DIR)/窗口管理服务.elf: $(SVC_WM_OBJS) $(LIBC_OBJS)

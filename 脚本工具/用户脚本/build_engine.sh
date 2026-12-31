@@ -34,8 +34,19 @@ CARGO_TARGET_DIR="$RUST_OUT" \
     --target "$TARGET" --release -p aura-graphics-engine-2-service
 
 cd "$ROOT"
+# 共享服务导出符号以 aura_ 开头，由内核 服务共享.c 扫描 .symtab 收集；
+# 它们在本 ELF 内没有引用者，--gc-sections 会当死代码删掉，必须用 -u 逐个保活。
+KEEP_SYMS="-u aura_gfx_version -u aura_gfx_fill_rect -u aura_gfx_liquid_glass \
+-u aura_gfx_fill_round_rect -u aura_gfx_stroke_round_rect -u aura_gfx_frosted_glass \
+-u aura_gfx_text -u aura_gfx_bitmap -u aura_gfx_color_glyph -u aura_gfx_raster_scratch_bytes \
+-u aura_gfx_shadow -u aura_gfx_acrylic -u aura_gfx_gradient_round_rect \
+-u aura_gfx_gradient_stroke_round_rect -u aura_gfx_filter -u aura_gfx_blend_rect \
+-u aura_gfx_noise -u aura_gfx_fill_shape -u aura_gfx_stroke_shape -u aura_gfx_pattern \
+-u aura_gfx_bitmap_transform -u aura_gfx_layer_blit \
+-u aura_win_share_region -u aura_win_pixel_pool"
 ld -nostdlib -static -T link_user.ld -z max-page-size=0x1000 -e aura_gfx_version \
-    --unresolved-symbols=ignore-all -q --emit-relocs --defsym=BASE=0x1800000 \
+    --unresolved-symbols=ignore-all -q --emit-relocs --gc-sections $KEEP_SYMS \
+    --defsym=BASE=0x1800000 \
     -o "$OUT_ELF" "$STATIC_LIB"
 
 # 共享服务由 elf_relocate_shared 重定位（无蹦床），要求自包含：

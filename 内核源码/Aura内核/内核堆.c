@@ -21,7 +21,7 @@
 #include <stdatomic.h>
 
 #ifndef MAX_ALLOC_ORDER
-#define MAX_ALLOC_ORDER 13  /* 与 内存探测.c / 内存管理模块.c 一致，支持 16MB 连续分配 */
+#define MAX_ALLOC_ORDER 14  /* 与 内存探测.c 一致；order 14 = 64MB，容得下 39MB 的 rootfs.pack 转存 */
 #endif
 /* ==================== + 可释放 slab 分配器 ====================
    原实现：1MB 静态 bump（free 是 no-op）→ 内核 kmalloc/malloc 永久泄漏，

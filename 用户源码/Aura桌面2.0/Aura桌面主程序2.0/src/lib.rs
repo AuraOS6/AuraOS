@@ -24,12 +24,20 @@ pub mod 宿主;
 pub mod 状态;
 #[path = "布局.rs"]
 pub mod 布局;
+#[path = "锁屏界面.rs"]
+pub mod 锁屏界面;
 #[path = "桌面.rs"]
 pub mod 桌面;
 #[path = "颜色库.rs"]
 pub mod 颜色库;
 #[path = "控制中心图标点阵.rs"]
 mod 控制中心图标点阵;
+#[path = "指针预览.rs"]
+mod 指针预览;
+
+/// 简约概念光标皮肤（由 `鼠标指针/工具/转换光标.py` 转出，二进制帧在 `鼠标指针/光标皮肤/`）。
+#[path = "../../鼠标指针/光标皮肤数据.rs"]
+pub mod 鼠标指针数据;
 
 #[path = "壁纸数据.rs"]
 mod 壁纸数据;

@@ -57,6 +57,8 @@
 pub mod 图形结构;
 #[path = "图形样式.rs"]
 pub mod 图形样式;
+#[path = "图形材质.rs"]
+pub mod 图形材质;
 #[path = "图形行为.rs"]
 pub mod 图形行为;
 #[path = "图形渲染.rs"]

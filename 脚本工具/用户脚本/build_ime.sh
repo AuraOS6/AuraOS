@@ -39,7 +39,7 @@ CARGO_TARGET_DIR="$RUST_OUT" \
 
 cd "$ROOT"
 ld -nostdlib -static -T link_user.ld -z max-page-size=0x1000 -e _start \
-    --unresolved-symbols=ignore-all -q --emit-relocs --defsym=BASE=$BASE \
+    --unresolved-symbols=ignore-all -q --emit-relocs --gc-sections --defsym=BASE=$BASE \
     -o "$OUT_ELF" "$BUILD_OUT/crt0.o" "$LIBDIR/libaura_ime_entry.a"
 if readelf -rW "$OUT_ELF" | grep -qE 'R_X86_64_(GOTPCREL|GOTPCRELX|32S?)'; then
     echo "[ime] 错误: $OUT_ELF 里还有加载器不支持的重定位类型" >&2

@@ -514,6 +514,8 @@ struct vfsmount {
 static struct super_block *root_sb = NULL;
 static struct dentry *root_dentry = NULL;
 static struct inode *root_inode = NULL;
+/* 前向声明：删除/改名需要判断目标是否为 devfs 根（其指针全局长期持有）。 */
+static struct dentry *devfs_root;
 
 // Inode哈希表
 #define INODE_HASH_SIZE     1024
@@ -688,6 +690,26 @@ void vfs_meta_abort(void) {
     }
 }
 
+/* ============================================================================
+ * 【VFS 数据面锁】保护 inode 上"文件内容"这一组字段：
+ *   i_data / i_data_cap / i_size / i_data_own / i_borrow / i_link / i_link_cap
+ * 原实现 read / write / 覆盖注册 / 软链改写 各自裸读写：一个任务在 aura_write
+ * 扩容时 kfree(i_data)，另一任务并发 aura_read 正沿同一指针 memcpy → 读已释放
+ * 内存；或 i_size 被撕裂后越界读。Linux 用 inode->i_rwsem 串行化，这里按同样
+ * 思路立一把数据面锁（不与 vfs_meta 混用，元数据锁只罩链表/哈希）。
+ * 锁序：允许 本锁 -> vfs_meta（写路径里 vfs_data_release 会取元数据锁）；
+ *       持 vfs_meta 的代码不得再取本锁。本锁不可重入（不像 vfs_meta 有深度计数），
+ *       因此不得在持锁期间递归调用 lookup_path 等可能再次进入数据路径的函数。
+ * ==========================================================================*/
+static aura_spinlock_t g_vfs_data_lock;
+
+static inline unsigned long vfs_data_lock(void) {
+    return aura_spin_lock_irqsave(&g_vfs_data_lock);
+}
+static inline void vfs_data_unlock(unsigned long flags) {
+    aura_spin_unlock_irqrestore(&g_vfs_data_lock, flags);
+}
+
 struct inode *iget(struct super_block *sb, ino_t ino) {
     unsigned int hash = hash_ino(ino);
     struct inode *inode;
@@ -742,12 +764,21 @@ struct inode *iget(struct super_block *sb, ino_t ino) {
 void iput(struct inode *inode) {
     if (!inode) return;
 
-    if (atomic_fetch_sub(&inode->i_count, 1) == 1) {
-        vfs_meta_enter();
+    /* 递减与摘链必须同锁完成：原实现 atomic_fetch_sub 在锁外，计数刚降到 0
+       而尚未 list_del 的窗口里，iget 可沿哈希链找到它并加引用"复活"，随后这里
+       照常摘链并 destroy_inode → iget 返回悬垂 inode；并发重复 iput 也可能
+       两次都看到旧值为 1。现在降到 0 的 inode 在释放元数据锁前已从哈希表摘除
+       （iget 不可能再命中），计数已为 0 时再多减一律忽略。 */
+    int dead = 0;
+    vfs_meta_enter();
+    if (atomic_load(&inode->i_count) > 0 &&
+        atomic_fetch_sub(&inode->i_count, 1) == 1) {
         list_del(&inode->i_hash);
-        vfs_meta_leave();
-        destroy_inode(inode);
+        INIT_LIST_HEAD(&inode->i_hash);
+        dead = 1;
     }
+    vfs_meta_leave();
+    if (dead) destroy_inode(inode);
 }
 
 // ==================== Dentry管理 ====================
@@ -1173,9 +1204,22 @@ static struct dentry *lookup_path_ex_b(struct dentry *base, const char *path,
         if (follow_last || !is_last) {
             for (int hop = 0; dentry && hop < 8 && budget > 0; hop++, budget--) {
                 if (!dentry->d_inode || !S_ISLNK(dentry->d_inode->i_mode)) break;
-                const char *tgt = dentry->d_inode->i_link;
-                if (!tgt || !tgt[0]) break;
-                struct dentry *nd = lookup_path_ex_b(root_dentry, tgt, 1, budget - 1);  /* +1 */
+                /* 目标串在数据锁内拷出：sys_symlink 改写会 kfree 旧的 i_link；
+                   且本锁不可重入，不能在持锁状态下递归 lookup。 */
+                char *tgt_copy = NULL;
+                {
+                    unsigned long fl = vfs_data_lock();
+                    const char *lt = dentry->d_inode->i_link;
+                    if (lt && lt[0]) {
+                        size_t tl = strlen(lt);
+                        tgt_copy = (char *)kmalloc(tl + 1, GFP_KERNEL);
+                        if (tgt_copy) memcpy(tgt_copy, lt, tl + 1);
+                    }
+                    vfs_data_unlock(fl);
+                }
+                if (!tgt_copy) break;
+                struct dentry *nd = lookup_path_ex_b(root_dentry, tgt_copy, 1, budget - 1);  /* +1 */
+                kfree(tgt_copy);
                 if (owned) { dput(dentry); owned = 0; }
                 if (!nd) { dentry = NULL; break; }
                 dentry = nd;
@@ -1532,10 +1576,16 @@ static void vfs_proj_cb(const char *name, bool is_dir, uint32_t size, void *arg)
             if (buf) kfree(buf);
             return;
         }
-        d->d_inode->i_data = buf;
-        d->d_inode->i_data_cap = size;
-        d->d_inode->i_data_own = VFS_DATA_OWNED;   /* 投影缓冲由本 inode 自持 */
-        d->d_inode->i_size = size;
+        {
+            /* 发布内容字段走数据锁：dentry 已在树上，并发 open/read 可能已看到它；
+               四个字段一次发布，读者不会看到"数据指针已换、容量还是旧的"的半态。 */
+            unsigned long fl = vfs_data_lock();
+            d->d_inode->i_data = buf;
+            d->d_inode->i_data_cap = size;
+            d->d_inode->i_data_own = VFS_DATA_OWNED;   /* 投影缓冲由本 inode 自持 */
+            d->d_inode->i_size = size;
+            vfs_data_unlock(fl);
+        }
         c->rec->created[c->rec->created_n++] = d;
         c->total += size;
     }
@@ -1769,8 +1819,8 @@ int sys_rmdir(const char *path) {
     if (!d) return -1;
     if (!d->d_inode || !S_ISDIR(d->d_inode->i_mode)) { dput(d); return -1; }
     if (d->d_inode->i_protected && !vfs_task_trusted()) { dput(d); return -13; }
-    if (d == root_dentry || d->d_parent == NULL || d->d_parent == d) {
-        dput(d); return -1;   /* 保护根目录 */
+    if (d == root_dentry || d == devfs_root || d->d_parent == NULL || d->d_parent == d) {
+        dput(d); return -1;   /* 保护根目录与 devfs 根（全局 devfs_root 指针长期持有） */
     }
     /* free_dentry_tree 已消耗 lookup_path 的 +1，这里不能再 dput ——
        否则会减到已释放内存（dput 计数下溢）。 */
@@ -1789,7 +1839,7 @@ int sys_unlink(const char *path) {
     if (!d) return -1;
     if (!d->d_inode || S_ISDIR(d->d_inode->i_mode)) { dput(d); return -1; }
     if (d->d_inode->i_protected && !vfs_task_trusted()) { dput(d); return -13; }
-    if (d == root_dentry || d->d_parent == NULL || d->d_parent == d) {
+    if (d == root_dentry || d == devfs_root || d->d_parent == NULL || d->d_parent == d) {
         dput(d); return -1;
     }
     /* 无子节点，free_dentry_tree 即"摘除+释放"，已消耗 lookup_path 的 +1。 */
@@ -1813,7 +1863,7 @@ int sys_rename(const char *oldpath, const char *newpath) {
     /* 重命名/移动作用于目录项本身，末段是符号链接时不跟随 */
     struct dentry *old = lookup_path_ex(root_dentry, oldpath, 0);
     if (!old || !old->d_inode) { if (old) dput(old); return -2; }     /* ENOENT */
-    if (old == root_dentry) { dput(old); return -16; }                /* EBUSY：不搬根 */
+    if (old == root_dentry || old == devfs_root) { dput(old); return -16; } /* EBUSY：不搬根/devfs 根 */
     if (old->d_inode->i_protected && !vfs_task_trusted()) { dput(old); return -13; }
 
     char *copy = strdup(newpath);
@@ -1858,6 +1908,10 @@ int sys_rename(const char *oldpath, const char *newpath) {
             dput(nparent);
             kfree(copy); dput(old);
             return 0;
+        }
+        if (exist == devfs_root) {          /* 不能被覆盖删除：全局 devfs_root 会悬垂 */
+            dput(exist); dput(nparent); kfree(copy); dput(old);
+            return -16;
         }
         if (exist->d_inode && exist->d_inode->i_protected && !vfs_task_trusted()) {
             dput(exist); dput(nparent); kfree(copy); dput(old); return -13;
@@ -1925,9 +1979,12 @@ int sys_rename(const char *oldpath, const char *newpath) {
         list_add(&old->d_hash, &dentry_hashtable[hash_dentry(npino, nn)]);
         vfs_meta_leave();
         old->d_inode->i_ctime = current_time();
-        old->d_inode->i_protected =
-            (vfs_path_is_system(newpath) ||
-             (nparent->d_inode && nparent->d_inode->i_protected)) ? 1 : 0;
+        /* 保护位对 inode 是粘性的（与 Linux 安全属性一致，不随 rename 变化）：
+           原先按新路径重算会把系统文件移出系统目录后清掉保护位，等于绕过权限；
+           这里只在"迁入受保护位置"时置位，绝不清除。 */
+        if (vfs_path_is_system(newpath) ||
+            (nparent->d_inode && nparent->d_inode->i_protected))
+            old->d_inode->i_protected = 1;
         dput(old);                          /* 归还 lookup 的 +1；树上那份保留，子树不动 */
         dput(nparent);
         kfree(copy);
@@ -1973,14 +2030,18 @@ int sys_readlink(const char *path, char *buf, int cap) {
     dput(parent);                                     /* 归还 lookup 的引用 */
     if (!d) { kfree(copy); return -1; }
     int rc = -1;
-    if (d->d_inode && S_ISLNK(d->d_inode->i_mode)) {
-        const char *tgt = d->d_inode->i_link;
-        if (tgt) {
-            int i = 0;
-            while (tgt[i] && i < cap - 1) { buf[i] = tgt[i]; i++; }
-            buf[i] = '\0';
-            rc = 0;
+    {
+        unsigned long fl = vfs_data_lock();
+        if (d->d_inode && S_ISLNK(d->d_inode->i_mode)) {
+            const char *tgt = d->d_inode->i_link;
+            if (tgt) {
+                int i = 0;
+                while (tgt[i] && i < cap - 1) { buf[i] = tgt[i]; i++; }
+                buf[i] = '\0';
+                rc = 0;
+            }
         }
+        vfs_data_unlock(fl);
     }
     dput(d);
     kfree(copy);
@@ -2006,28 +2067,36 @@ int sys_symlink(const char *target, const char *linkpath) {
        （sys_rmdir 因 !S_ISDIR 拒绝），成为永久泄漏。非普通文件/非链接一律拒绝。 */
     if (!S_ISREG(in->i_mode) && !S_ISLNK(in->i_mode)) { dput(d); return -1; }
     size_t tlen = strlen(target);
+    /* 分配在锁外，替换/改写/归还旧数据在数据锁内（与并发 read/readlink 互斥）。 */
+    char *nb = NULL;
     if (!in->i_link || in->i_link_cap < tlen + 1) {
-        char *nb = kmalloc(tlen + 1, 0);
+        nb = (char *)kmalloc(tlen + 1, GFP_KERNEL);
         if (!nb) { dput(d); return -1; }
-        kfree(in->i_link);
-        in->i_link = nb;
-        in->i_link_cap = (uint32_t)(tlen + 1);
     }
-    for (size_t i = 0; i < tlen; i++) in->i_link[i] = target[i];
-    in->i_link[tlen] = '\0';
-    in->i_size = (loff_t)tlen;
-    in->i_mode = (umode_t)(S_IFLNK | 0777);
-    /* 普通文件被就地改造成链接后，i_data 仍被本 inode 持有但已再无可达
-       路径（读内容走 i_link），不归还会在每次 symlink 覆盖时泄漏一块。放在
-       i_link 分配成功之后归还，避免分配失败时把原内容白丢。 */
-    if (in->i_data) {
-        if (in->i_data_own == VFS_DATA_OWNED) kfree(in->i_data);
-        else if (in->i_data_own == VFS_DATA_SHARED && in->i_borrow)
-            vfs_data_release(in->i_borrow);
-        in->i_data = NULL;
-        in->i_data_cap = 0;
-        in->i_data_own = VFS_DATA_OWNED;
-        in->i_borrow = NULL;
+    {
+        unsigned long fl = vfs_data_lock();
+        if (nb) {
+            kfree(in->i_link);
+            in->i_link = nb;
+            in->i_link_cap = (uint32_t)(tlen + 1);
+        }
+        for (size_t i = 0; i < tlen; i++) in->i_link[i] = target[i];
+        in->i_link[tlen] = '\0';
+        in->i_size = (loff_t)tlen;
+        in->i_mode = (umode_t)(S_IFLNK | 0777);
+        /* 普通文件被就地改造成链接后，i_data 仍被本 inode 持有但已再无可达
+           路径（读内容走 i_link），不归还会在每次 symlink 覆盖时泄漏一块。放在
+           i_link 分配成功之后归还，避免分配失败时把原内容白丢。 */
+        if (in->i_data) {
+            if (in->i_data_own == VFS_DATA_OWNED) kfree(in->i_data);
+            else if (in->i_data_own == VFS_DATA_SHARED && in->i_borrow)
+                vfs_data_release(in->i_borrow);
+            in->i_data = NULL;
+            in->i_data_cap = 0;
+            in->i_data_own = VFS_DATA_OWNED;
+            in->i_borrow = NULL;
+        }
+        vfs_data_unlock(fl);
     }
     dput(d);
     return 0;
@@ -2057,12 +2126,15 @@ static int aura_release(struct inode *inode, struct file *file) {
 static ssize_t aura_read(struct file *file, char *buf, size_t count, loff_t *pos) {
     if (!file || !file->f_inode || !buf) return -1;
     struct inode *inode = file->f_inode;
-    if (!inode->i_data) return 0;                    /* 空文件 */
+    /* 整个读（取指针/长度 + 搬运）在数据锁内完成：与 aura_write 扩容
+       kfree(i_data) 及覆盖注册/软链改写互斥，避免沿已释放缓冲拷贝。 */
+    unsigned long fl = vfs_data_lock();
+    if (!inode->i_data) { vfs_data_unlock(fl); return 0; }   /* 空文件 */
     loff_t size = inode->i_size;
     /* 防御: i_size 是逻辑长度, 实际可读字节数不能超过已分配容量 */
     if (size > (loff_t)inode->i_data_cap) size = (loff_t)inode->i_data_cap;
     loff_t off = *pos;
-    if (off < 0 || off >= size) return 0;
+    if (off < 0 || off >= size) { vfs_data_unlock(fl); return 0; }
     size_t n = count;
     if ((loff_t)n > size - off) n = (size_t)(size - off);
     /* 数据面拷贝：低半区地址按用户指针走带缺页修复的 copy_to_user，
@@ -2070,9 +2142,13 @@ static ssize_t aura_read(struct file *file, char *buf, size_t count, loff_t *pos
     if ((uintptr_t)buf >= 0xFFFF800000000000ULL) {
         memcpy(buf, (const char *)inode->i_data + off, n);
     } else {
-        if (copy_to_user(buf, (const char *)inode->i_data + off, n) != 0) return -14;
+        if (copy_to_user(buf, (const char *)inode->i_data + off, n) != 0) {
+            vfs_data_unlock(fl);
+            return -14;
+        }
     }
     *pos = off + (loff_t)n;
+    vfs_data_unlock(fl);
     return (ssize_t)n;
 }
 
@@ -2087,6 +2163,11 @@ static ssize_t aura_write(struct file *file, const char *buf, size_t count, loff
     if (need < off) return -1;
     if (need > (loff_t)AURA_FILE_MAX) return -1;
 
+    /* 整个"转换自有 → 扩容 → 拷贝 → 更新长度"在数据锁内完成：扩容时
+       kfree(i_data) 与并发 aura_read 必须互斥（否则读路径拿到已释放缓冲）。
+       锁序：数据锁 -> vfs_meta（vfs_data_release 取元数据锁）是允许方向。 */
+    unsigned long fl = vfs_data_lock();
+
     /* 非自有数据(借用/共享)不可原地改写: 先复制成私有缓冲, 再转为 OWNED。 */
     if (inode->i_data_own != VFS_DATA_OWNED) {
         size_t cap = 4096u;
@@ -2096,7 +2177,7 @@ static ssize_t aura_write(struct file *file, const char *buf, size_t count, loff
         }
         if (cap < (size_t)inode->i_size) cap = (size_t)inode->i_size;
         void *nb = kmalloc(cap, GFP_KERNEL);
-        if (!nb) return -1;
+        if (!nb) { vfs_data_unlock(fl); return -1; }
         size_t keep = (inode->i_size > 0) ? (size_t)inode->i_size : 0;
         if (keep > cap) keep = cap;
         if (keep && inode->i_data) memcpy(nb, inode->i_data, keep);
@@ -2116,7 +2197,7 @@ static ssize_t aura_write(struct file *file, const char *buf, size_t count, loff
             cap *= 2;
         }
         void *nb = kmalloc(cap, GFP_KERNEL);
-        if (!nb) return -1;
+        if (!nb) { vfs_data_unlock(fl); return -1; }
         /* 不变式: 没有数据缓冲 ⇒ 文件长度必须是 0（否则头 keep 字节无从拷贝） */
         if (!inode->i_data) inode->i_size = 0;
         size_t keep = (inode->i_size > 0) ? (size_t)inode->i_size : 0;
@@ -2134,10 +2215,14 @@ static ssize_t aura_write(struct file *file, const char *buf, size_t count, loff
     if ((uintptr_t)buf >= 0xFFFF800000000000ULL) {
         memcpy((char *)inode->i_data + off, buf, count);
     } else {
-        if (copy_from_user((char *)inode->i_data + off, buf, count) != 0) return -14;
+        if (copy_from_user((char *)inode->i_data + off, buf, count) != 0) {
+            vfs_data_unlock(fl);
+            return -14;
+        }
     }
     if (need > inode->i_size) inode->i_size = need;
     *pos = need;
+    vfs_data_unlock(fl);
     return (ssize_t)count;
 }
 
@@ -2359,22 +2444,28 @@ static int vfs_register_entry(const char *relpath, const void *data, uint32_t le
                 return 0;
             }
         }
-        /* 覆盖已有条目时先按旧状态归还旧数据。 */
-        if (existed) {
-            if (in->i_data) {
-                if (in->i_data_own == VFS_DATA_OWNED) kfree(in->i_data);
-                else if (in->i_data_own == VFS_DATA_SHARED && in->i_borrow)
-                    vfs_data_release(in->i_borrow);
+        /* 覆盖已有条目时按旧状态归还旧数据，并发布新数据：与并发
+           aura_read/aura_write 读/改同一组字段必须互斥（否则读路径可能沿
+           已 kfree 的旧 i_data 拷贝）。 */
+        {
+            unsigned long fl = vfs_data_lock();
+            if (existed) {
+                if (in->i_data) {
+                    if (in->i_data_own == VFS_DATA_OWNED) kfree(in->i_data);
+                    else if (in->i_data_own == VFS_DATA_SHARED && in->i_borrow)
+                        vfs_data_release(in->i_borrow);
+                }
+                if (in->i_link) { kfree(in->i_link); in->i_link = NULL; in->i_link_cap = 0; }
             }
-            if (in->i_link) { kfree(in->i_link); in->i_link = NULL; in->i_link_cap = 0; }
+            in->i_mode = (umode_t)(S_IFREG | (in->i_mode & 07777));
+            in->i_data = dst;
+            in->i_data_cap = len;
+            in->i_size = len;
+            in->i_data_own = (uint8_t)data_own;
+            in->i_borrow = tok;
+            in->i_fop = &aura_file_fops;
+            vfs_data_unlock(fl);
         }
-        in->i_mode = (umode_t)(S_IFREG | (in->i_mode & 07777));
-        in->i_data = dst;
-        in->i_data_cap = len;
-        in->i_size = len;
-        in->i_data_own = (uint8_t)data_own;
-        in->i_borrow = tok;
-        in->i_fop = &aura_file_fops;
     }
     if (existed) {
         dput(d);      /* 归还 d_lookup 的 +1 */
@@ -2424,11 +2515,12 @@ static struct dentry *vfs_iso_materialize(const char *path) {
     if (vfs_path_is_system(e->path) ||
         (parent->d_inode && parent->d_inode->i_protected))
         in->i_protected = 1;
-    if (in->i_data && in->i_data_own == VFS_DATA_OWNED) kfree(in->i_data);
-    else if (in->i_data_own == VFS_DATA_SHARED && in->i_borrow)
-        vfs_data_release(in->i_borrow);
     {
         void *tok = e->len ? vfs_data_acquire(e->data, e->len) : NULL;
+        unsigned long fl = vfs_data_lock();
+        if (in->i_data && in->i_data_own == VFS_DATA_OWNED) kfree(in->i_data);
+        else if (in->i_data_own == VFS_DATA_SHARED && in->i_borrow)
+            vfs_data_release(in->i_borrow);
         in->i_mode = (umode_t)(S_IFREG | (in->i_mode & 07777));
         in->i_data = e->len ? (void *)e->data : NULL;
         in->i_data_cap = e->len;
@@ -2436,6 +2528,7 @@ static struct dentry *vfs_iso_materialize(const char *path) {
         in->i_data_own = VFS_DATA_SHARED;
         in->i_borrow = (struct vfs_borrow *)tok;
         in->i_fop = &aura_file_fops;
+        vfs_data_unlock(fl);
     }
     if (created) dget(d);            /* 新建时调用方需另一份引用(树保留一份) */
     return d;
@@ -2517,11 +2610,30 @@ static int register_pack_tree(const uint8_t *d, uint32_t sz, struct dentry *root
                 is_dir = 1;
             }
             if (plen > 0) {
-                if (vfs_register_entry(path, (const void *)(data + used), len,
-                                       is_dir, copy_data ? VFS_DATA_OWNED : VFS_DATA_SHARED)) {
-                    if (!is_dir) iso_reg_add(path, (const void *)(data + used), len);
-                    n++;
+                int ok;
+                if (!is_dir && len > 0 && copy_data) {
+                    /* 引导器模块缓冲的物理位置可能在应用镜像区内（大模块转存失败
+                       ——超过单次分配上限——时仍留在原地，装载应用会整段覆写）。
+                       故 HDPK1 包内文件数据先复制到内核堆永久基址，再按 SHARED
+                       借用注册（基址登记在 ISO 表里长期存活，与模块缓冲同语义：
+                       inode 释放只归还借用引用，不 kfree 基址，自愈重建也安全）。 */
+                    void *cp = kmalloc((size_t)len, GFP_KERNEL);
+                    if (!cp) {
+                        printk("[K93] 包仓库条目复制失败(%u 字节): %s\n",
+                               (unsigned)len, path);
+                        ok = 0;
+                    } else {
+                        memcpy(cp, data + used, (size_t)len);
+                        ok = vfs_register_entry(path, cp, len, 0, VFS_DATA_SHARED);
+                        if (ok) iso_reg_add(path, cp, len);
+                        else kfree(cp);
+                    }
+                } else {
+                    ok = vfs_register_entry(path, (const void *)(data + used), len,
+                                            is_dir, copy_data ? VFS_DATA_OWNED : VFS_DATA_SHARED);
+                    if (ok && !is_dir) iso_reg_add(path, (const void *)(data + used), len);
                 }
+                if (ok) n++;
             }
         }
         used += len;
@@ -2553,23 +2665,66 @@ void install_iso_apps(void) {
 
         /* 打包仓库按 HDPK1 魔数识别 —— 条目自带相对路径, 解包到根(与普通模块同一条通路)。 */
         if (is_hdpk1((const uint8_t *)(uintptr_t)g_mb2_modules[i].start, (uint32_t)sz)) {
+            if (!g_mb2_modules[i].copied)
+                printk("[XFER] 大包未转存(%u 字节): %s — 直接从暂存区解包复制\n",
+                       (uint32_t)sz, cl);
+            /* copy_data=1：包内文件逐个复制到内核堆永久基址，与引导器模块缓冲解耦。 */
             int pn = register_pack_tree((const uint8_t *)(uintptr_t)g_mb2_modules[i].start,
-                                        (uint32_t)sz, root_dentry, 0);
-            if (pn > 0) installed += pn;
+                                        (uint32_t)sz, root_dentry, 1);
+            if (pn > 0) {
+                installed += pn;
+                /* 条目已全部复制：模块缓冲不再被任何对象引用。
+                   已转存的（大包可能是 64MB 块）立即归还回收；未转存的是
+                   __mb2_stage 别名，不能 kfree，只清空模块表指针防悬垂。 */
+                if (g_mb2_modules[i].copied)
+                    kfree((void *)(uintptr_t)g_mb2_modules[i].start);
+                g_mb2_modules[i].start = 0;
+                g_mb2_modules[i].size = 0;
+                g_mb2_modules[i].copied = 0;
+            } else if (!g_mb2_modules[i].copied) {
+                g_mb2_modules[i].start = 0;
+                g_mb2_modules[i].size = 0;
+            }
             continue;
         }
 
-        /* 普通文件借用 ISO 模块缓冲并持引用，避免注册期大块复制。 */
+        /* 普通文件：已转存则借用稳定的内核堆副本（零复制）；
+           未转存（超过单次分配上限的大模块）仍指向 __mb2_stage，随后应用镜像
+           装载会覆写该区，绝不能借用 —— 先复制到内核堆再按 SHARED 登记，与
+           ISO 登记表共享同一长期基址（iso_reg_add 需要知道该基址）。 */
         {
+            const void *src = (const void *)(uintptr_t)g_mb2_modules[i].start;
+            void *own_cp = NULL;
             int data_own = VFS_DATA_SHARED;
-            if (vfs_register_entry(cl, (const void *)(uintptr_t)g_mb2_modules[i].start,
-                                   (uint32_t)sz, 0, data_own)) {
+            if (!g_mb2_modules[i].copied) {
+                own_cp = kmalloc((size_t)sz, GFP_KERNEL);
+                if (!own_cp) {
+                    printk("K65: 大模块未转存且无法复制(%u 字节): %s（跳过注册）\n",
+                           (uint32_t)sz, cl);
+                    continue;
+                }
+                memcpy(own_cp, src, (size_t)sz);
+                src = own_cp;
+            }
+            if (vfs_register_entry(cl, src, (uint32_t)sz, 0, data_own)) {
                 printk("K65: 注册 %s (%u 字节) 来自 ISO 预置模块\n", cl, (uint32_t)sz);
-                iso_reg_add(cl, (const void *)(uintptr_t)g_mb2_modules[i].start, (uint32_t)sz);
+                iso_reg_add(cl, src, (uint32_t)sz);
                 installed++;
             } else {
+                if (own_cp) kfree(own_cp);
                 printk("K65: 注册失败 %s\n", cl);
             }
+        }
+    }
+    /* 仍未转存的模块指针指向 __mb2_stage（应用镜像装载后会覆写该区）：
+       统一作废，避免任何后续代码解引用到已被应用覆盖的垃圾数据。 */
+    for (int i = 0; i < g_mb2_module_count; i++) {
+        if (!g_mb2_modules[i].copied && g_mb2_modules[i].size) {
+            printk("[XFER] 模块未转存, 清除暂存区悬垂指针: %s (%lu 字节)\n",
+                   g_mb2_modules[i].cmdline ? g_mb2_modules[i].cmdline : "?",
+                   (unsigned long)g_mb2_modules[i].size);
+            g_mb2_modules[i].start = 0;
+            g_mb2_modules[i].size = 0;
         }
     }
     printk("K44: ISO 预置应用包注册 %d 个\n", installed);
@@ -2590,7 +2745,7 @@ static struct file_system_type devfs_type = {
 
 // 设备文件系统超级块
 static struct super_block devfs_sb;
-static struct dentry *devfs_root;
+/* devfs_root 定义已前移到全局区（删除/改名需判断是否为其本身） */
 
 // 设备inode操作
 static struct inode_operations devfs_inode_ops = {
@@ -2702,6 +2857,7 @@ int devfs_init(void) {
             ri->i_mode = S_IFDIR | 0755;
             ri->i_nlink = 2;
             ri->i_size = BLOCK_SIZE;
+            ri->i_protected = 1;      /* devfs 根属于系统目录，禁止非受信任务删除/改名 */
             ri->i_sb = &devfs_sb;
             ri->i_op = &devfs_inode_ops;
             ri->i_data_own = VFS_DATA_OWNED;
@@ -3002,12 +3158,16 @@ int sys_open(const char *path, int flags, int mode) {
             return rc;
         }
     }
-    if (flags & O_TRUNC) dentry->d_inode->i_size = 0;
+    {
+        unsigned long fl = vfs_data_lock();
+        if (flags & O_TRUNC) dentry->d_inode->i_size = 0;
 
-    /* O_APPEND 的起始位置必须在 open() 之后设置：open 会把 f_pos 归 0，
-       提前设置会让追加变回覆盖写。 */
-    if (flags & O_APPEND)
-        t->files[fd].f_pos = (long)dentry->d_inode->i_size;
+        /* O_APPEND 的起始位置必须在 open() 之后设置：open 会把 f_pos 归 0，
+           提前设置会让追加变回覆盖写。 */
+        if (flags & O_APPEND)
+            t->files[fd].f_pos = (long)dentry->d_inode->i_size;
+        vfs_data_unlock(fl);
+    }
 
     return fd;
 }
@@ -3098,11 +3258,27 @@ int sys_fsync(int fd) {
     if (!S_ISREG(ino->i_mode)) return -95;       /* 目录/设备不做文件回写 */
     struct dentry *d = file->f_path.dentry;
     if (!d) return -9;
-    if (ino->i_size < 0 || (uint64_t)ino->i_size > 0xFFFFFFFFULL) return -27;   /* EFBIG */
-    /* 逻辑长度不得超过实际缓冲，否则 disk_write_file 会越界读内核堆。 */
-    if ((uint64_t)ino->i_size > (uint64_t)ino->i_data_cap) return -5;           /* EIO */
-    if (ino->i_size > 0 && !ino->i_data) return -5;
+    /* 数据面快照：fsync 要调磁盘 I/O（不能持数据锁），但回写用的 i_data/i_size
+       必须自洽且不能与并发 write 扩容 kfree 竞争 → 锁内复制一份再解锁回写。 */
+    uint32_t fsz = 0;
+    void *snap = NULL;
+    {
+        unsigned long fl = vfs_data_lock();
+        loff_t s = ino->i_size;
+        if (s < 0 || (uint64_t)s > 0xFFFFFFFFULL) { vfs_data_unlock(fl); return -27; }   /* EFBIG */
+        /* 逻辑长度不得超过实际缓冲，否则 disk_write_file 会越界读内核堆。 */
+        if ((uint64_t)s > (uint64_t)ino->i_data_cap) { vfs_data_unlock(fl); return -5; }  /* EIO */
+        if (s > 0 && !ino->i_data) { vfs_data_unlock(fl); return -5; }
+        if (s > 0) {
+            snap = kmalloc((size_t)s, GFP_KERNEL);
+            if (!snap) { vfs_data_unlock(fl); return -12; }   /* ENOMEM */
+            memcpy(snap, ino->i_data, (size_t)s);
+        }
+        fsz = (uint32_t)s;
+        vfs_data_unlock(fl);
+    }
     extern int disk_write_file(const char *path, const void *data, uint32_t size);
+    int ret = -95;
     for (int i = 0; i < VFS_MOUNT_MAX; i++) {
         struct vfs_mount_rec *rec = &g_vmounts[i];
         if (!rec->used || !rec->point) continue;
@@ -3116,13 +3292,13 @@ int sys_fsync(int fd) {
             n = snprintf(full, sizeof(full), "%s", rel);
         else
             n = snprintf(full, sizeof(full), "%.*s%s", (int)dl, rec->dpath, rel);
-        if (n <= 0 || (size_t)n >= sizeof(full)) return -36;  /* ENAMETOOLONG */
-        const void *data = ino->i_data ? ino->i_data : (const void *)"";
-        int r = disk_write_file(full, data, (uint32_t)ino->i_size);
-        if (r != 0) return -5;                    /* EIO */
-        return 0;
+        if (n <= 0 || (size_t)n >= sizeof(full)) { ret = -36; break; }  /* ENAMETOOLONG */
+        int r = disk_write_file(full, snap ? snap : (const void *)"", fsz);
+        ret = (r != 0) ? -5 : 0;                  /* EIO */
+        break;
     }
-    return -95;                                   /* 不在可写 FAT 投影中 */
+    if (snap) kfree(snap);
+    return ret;                                   /* 未命中可写 FAT 投影时为 -95 */
 }
 
 // 读文件系统调用
@@ -3188,7 +3364,9 @@ off_t sys_lseek(int fd, off_t offset, int whence) {
             break;
         }
         case 2: {  // SEEK_END
-            int64_t np = (int64_t)file->f_inode->i_size + offset;
+            loff_t fsz;
+            { unsigned long fl = vfs_data_lock(); fsz = file->f_inode->i_size; vfs_data_unlock(fl); }
+            int64_t np = (int64_t)fsz + offset;
             if (np < 0) return -22;
             file->f_pos = (loff_t)np;
             break;

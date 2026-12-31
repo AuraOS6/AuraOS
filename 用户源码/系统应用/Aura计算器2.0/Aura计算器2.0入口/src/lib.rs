@@ -35,7 +35,7 @@ impl 应用接口 for 壳 {
         self.应.事件(输入);
     }
 
-    fn 更新(&mut self) {}
+    fn 更新(&mut self) { self.应.检查外观(); }
 
     fn 需要重绘(&self) -> bool {
         self.应.需要重绘()

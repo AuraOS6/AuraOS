@@ -28,7 +28,10 @@ use core::ffi::c_void;
 
 use aura_graphics_engine_2::图形结构::{点, 矩形};
 use aura_graphics_engine_2::图形渲染::{变体选择符, 画布};
-use aura_graphics_engine_2::图形渲染::缩放::轴抽头;
+use aura_graphics_engine_2::图形材质::{
+    亚克力参数, 变换参数, 形状类型, 阴影样式, 渐变参数, 滤镜参数, 噪声模式, 混合模式,
+    最大色标,
+};
 use aura_graphics_engine_2::图形样式::颜色;
 
 /// 屏幕后备缓冲的 damage 瓦片边长（像素）。32×32 的小瓦片能覆盖光标这类
@@ -49,6 +52,39 @@ const 后备缓冲上限: usize = 2560 * 1600 * 4;
 #[path = "共享窗口.rs"]
 mod 共享窗口;
 
+/// 桌面统一外观接口：所有应用通过它向桌面"领取"主题/配色/材质，
+/// 而不是各自硬编码配色或自绘液态玻璃。
+#[path = "外观.rs"]
+pub mod 外观;
+
+/// 传给共享图形引擎服务的字体数据回调（布局与服务的 `AuraGfxFont` 一致）。
+/// 服务不直接引用内核符号，字模查询都经这三个函数指针转回内核只读字库接口。
+#[repr(C)]
+pub struct 字体回调 {
+    列宽: unsafe extern "C" fn(u32) -> i32,
+    字形: unsafe extern "C" fn(u32, *mut i32) -> *const u8,
+    彩色: unsafe extern "C" fn(u32, *mut i32, *mut i32) -> *const u8,
+}
+
+static 字体表: 字体回调 = 字体回调 {
+    列宽: fbcon_char_width,
+    字形: fbcon_lookup_glyph,
+    彩色: fbcon_color_lookup,
+};
+
+/// 共享服务光栅器的草稿区：所有应用共享同一服务窗，服务内不能放可变静态，
+/// 故光栅器的覆盖率/交点缓冲由调用方（本进程 .bss）提供，每次调用前清零。
+/// 服务里 `aura_gfx_raster_scratch_bytes()` 当前为 7968 字节，这里留足余量。
+const 草稿容量: u32 = 12288;
+#[repr(align(16))]
+struct 光栅草稿([u8; 草稿容量 as usize]);
+static mut 光栅草稿区: 光栅草稿 = 光栅草稿([0; 草稿容量 as usize]);
+
+#[inline]
+fn 光栅草稿指针() -> *mut u8 {
+    unsafe { core::ptr::addr_of_mut!(光栅草稿区.0) as *mut u8 }
+}
+
 // 液态玻璃与核心光栅实现已下沉到独立共享服务
 // run/aura系统服务/Aura图形引擎2.0/Aura图形引擎2.0.aua，两套桌面加载期绑定 aura_gfx_*。
 /// 玻璃外侧投影/辉光的外扩范围（像素），供局部分损按它纳入重绘。
@@ -66,8 +102,93 @@ extern "C" {
                              盒x: i32, 盒y: i32, 盒宽: u32, 盒高: u32,
                              圆角: u32, 深色: u32,
                              裁剪x0: i32, 裁剪y0: i32, 裁剪x1: i32, 裁剪y1: i32) -> i32;
+    fn aura_gfx_fill_round_rect(基址: *mut u32, 宽: u32, 高: u32, 跨距: u32,
+                                盒x: i32, 盒y: i32, 盒宽: u32, 盒高: u32,
+                                圆角: u32, argb: u32,
+                                裁剪x0: i32, 裁剪y0: i32, 裁剪x1: i32, 裁剪y1: i32,
+                                草稿: *mut u8, 草稿长: u32) -> i32;
+    fn aura_gfx_stroke_round_rect(基址: *mut u32, 宽: u32, 高: u32, 跨距: u32,
+                                  盒x: i32, 盒y: i32, 盒宽: u32, 盒高: u32,
+                                  圆角: u32, 线宽: u32, argb: u32,
+                                  裁剪x0: i32, 裁剪y0: i32, 裁剪x1: i32, 裁剪y1: i32,
+                                  草稿: *mut u8, 草稿长: u32) -> i32;
+    fn aura_gfx_frosted_glass(基址: *mut u32, 宽: u32, 高: u32, 跨距: u32,
+                              盒x: i32, 盒y: i32, 盒宽: u32, 盒高: u32,
+                              圆角: u32, 半径: u32, argb: u32,
+                              裁剪x0: i32, 裁剪y0: i32, 裁剪x1: i32, 裁剪y1: i32) -> i32;
+    fn aura_gfx_text(基址: *mut u32, 宽: u32, 高: u32, 跨距: u32,
+                     裁剪x0: i32, 裁剪y0: i32, 裁剪x1: i32, 裁剪y1: i32,
+                     x: i32, y: i32,
+                     文本: *const u8, 文本长: u32, argb: u32,
+                     字体: *const 字体回调) -> i32;
+    fn aura_gfx_bitmap(基址: *mut u32, 宽: u32, 高: u32, 跨距: u32,
+                       裁剪x0: i32, 裁剪y0: i32, 裁剪x1: i32, 裁剪y1: i32,
+                       dx: i32, dy: i32, dw: u32, dh: u32,
+                       源: *const u8, sw: u32, sh: u32) -> i32;
+    fn aura_gfx_color_glyph(基址: *mut u32, 宽: u32, 高: u32, 跨距: u32,
+                            裁剪x0: i32, 裁剪y0: i32, 裁剪x1: i32, 裁剪y1: i32,
+                            盒x: i32, 盒y: i32, 盒宽: u32, 盒高: u32,
+                            码: u32, argb: u32, 镜像: u32,
+                            字体: *const 字体回调) -> i32;
+    fn aura_gfx_shadow(基址: *mut u32, 宽: u32, 高: u32, 跨距: u32,
+                       盒x: i32, 盒y: i32, 盒宽: u32, 盒高: u32,
+                       圆角: u32, 偏移x: i32, 偏移y: i32, 扩散: i32, 模糊: u32,
+                       argb: u32, 内: u32,
+                       裁剪x0: i32, 裁剪y0: i32, 裁剪x1: i32, 裁剪y1: i32) -> i32;
+    fn aura_gfx_acrylic(基址: *mut u32, 宽: u32, 高: u32, 跨距: u32,
+                        盒x: i32, 盒y: i32, 盒宽: u32, 盒高: u32,
+                        圆角: u32, 半径: u32, 饱和度: i32, 亮度: i32,
+                        噪点: u32, 种子: u32, argb: u32,
+                        裁剪x0: i32, 裁剪y0: i32, 裁剪x1: i32, 裁剪y1: i32) -> i32;
+    fn aura_gfx_gradient_round_rect(基址: *mut u32, 宽: u32, 高: u32, 跨距: u32,
+                                    盒x: i32, 盒y: i32, 盒宽: u32, 盒高: u32,
+                                    圆角: u32, 模式: u32, 角度: u16,
+                                    色标: *const u32, 偏移: *const u16, 色标数: u32,
+                                    裁剪x0: i32, 裁剪y0: i32, 裁剪x1: i32, 裁剪y1: i32) -> i32;
+    fn aura_gfx_gradient_stroke_round_rect(基址: *mut u32, 宽: u32, 高: u32, 跨距: u32,
+                                           盒x: i32, 盒y: i32, 盒宽: u32, 盒高: u32,
+                                           圆角: u32, 线宽: u32, 模式: u32, 角度: u16,
+                                           色标: *const u32, 偏移: *const u16, 色标数: u32,
+                                           裁剪x0: i32, 裁剪y0: i32, 裁剪x1: i32, 裁剪y1: i32) -> i32;
+    fn aura_gfx_filter(基址: *mut u32, 宽: u32, 高: u32, 跨距: u32,
+                       x: i32, y: i32, w: u32, h: u32,
+                       类型: u32, 参数: i32, argb: u32,
+                       裁剪x0: i32, 裁剪y0: i32, 裁剪x1: i32, 裁剪y1: i32) -> i32;
+    fn aura_gfx_blend_rect(基址: *mut u32, 宽: u32, 高: u32, 跨距: u32,
+                           盒x: i32, 盒y: i32, 盒宽: u32, 盒高: u32,
+                           argb: u32, 模式: u32,
+                           裁剪x0: i32, 裁剪y0: i32, 裁剪x1: i32, 裁剪y1: i32) -> i32;
+    fn aura_gfx_noise(基址: *mut u32, 宽: u32, 高: u32, 跨距: u32,
+                      盒x: i32, 盒y: i32, 盒宽: u32, 盒高: u32,
+                      强度: u32, 种子: u32, 模式: u32,
+                      裁剪x0: i32, 裁剪y0: i32, 裁剪x1: i32, 裁剪y1: i32) -> i32;
+    fn aura_gfx_fill_shape(基址: *mut u32, 宽: u32, 高: u32, 跨距: u32,
+                           类型: u32, 盒x: i32, 盒y: i32, 盒宽: u32, 盒高: u32,
+                           参数: u32, argb: u32,
+                           裁剪x0: i32, 裁剪y0: i32, 裁剪x1: i32, 裁剪y1: i32) -> i32;
+    fn aura_gfx_stroke_shape(基址: *mut u32, 宽: u32, 高: u32, 跨距: u32,
+                             类型: u32, 盒x: i32, 盒y: i32, 盒宽: u32, 盒高: u32,
+                             参数: u32, 线宽: u32, argb: u32,
+                             裁剪x0: i32, 裁剪y0: i32, 裁剪x1: i32, 裁剪y1: i32) -> i32;
+    fn aura_gfx_pattern(基址: *mut u32, 宽: u32, 高: u32, 跨距: u32,
+                        盒x: i32, 盒y: i32, 盒宽: u32, 盒高: u32,
+                        源: *const u8, 源宽: u32, 源高: u32,
+                        偏移x: i32, 偏移y: i32, 不透明度: u32,
+                        裁剪x0: i32, 裁剪y0: i32, 裁剪x1: i32, 裁剪y1: i32) -> i32;
+    fn aura_gfx_bitmap_transform(基址: *mut u32, 宽: u32, 高: u32, 跨距: u32,
+                                 裁剪x0: i32, 裁剪y0: i32, 裁剪x1: i32, 裁剪y1: i32,
+                                 源: *const u8, 源宽: u32, 源高: u32,
+                                 中心x: i32, 中心y: i32,
+                                 缩放百分: i32, 旋转十分度: i32, 翻横: u32, 翻纵: u32) -> i32;
+    fn aura_gfx_layer_blit(基址: *mut u32, 宽: u32, 高: u32, 跨距: u32,
+                           目标x: i32, 目标y: i32, 目标宽: u32, 目标高: u32,
+                           源: *const u32, 源宽: u32, 源高: u32, 源跨距: u32,
+                           不透明度: u32, 模式: u32,
+                           裁剪x0: i32, 裁剪y0: i32, 裁剪x1: i32, 裁剪y1: i32) -> i32;
     /// Ring3 下由加载器重定向到本任务堆窗；窗口像素与屏幕后备缓冲都从这里分配。
     fn kmalloc(size: usize, flags: u32) -> *mut u8;
+    /// 加载器内核对 ring3 堆做 LIFO 回收：栈顶块可真正还给堆窗。
+    fn kfree(p: *mut u8);
     fn fbcon_get_fb_info(w: *mut u32, h: *mut u32, p: *mut u32, v: *mut *mut u32) -> i32;
     /// 运行期改分辨率（Bochs VBE / VMware SVGA）；返回 0 成功、负值为内核错误码。
     fn fbcon_set_resolution(w: i32, h: i32) -> i32;
@@ -1159,14 +1280,20 @@ pub const 键键盘速度: u32 = 5;
 pub const 键触控板: u32 = 6;
 pub const 键强调色: u32 = 7;
 pub const 键壁纸: u32 = 8;
+/// 底栏布局模式：0=默认 Dock 栏，1=任务栏（全宽）。
+pub const 键底栏模式: u32 = 9;
+/// 自动隐藏底栏：0=常显，1=平时隐藏、指针贴近屏幕底边时显示。
+pub const 键自动隐藏底栏: u32 = 10;
+/// 鼠标指针皮肤：0=跟随主题，1=浅色（黑填充指针），2=深色（白填充指针）。
+pub const 键鼠标指针皮肤: u32 = 11;
 
-const 设置键数: usize = 9;
+const 设置键数: usize = 12;
 /// 重读 settings.json / wallpaper.cfg 的最小间隔（微秒）：300ms。
 const 设置刷新微秒: u64 = 300_000;
 /// 本进程设过的键在这么久内不被文件值覆盖（避免滚轮调音量被旧文件顶回去）。
 const 设置本地保护微秒: u64 = 2_000_000;
 
-const 设置默认: [u32; 设置键数] = [2, 60, 0, 80, 50, 50, 1, 0, 0];
+const 设置默认: [u32; 设置键数] = [2, 60, 0, 80, 50, 50, 1, 0, 0, 0, 0, 0];
 const 设置字段名: [&[u8]; 设置键数] = [
     b"theme",
     b"volume",
@@ -1177,6 +1304,9 @@ const 设置字段名: [&[u8]; 设置键数] = [
     b"touchpad",
     b"accent",
     b"wallpaper",
+    b"dock_mode",
+    b"dock_autohide",
+    b"cursor_skin",
 ];
 
 static mut 设置值: [u32; 设置键数] = 设置默认;
@@ -1639,8 +1769,8 @@ impl 屏幕画布 {
 
     /// 把 B,G,R,A 位图缩放到盒子并 alpha 混合。
     ///
-    /// 缩小用面积覆盖平均（盒式低通，抗锯齿），放大用双线性插值；颜色按
-    /// 预乘 alpha 加权，透明边缘不会出现暗边/白边。同尺寸走逐像素快速路径。
+    /// 实际像素工作（面积覆盖/双线性缩放、预乘 alpha 混合、裁剪）由共享图形
+    /// 引擎服务完成；本进程只负责登记待呈瓦片与 PS/2 排空。
     fn 盒内位图(&mut self, 源: &[u8], sw: u32, sh: u32, dx: i32, dy: i32, dw: u32, dh: u32) {
         if sw == 0 || sh == 0 || dw == 0 || dh == 0 || self.基址.is_null() {
             return;
@@ -1648,210 +1778,46 @@ impl 屏幕画布 {
         if 源.len() < (sw as usize) * (sh as usize) * 4 {
             return;
         }
-        /* 只扫描当前裁剪区内的目标像素，避免按整张源图空转。 */
-        let x0 = dx.max(self.裁剪x0);
-        let y0 = dy.max(self.裁剪y0);
-        let x1 = dx.saturating_add(dw as i32).min(self.裁剪x1);
-        let y1 = dy.saturating_add(dh as i32).min(self.裁剪y1);
+        let x0 = dx.max(self.裁剪x0).max(0);
+        let y0 = dy.max(self.裁剪y0).max(0);
+        let x1 = dx.saturating_add(dw as i32).min(self.裁剪x1).min(self.宽 as i32);
+        let y1 = dy.saturating_add(dh as i32).min(self.裁剪y1).min(self.高 as i32);
         if x1 <= x0 || y1 <= y0 {
             return;
         }
         self.标待呈(x0, y0, x1, y1);
-        let 跨距 = self.跨距像素 as usize;
-        let 基 = self.基址 as *mut u32;
-        let 宽 = (x1 - x0) as u32;
-        let 源指针 = 源.as_ptr();
-
-        if sw == dw && sh == dh {
-            let mut py = y0;
-            while py < y1 {
-                let sy = (py - dy) as usize;
-                let 源行 = sy * sw as usize * 4;
-                let 目行 = py as usize * 跨距;
-                let mut px = x0;
-                while px < x1 {
-                    let sx = (px - dx) as usize;
-                    let si = 源行 + sx * 4;
-                    let a = unsafe { *源指针.add(si + 3) };
-                    if a != 0 {
-                        let b = unsafe { *源指针.add(si) } as u32;
-                        let g = unsafe { *源指针.add(si + 1) } as u32;
-                        let r = unsafe { *源指针.add(si + 2) } as u32;
-                        unsafe { 写入混合像素(基, 目行 + px as usize, r, g, b, a as u32); }
-                    }
-                    px += 1;
-                }
-                self.排空累计(宽);
-                py += 1;
-            }
-            return;
+        unsafe {
+            aura_gfx_bitmap(
+                self.基址, self.宽, self.高, self.跨距像素,
+                self.裁剪x0, self.裁剪y0, self.裁剪x1, self.裁剪y1,
+                dx, dy, dw, dh, 源.as_ptr(), sw, sh,
+            );
         }
-
-        let mut py = y0;
-        while py < y1 {
-            let ty = (py - dy) as u32;
-            let 目行 = py as usize * 跨距;
-            let mut px = x0;
-            while px < x1 {
-                let tx = (px - dx) as u32;
-                let mut 权重和 = 0u64;
-                let mut 和a = 0u64;
-                let mut 和r = 0u64;
-                let mut 和g = 0u64;
-                let mut 和b = 0u64;
-                let mut 纵 = 轴抽头::新建(ty, sh, dh);
-                while let Some((sy, wy)) = 纵.下一个() {
-                    let 源行 = sy as usize * sw as usize * 4;
-                    let mut 横 = 轴抽头::新建(tx, sw, dw);
-                    while let Some((sx, wx)) = 横.下一个() {
-                        let w = wy as u64 * wx as u64;
-                        权重和 += w;
-                        let si = 源行 + sx as usize * 4;
-                        let a = unsafe { *源指针.add(si + 3) } as u64;
-                        if a != 0 {
-                            let aw = a * w;
-                            和a += aw;
-                            和b += unsafe { *源指针.add(si) } as u64 * aw;
-                            和g += unsafe { *源指针.add(si + 1) } as u64 * aw;
-                            和r += unsafe { *源指针.add(si + 2) } as u64 * aw;
-                        }
-                    }
-                }
-                if 权重和 != 0 && 和a != 0 {
-                    let a = ((和a + (权重和 >> 1)) / 权重和).min(255) as u32;
-                    if a != 0 {
-                        let r = ((和r + (和a >> 1)) / 和a).min(255) as u32;
-                        let g = ((和g + (和a >> 1)) / 和a).min(255) as u32;
-                        let b = ((和b + (和a >> 1)) / 和a).min(255) as u32;
-                        unsafe { 写入混合像素(基, 目行 + px as usize, r, g, b, a); }
-                    }
-                }
-                px += 1;
-            }
-            // 按行让出一次 8042 轮询，大位图不会饿死输入。
-            self.排空累计(宽);
-            py += 1;
-        }
+        self.排空累计((x1 - x0) as u32);
     }
 
-    /// 在盒子内画一个字：铺格底 → 彩色字库优先 → 16x16 单色点阵。
-    fn 盒内字形(&mut self, cp: u32, x: i32, y: i32, 宽: i32, fg: u32, bg: u32) {
-        // 字格底走裁剪后的批量矩形，不再为裁剪区外逐像素空转。
-        self.填矩形(矩形::新(x, y, 宽.max(0) as u32, 16), 颜色::从ARGB(bg));
-        // 字模只从 fbcon 取【只读数据】，栅格化（写哪个缓冲、怎么裁剪）
-        // 全部由 Rust 决定；fbcon 不再参与任何像素写入。
-        let mut 彩宽 = 0i32;
-        let mut 彩高 = 0i32;
-        let 彩源 = unsafe { fbcon_color_lookup(cp, &mut 彩宽, &mut 彩高) };
-        if !彩源.is_null() && 彩宽 > 0 && 彩高 > 0 {
-            // 只有命中彩色字库才需要 4KB 本地缓冲（旧实现每个字都清零 4KB）。
-            let n = (彩宽 as usize) * (彩高 as usize) * 4;
-            if n <= 32 * 32 * 4 {
-                let mut 彩 = [0u8; 32 * 32 * 4];
-                unsafe { core::ptr::copy_nonoverlapping(彩源, 彩.as_mut_ptr(), n) };
-                self.盒内位图(&彩[..n], 彩宽 as u32, 彩高 as u32, x, y, 宽 as u32, 16);
-                return;
-            }
-        }
-        let mut 列 = 1i32;
-        let 模 = unsafe { fbcon_lookup_glyph(cp, &mut 列) };
-        if 模.is_null() {
-            return;
-        }
-        let mut 位图 = [0u8; 32];
-        unsafe { core::ptr::copy_nonoverlapping(模, 位图.as_mut_ptr(), 32) };
-        let 点宽 = if 列 == 2 { 16 } else { 8 };
-        // 每行先裁剪一次，再把连续点亮的列按“段”直写（旧实现逐像素调用 盒内点）。
-        let px0 = x.max(self.裁剪x0).max(0);
-        let px1 = (x + 点宽).min(self.裁剪x1).min(self.宽 as i32);
-        if px1 <= px0 {
-            return;
-        }
-        let 基 = self.基址 as *mut u32;
-        let 跨距 = self.跨距像素 as usize;
-        let mut row = 0i32;
-        while row < 16 {
-            let py = y + row;
-            if py >= self.裁剪y0 && py < self.裁剪y1 && py >= 0 && py < self.高 as i32 {
-                let 行 = ((位图[row as usize * 2] as u16) << 8)
-                    | 位图[row as usize * 2 + 1] as u16;
-                let 目行 = unsafe { 基.add(py as usize * 跨距) };
-                let mut col = px0 - x;
-                let 末 = px1 - x;
-                while col < 末 {
-                    if (行 >> (15 - col)) & 1 != 0 {
-                        let 起 = x + col;
-                        while col < 末 && (行 >> (15 - col)) & 1 != 0 {
-                            col += 1;
-                        }
-                        let mut px = 起;
-                        while px < x + col {
-                            unsafe { *目行.add(px as usize) = fg };
-                            px += 1;
-                        }
-                    } else {
-                        col += 1;
-                    }
-                }
-            }
-            row += 1;
-        }
-    }
-
-    /// 盒子模式的彩色字形：字模拷进本地缓冲后等比居中贴入盒子。
-    fn 盒内彩色字形(&mut self, 盒: 矩形, 码: u32, 底色: 颜色, 镜像: bool) {
-        let mut 图 = [0u8; 32 * 32 * 4];
-        let mut 源宽 = 0i32;
-        let mut 源高 = 0i32;
-        let 源 = unsafe { fbcon_color_lookup(码, &mut 源宽, &mut 源高) };
-        if 源.is_null() || 源宽 <= 0 || 源高 <= 0 {
-            return;
-        }
-        let n = (源宽 as usize) * (源高 as usize) * 4;
-        if n > 图.len() {
-            return;
-        }
-        unsafe { core::ptr::copy_nonoverlapping(源, 图.as_mut_ptr(), n) };
-        // 不可在这里重置裁剪：绘制层可能正处于 damage clip 中。旧实现每次画
-        // 开始按钮都设成全屏裁剪，导致后续图标/浮层整屏直绘并重复叠加半透明
-        // 像素；右键菜单悬停时就会闪来闪去。裁剪由调用方统一恢复。
-        self.填矩形(盒, 底色);
-        let 盒宽 = 盒.宽 as i32;
-        let 盒高 = 盒.高 as i32;
-        let mut 宽 = 盒宽;
-        let mut 高 = (源高 as i64 * 盒宽 as i64 / 源宽 as i64) as i32;
-        if 高 > 盒高 {
-            高 = 盒高;
-            宽 = (源宽 as i64 * 盒高 as i64 / 源高 as i64) as i32;
-        }
-        if 宽 <= 0 || 高 <= 0 {
-            return;
-        }
-        let px = 盒.x + (盒宽 - 宽) / 2;
-        let py = 盒.y + (盒高 - 高) / 2;
-        if 镜像 {
-            let 行 = 源宽 as usize * 4;
-            let mut 翻 = [0u8; 32 * 32 * 4];
-            for y in 0..源高 as usize {
-                for x in 0..源宽 as usize {
-                    let a = y * 行 + x * 4;
-                    let b = y * 行 + (源宽 as usize - 1 - x) * 4;
-                    翻[b..b + 4].copy_from_slice(&图[a..a + 4]);
-                }
-            }
-            self.盒内位图(&翻[..n], 源宽 as u32, 源高 as u32, px, py, 宽 as u32, 高 as u32);
-        } else {
-            self.盒内位图(&图[..n], 源宽 as u32, 源高 as u32, px, py, 宽 as u32, 高 as u32);
-        }
-    }
-
-    /// 彩色字形贴图；`镜像` 为真时用户态左右翻转一份再贴，字库不动。
-    /// 全屏与窗口统一走 Rust 盒内渲染（写 self.基址 + 逐像素裁剪）。
+    /// 彩色字形贴图；`镜像` 为真时左右翻转采样（字库不动），由共享服务完成。
     fn 彩色字形绘制(&mut self, 盒: 矩形, 码: u32, 底色: 颜色, 镜像: bool) {
-        if 盒.空() {
+        if 盒.空() || self.基址.is_null() {
             return;
         }
-        self.盒内彩色字形(盒, 码, 底色, 镜像);
+        let x0 = 盒.x.max(self.裁剪x0).max(0);
+        let y0 = 盒.y.max(self.裁剪y0).max(0);
+        let x1 = 盒.右().min(self.裁剪x1 as i64).min(self.宽 as i64) as i32;
+        let y1 = 盒.下().min(self.裁剪y1 as i64).min(self.高 as i64) as i32;
+        if x1 <= x0 || y1 <= y0 {
+            return;
+        }
+        self.标待呈(x0, y0, x1, y1);
+        unsafe {
+            aura_gfx_color_glyph(
+                self.基址, self.宽, self.高, self.跨距像素,
+                self.裁剪x0, self.裁剪y0, self.裁剪x1, self.裁剪y1,
+                盒.x, 盒.y, 盒.宽, 盒.高, 码, 底色.到ARGB(),
+                if 镜像 { 1 } else { 0 }, &字体表,
+            );
+        }
+        self.排空累计(((x1 - x0) as u32).saturating_mul((y1 - y0) as u32));
     }
 }
 
@@ -2044,23 +2010,88 @@ fn 旋转圆盘(角度: u16) {
     }
 }
 
-/// 把一个已解预乘的 BGRA 目标像素以 source-over 写回后备缓冲。
-#[inline]
-unsafe fn 写入混合像素(基: *mut u32, 偏移: usize, r: u32, g: u32, b: u32, a: u32) {
-    let 目 = 基.add(偏移);
-    if a >= 255 {
-        *目 = 0xFF00_0000 | (r << 16) | (g << 8) | b;
-    } else {
-        let 旧 = *目;
-        let ia = 255 - a;
-        let nr = (r * a + ((旧 >> 16) & 0xFF) * ia) / 255;
-        let ng = (g * a + ((旧 >> 8) & 0xFF) * ia) / 255;
-        let nb = (b * a + (旧 & 0xFF) * ia) / 255;
-        *目 = 0xFF00_0000 | (nr << 16) | (ng << 8) | nb;
+/// 新材质/效果方法的公共区域计算：把 `盒` 外扩 `外扩` 像素后与当前裁剪+屏幕
+/// 求交，登记待呈瓦片并返回裁剪后的 (x0, y0, x1, y1)。
+fn 材质区域(画: &mut 屏幕画布, 盒: 矩形, 外扩: i32) -> Option<(i32, i32, i32, i32)> {
+    if 盒.空() || 画.基址.is_null() || 画.裁剪x1 <= 画.裁剪x0 || 画.裁剪y1 <= 画.裁剪y0 {
+        return None;
     }
+    let x0 = (盒.x - 外扩).max(画.裁剪x0).max(0);
+    let y0 = (盒.y - 外扩).max(画.裁剪y0).max(0);
+    let x1 = (盒.右() + 外扩 as i64).min(画.裁剪x1 as i64).min(画.宽 as i64) as i32;
+    let y1 = (盒.下() + 外扩 as i64).min(画.裁剪y1 as i64).min(画.高 as i64) as i32;
+    if x1 <= x0 || y1 <= y0 {
+        return None;
+    }
+    画.标待呈(x0, y0, x1, y1);
+    Some((x0, y0, x1, y1))
+}
+
+/// 把引擎渐变参数摊平成服务要的 ARGB 色标数组与偏移数组。
+fn 填渐变色标(参数: &渐变参数) -> ([u32; 最大色标], [u16; 最大色标], u32) {
+    let mut 色 = [0u32; 最大色标];
+    let mut 偏 = [0u16; 最大色标];
+    let n = (参数.色标数 as usize).min(最大色标).max(2);
+    let mut i = 0usize;
+    while i < n {
+        色[i] = 参数.色标[i].色.到ARGB();
+        偏[i] = 参数.色标[i].位置;
+        i += 1;
+    }
+    (色, 偏, n as u32)
 }
 
 impl 画布 for 屏幕画布 {
+    /// 抗锯齿圆角填充：委托共享图形引擎服务（光栅器在服务里，草稿区在本进程）。
+    fn 填圆角矩形(&mut self, 盒: 矩形, 圆角: u16, 色: 颜色, 局部: 矩形) {
+        if 局部.空() || 色.a == 0 || self.基址.is_null() {
+            return;
+        }
+        let x0 = 局部.x.max(self.裁剪x0).max(0);
+        let y0 = 局部.y.max(self.裁剪y0).max(0);
+        let x1 = 局部.右().min(self.裁剪x1 as i64).min(self.宽 as i64) as i32;
+        let y1 = 局部.下().min(self.裁剪y1 as i64).min(self.高 as i64) as i32;
+        if x1 <= x0 || y1 <= y0 {
+            return;
+        }
+        let Some(区) = 盒.相交(&矩形::新(x0, y0, (x1 - x0) as u32, (y1 - y0) as u32)) else {
+            return;
+        };
+        self.标待呈(区.x, 区.y, 区.右() as i32, 区.下() as i32);
+        unsafe {
+            aura_gfx_fill_round_rect(
+                self.基址, self.宽, self.高, self.跨距像素,
+                盒.x, 盒.y, 盒.宽, 盒.高, 圆角 as u32, 色.到ARGB(),
+                区.x, 区.y, 区.右() as i32, 区.下() as i32,
+                光栅草稿指针(), 草稿容量,
+            );
+        }
+        self.排空累计((区.宽 as u32).saturating_mul(区.高));
+    }
+
+    /// 抗锯齿圆角描边：委托共享图形引擎服务。
+    fn 描边圆角矩形(&mut self, 盒: 矩形, 圆角: u16, 宽: u32, 色: 颜色, 可用: 矩形) {
+        if 可用.空() || 宽 == 0 || 色.a == 0 || self.基址.is_null() {
+            return;
+        }
+        let x0 = 可用.x.max(self.裁剪x0).max(0);
+        let y0 = 可用.y.max(self.裁剪y0).max(0);
+        let x1 = 可用.右().min(self.裁剪x1 as i64).min(self.宽 as i64) as i32;
+        let y1 = 可用.下().min(self.裁剪y1 as i64).min(self.高 as i64) as i32;
+        if x1 <= x0 || y1 <= y0 {
+            return;
+        }
+        self.标待呈(x0, y0, x1, y1);
+        unsafe {
+            aura_gfx_stroke_round_rect(
+                self.基址, self.宽, self.高, self.跨距像素,
+                盒.x, 盒.y, 盒.宽, 盒.高, 圆角 as u32, 宽, 色.到ARGB(),
+                x0, y0, x1, y1, 光栅草稿指针(), 草稿容量,
+            );
+        }
+        self.排空累计(((x1 - x0) as u32).saturating_mul((y1 - y0) as u32));
+    }
+
     fn 宽(&self) -> u32 {
         self.宽
     }
@@ -2221,35 +2252,120 @@ impl 画布 for 屏幕画布 {
         }
     }
 
-    fn 文本(&mut self, 位置: 点, 内容: &str, 色: 颜色, _字号: u16) {
-        let fg = 色.到ARGB();
-        let mut x = 位置.x;
-        for ch in 内容.chars() {
-            let cp = ch as u32;
-            // 变体选择符零宽：不推进 x，也不交给字库（否则会画成缺字方框）。
-            if 变体选择符(ch) {
-                continue;
-            }
-            let 列 = 字形列宽(cp);
-            if 列 <= 0 {
-                x += 8;
-                continue;
-            }
-            let 宽 = 列 * 8;
-            if 位置.y + 16 <= self.裁剪y0 || 位置.y >= self.裁剪y1
-                || x >= self.裁剪x1 || x + 宽 <= self.裁剪x0
-            {
-                x += 宽;
-                continue;
-            }
-            let bg = self.取像素(x, 位置.y);
-            // 全屏与窗口统一走 Rust 栅格化：写 self.基址（LFB 或窗口缓冲），
-            // 逐像素裁剪。fbcon 只提供字模数据，不再画任何像素。
-            self.盒内字形(cp, x, 位置.y, 宽, fg, bg);
-            // 单色/彩色字形逐像素写，每个字格后检查一次 PS/2；阈值内会立即返回。
-            self.排空累计((宽 as u32).saturating_mul(16));
-            x += 宽;
+    /// 把矩形清成 alpha=0：应用离屏画布用透明区让桌面统一材质（液态玻璃/
+    /// 主题底色）透出来。只影响当前裁剪内像素，并登记待呈现瓦片。
+    fn 清透明(&mut self, 盒: 矩形) {
+        if 盒.空() || self.基址.is_null() {
+            return;
         }
+        let x0 = 盒.x.max(self.裁剪x0).max(0);
+        let y0 = 盒.y.max(self.裁剪y0).max(0);
+        let x1 = (盒.右().min(self.裁剪x1 as i64) as i32).min(self.宽 as i32);
+        let y1 = (盒.下().min(self.裁剪y1 as i64) as i32).min(self.高 as i32);
+        if x1 <= x0 || y1 <= y0 {
+            return;
+        }
+        self.标待呈(x0, y0, x1, y1);
+        let 跨 = self.跨距像素 as usize;
+        let 长 = (x1 - x0) as usize;
+        let mut y = y0;
+        while y < y1 {
+            unsafe {
+                let 目 = self.基址.add(y as usize * 跨 + x0 as usize);
+                core::ptr::write_bytes(目 as *mut u8, 0, 长 * 4);
+            }
+            self.排空累计(长 as u32);
+            y += 1;
+        }
+    }
+
+    /// 带透明度的位块拷贝（source-over，非预乘 ARGB）：
+    /// 应用离屏内容覆盖到桌面窗口材质之上；alpha=0 保留底层（桌面玻璃），
+    /// alpha=255 直接覆盖，其余按直通道 alpha 混合。
+    fn 拷贝混合(&mut self, 目标: 矩形, 源: &[u32], 源跨距: u32) {
+        if 目标.空() || 源跨距 == 0 || self.基址.is_null() {
+            return;
+        }
+        let mut 行 = 0u32;
+        while 行 < 目标.高 {
+            let 目y = 目标.y + 行 as i32;
+            if 目y < self.裁剪y0 || 目y >= self.裁剪y1 {
+                行 += 1;
+                continue;
+            }
+            let x0 = 目标.x.max(self.裁剪x0) - 目标.x;
+            let x1 = (目标.右().min(self.裁剪x1 as i64) - 目标.x as i64).max(0) as i32;
+            if x1 <= x0 {
+                行 += 1;
+                continue;
+            }
+            self.标待呈(目标.x + x0, 目y, 目标.x + x1, 目y + 1);
+            let 列 = x0 as usize;
+            let 长 = (x1 - x0) as usize;
+            let 源i = (行 as usize) * (源跨距 as usize) + 列;
+            if 源i.saturating_add(长) <= 源.len() {
+                let 目i = 目y as usize * self.跨距像素 as usize + (目标.x + 列 as i32) as usize;
+                let mut i = 0usize;
+                while i < 长 {
+                    let s = 源[源i + i];
+                    let a = (s >> 24) & 0xFF;
+                    if a != 0 {
+                        let 目 = unsafe { self.基址.add(目i + i) };
+                        if a == 0xFF {
+                            unsafe { *目 = s };
+                        } else {
+                            let d = unsafe { *目 };
+                            let da = (d >> 24) & 0xFF;
+                            if da == 0 {
+                                unsafe { *目 = s };
+                            } else {
+                                let 反 = 255 - a;
+                                let sr = (s >> 16) & 0xFF;
+                                let sg = (s >> 8) & 0xFF;
+                                let sb = s & 0xFF;
+                                let dr = (d >> 16) & 0xFF;
+                                let dg = (d >> 8) & 0xFF;
+                                let db = d & 0xFF;
+                                let dn = da * 反 / 255;
+                                let oa = a + dn;
+                                let or = (sr * a + dr * dn) / oa;
+                                let og = (sg * a + dg * dn) / oa;
+                                let ob = (sb * a + db * dn) / oa;
+                                unsafe { *目 = (oa << 24) | (or << 16) | (og << 8) | ob };
+                            }
+                        }
+                    }
+                    i += 1;
+                }
+            }
+            self.排空累计(长 as u32);
+            行 += 1;
+        }
+    }
+
+    fn 文本(&mut self, 位置: 点, 内容: &str, 色: 颜色, _字号: u16) {
+        if 内容.is_empty() || self.基址.is_null() {
+            return;
+        }
+        // 由共享服务逐字铺格底 + 贴彩色位图/单色点阵（写 self.基址、遵守裁剪）。
+        let 末 = unsafe {
+            aura_gfx_text(
+                self.基址, self.宽, self.高, self.跨距像素,
+                self.裁剪x0, self.裁剪y0, self.裁剪x1, self.裁剪y1,
+                位置.x, 位置.y, 内容.as_ptr(), 内容.len() as u32, 色.到ARGB(),
+                &字体表,
+            )
+        };
+        let y0 = 位置.y.max(self.裁剪y0).max(0);
+        let y1 = (位置.y + 16).min(self.裁剪y1).min(self.高 as i32);
+        let x0 = 位置.x.max(self.裁剪x0).max(0);
+        let x1 = 末.min(self.裁剪x1).min(self.宽 as i32);
+        if x1 > x0 && y1 > y0 {
+            self.标待呈(x0, y0, x1, y1);
+        }
+        // 单色/彩色字形逐像素写，每字检查一次 PS/2；这里按总前进量一次记账。
+        let 前进 = (末 - 位置.x).max(0) as u32;
+        self.排空累计(前进.saturating_mul(16));
     }
 
     /// 彩色字形按 `盒` 等比缩放居中：字库里 32×32 的位图塞进 16px 字格会糊，
@@ -2263,8 +2379,7 @@ impl 画布 for 屏幕画布 {
         self.彩色字形绘制(盒, 码, 底色, true);
     }
 
-    /// 应用自带图标：位图由调用方硬编码（B,G,R,A），内核负责缩放 + alpha 混合。
-    /// 内核接口直写帧缓冲、不认裁剪，因此只要求盒子不出屏。
+    /// 应用自带图标：位图由调用方硬编码（B,G,R,A），由共享服务缩放 + alpha 混合。
     fn 图标(&mut self, 盒: 矩形, 源: &[u8], 宽: u32, 高: u32) {
         if 盒.空() || 宽 == 0 || 高 == 0 || self.基址.is_null() {
             return;
@@ -2272,8 +2387,22 @@ impl 画布 for 屏幕画布 {
         if 源.len() < (宽 as usize) * (高 as usize) * 4 {
             return;
         }
-        self.盒内位图(源, 宽, 高, 盒.x, 盒.y, 盒.宽, 盒.高);
-        self.排空累计(盒.宽 * 盒.高);
+        let x0 = 盒.x.max(self.裁剪x0).max(0);
+        let y0 = 盒.y.max(self.裁剪y0).max(0);
+        let x1 = 盒.右().min(self.裁剪x1 as i64).min(self.宽 as i64) as i32;
+        let y1 = 盒.下().min(self.裁剪y1 as i64).min(self.高 as i64) as i32;
+        if x1 <= x0 || y1 <= y0 {
+            return;
+        }
+        self.标待呈(x0, y0, x1, y1);
+        unsafe {
+            aura_gfx_bitmap(
+                self.基址, self.宽, self.高, self.跨距像素,
+                self.裁剪x0, self.裁剪y0, self.裁剪x1, self.裁剪y1,
+                盒.x, 盒.y, 盒.宽, 盒.高, 源.as_ptr(), 宽, 高,
+            );
+        }
+        self.排空累计(盒.宽.saturating_mul(盒.高));
     }
 
     /// 彩色字形圆盘：底色重建为黑、裁内切圆，再按顺时针 `角度`（度）贴放。
@@ -2356,108 +2485,32 @@ impl 画布 for 屏幕画布 {
         self.裁剪y1 = 交.下() as i32;
     }
 
-    /// 毛玻璃：盒内做 3×3 盒式模糊（按半径 1~3 遍），再以 `色调` 做 source-over 混合。
-    /// 直接读写显存，不做额外缓冲；只用于面板这类小面积。
+    /// 毛玻璃：低分辨率 2×2 降采样 + 三遍可分离盒式模糊 + 双线性上采样（局部裁剪
+    /// 只算脏区外扩支撑范围），再叠色调并绘制圆角抗锯齿与 1px 内描边。
+    /// 像素工作在共享图形引擎服务里完成，本进程只登记待呈瓦片。
     fn 毛玻璃(&mut self, 盒: 矩形, 圆角: u16, 半径: u8, 色调: 颜色) {
         if 盒.空() || 色调.a == 0 || self.基址.is_null() {
             return;
         }
         let x0 = 盒.x.max(self.裁剪x0).max(0);
         let y0 = 盒.y.max(self.裁剪y0).max(0);
-        let x1 = 盒.右()
-            .min(self.裁剪x1 as i64)
-            .min(self.宽 as i64) as i32;
-        let y1 = 盒.下()
-            .min(self.裁剪y1 as i64)
-            .min(self.高 as i64) as i32;
+        let x1 = 盒.右().min(self.裁剪x1 as i64).min(self.宽 as i64) as i32;
+        let y1 = 盒.下().min(self.裁剪y1 as i64).min(self.高 as i64) as i32;
         if x1 <= x0 || y1 <= y0 {
             return;
         }
         self.标待呈(x0, y0, x1, y1);
-        let 跨距 = self.跨距像素 as usize;
-        let 屏宽 = self.宽 as i32;
-        let 屏高 = self.高 as i32;
-        let 基址 = self.基址;
-        let 圆 = 圆角 as i32;
-        // 3×3 迭代近似高斯：遍数越多越"液态"，面板面积上限约 5 遍。
-        let 遍数 = if 半径 >= 16 {
-            5
-        } else if 半径 >= 12 {
-            4
-        } else if 半径 >= 8 {
-            3
-        } else if 半径 >= 4 {
-            2
-        } else {
-            1
-        };
-        let mut 遍 = 0;
-        while 遍 < 遍数 {
-            let mut y = y0;
-            while y < y1 {
-                let 上 = (y - 1).clamp(0, 屏高 - 1) as usize * 跨距;
-                let 中 = y as usize * 跨距;
-                let 下 = (y + 1).clamp(0, 屏高 - 1) as usize * 跨距;
-                let mut x = x0;
-                while x < x1 {
-                    if 圆 > 0 && !圆角内(x, y, 盒, 圆) {
-                        x += 1;
-                        continue;
-                    }
-                    let 左 = (x - 1).clamp(0, 屏宽 - 1) as usize;
-                    let 自 = x as usize;
-                    let 右 = (x + 1).clamp(0, 屏宽 - 1) as usize;
-                    unsafe {
-                        let a = *基址.add(上 + 左);
-                        let b = *基址.add(上 + 自);
-                        let c = *基址.add(上 + 右);
-                        let d = *基址.add(中 + 左);
-                        let e = *基址.add(中 + 自);
-                        let f = *基址.add(中 + 右);
-                        let g = *基址.add(下 + 左);
-                        let h = *基址.add(下 + 自);
-                        let i = *基址.add(下 + 右);
-                        let r = (((a >> 16) & 0xFF)
-                            + ((b >> 16) & 0xFF)
-                            + ((c >> 16) & 0xFF)
-                            + ((d >> 16) & 0xFF)
-                            + ((e >> 16) & 0xFF)
-                            + ((f >> 16) & 0xFF)
-                            + ((g >> 16) & 0xFF)
-                            + ((h >> 16) & 0xFF)
-                            + ((i >> 16) & 0xFF))
-                            / 9;
-                        let gg = (((a >> 8) & 0xFF)
-                            + ((b >> 8) & 0xFF)
-                            + ((c >> 8) & 0xFF)
-                            + ((d >> 8) & 0xFF)
-                            + ((e >> 8) & 0xFF)
-                            + ((f >> 8) & 0xFF)
-                            + ((g >> 8) & 0xFF)
-                            + ((h >> 8) & 0xFF)
-                            + ((i >> 8) & 0xFF))
-                            / 9;
-                        let bb = ((a & 0xFF)
-                            + (b & 0xFF)
-                            + (c & 0xFF)
-                            + (d & 0xFF)
-                            + (e & 0xFF)
-                            + (f & 0xFF)
-                            + (g & 0xFF)
-                            + (h & 0xFF)
-                            + (i & 0xFF))
-                            / 9;
-                        let 底 = 颜色::rgb(r as u8, gg as u8, bb as u8);
-                        *基址.add(中 + 自) = 色调.混合(底).到ARGB();
-                    }
-                    x += 1;
-                }
-                // 毛玻璃是 9 邻域 × 4 遍的像素重活，必须逐行排空输入。
-                self.排空累计((x1 - x0) as u32);
-                y += 1;
-            }
-            遍 += 1;
+        // 毛玻璃 = 纯磨砂透射：只用模糊 + 着色，不提亮/不加饱和/不叠颗粒噪声，
+        // 与带提饱和与颗粒的亚克力材质区分开。
+        unsafe {
+            aura_gfx_acrylic(
+                self.基址, self.宽, self.高, self.跨距像素,
+                盒.x, 盒.y, 盒.宽, 盒.高, 圆角 as u32, 半径 as u32,
+                100, 100, 0, 0, 色调.到ARGB(),
+                x0, y0, x1, y1,
+            );
         }
+        self.排空累计(((x1 - x0) as u32).saturating_mul((y1 - y0) as u32));
     }
 
     /// 公共液态玻璃材质：Dock、开始菜单、控制中心、日历与搜索面板共用。
@@ -2487,6 +2540,249 @@ impl 画布 for 屏幕画布 {
            （表现为"掉玻璃"，且新旧瓦片交错成 32px 宽的横向色带）。 */
         self.标待呈(x0, y0, x1, y1);
         self.排空累计(((x1 - x0).max(0) * (y1 - y0).max(0)) as u32);
+    }
+
+    /// 阴影：外/内阴影，由共享服务的有符号距离场渲染器绘制。
+    fn 阴影(&mut self, 盒: 矩形, 圆角: u16, 参数: 阴影样式) {
+        if !参数.启用 || 参数.色.a == 0 || 盒.空() {
+            return;
+        }
+        let 扩 = 参数.模糊 as i32 + if 参数.扩散 > 0 { 参数.扩散 as i32 } else { 0 } + 2;
+        let Some((x0, y0, x1, y1)) = 材质区域(self, 盒, 扩) else {
+            return;
+        };
+        unsafe {
+            aura_gfx_shadow(
+                self.基址, self.宽, self.高, self.跨距像素,
+                盒.x, 盒.y, 盒.宽, 盒.高, 圆角 as u32,
+                参数.偏移x as i32, 参数.偏移y as i32, 参数.扩散 as i32, 参数.模糊 as u32,
+                参数.色.到ARGB(), if 参数.内阴影 { 1 } else { 0 },
+                self.裁剪x0, self.裁剪y0, self.裁剪x1, self.裁剪y1,
+            );
+        }
+        self.排空累计(((x1 - x0) as u32).saturating_mul((y1 - y0) as u32));
+    }
+
+    /// 亚克力材质：近似高斯模糊 + 饱和度/亮度 + 颗粒噪声 + 着色。
+    fn 亚克力(&mut self, 盒: 矩形, 圆角: u16, 参数: 亚克力参数) {
+        if 盒.空() || 参数.半径 == 0 {
+            return;
+        }
+        let Some((x0, y0, x1, y1)) = 材质区域(self, 盒, 0) else {
+            return;
+        };
+        unsafe {
+            aura_gfx_acrylic(
+                self.基址, self.宽, self.高, self.跨距像素,
+                盒.x, 盒.y, 盒.宽, 盒.高, 圆角 as u32, 参数.半径 as u32,
+                参数.饱和度 as i32, 参数.亮度 as i32, 参数.噪点 as u32, 参数.种子,
+                参数.色调.到ARGB(), x0, y0, x1, y1,
+            );
+        }
+        self.排空累计(((x1 - x0) as u32).saturating_mul((y1 - y0) as u32));
+    }
+
+    /// 多色标渐变圆角矩形填充。
+    fn 渐变圆角矩形(&mut self, 盒: 矩形, 圆角: u16, 参数: 渐变参数, 局部: 矩形) {
+        if 盒.空() || 局部.空() || 参数.色标数 < 2 {
+            return;
+        }
+        let Some((x0, y0, x1, y1)) = 材质区域(self, 局部, 0) else {
+            return;
+        };
+        let (色, 偏, n) = 填渐变色标(&参数);
+        unsafe {
+            aura_gfx_gradient_round_rect(
+                self.基址, self.宽, self.高, self.跨距像素,
+                盒.x, 盒.y, 盒.宽, 盒.高, 圆角 as u32, 参数.类型.码(), 参数.角度,
+                色.as_ptr(), 偏.as_ptr(), n,
+                x0, y0, x1, y1,
+            );
+        }
+        self.排空累计(((x1 - x0) as u32).saturating_mul((y1 - y0) as u32));
+    }
+
+    /// 多色标渐变圆角描边。
+    fn 渐变描边圆角矩形(&mut self, 盒: 矩形, 圆角: u16, 线宽: u32, 参数: 渐变参数, 可用: 矩形) {
+        if 盒.空() || 可用.空() || 线宽 == 0 || 参数.色标数 < 2 {
+            return;
+        }
+        let Some((x0, y0, x1, y1)) = 材质区域(self, 可用, (线宽 as i32) / 2 + 2) else {
+            return;
+        };
+        let (色, 偏, n) = 填渐变色标(&参数);
+        unsafe {
+            aura_gfx_gradient_stroke_round_rect(
+                self.基址, self.宽, self.高, self.跨距像素,
+                盒.x, 盒.y, 盒.宽, 盒.高, 圆角 as u32, 线宽, 参数.类型.码(), 参数.角度,
+                色.as_ptr(), 偏.as_ptr(), n,
+                x0, y0, x1, y1,
+            );
+        }
+        self.排空累计(((x1 - x0) as u32).saturating_mul((y1 - y0) as u32));
+    }
+
+    /// 区域图像滤镜。
+    fn 滤镜区域(&mut self, 区: 矩形, 参数: 滤镜参数) {
+        if 区.空() {
+            return;
+        }
+        let Some((x0, y0, x1, y1)) = 材质区域(self, 区, 0) else {
+            return;
+        };
+        unsafe {
+            aura_gfx_filter(
+                self.基址, self.宽, self.高, self.跨距像素,
+                x0, y0, (x1 - x0) as u32, (y1 - y0) as u32,
+                参数.类型.码(), 参数.参数 as i32, 参数.色.到ARGB(),
+                self.裁剪x0, self.裁剪y0, self.裁剪x1, self.裁剪y1,
+            );
+        }
+        self.排空累计(((x1 - x0) as u32).saturating_mul((y1 - y0) as u32));
+    }
+
+    /// 混合模式矩形叠加。
+    fn 混合矩形(&mut self, 盒: 矩形, 色: 颜色, 模式: 混合模式) {
+        if 盒.空() || 色.a == 0 {
+            return;
+        }
+        let Some((x0, y0, x1, y1)) = 材质区域(self, 盒, 0) else {
+            return;
+        };
+        unsafe {
+            aura_gfx_blend_rect(
+                self.基址, self.宽, self.高, self.跨距像素,
+                盒.x, 盒.y, 盒.宽, 盒.高, 色.到ARGB(), 模式.码(),
+                x0, y0, x1, y1,
+            );
+        }
+        self.排空累计(((x1 - x0) as u32).saturating_mul((y1 - y0) as u32));
+    }
+
+    /// 颗粒噪声 / 抖动。
+    fn 噪点(&mut self, 盒: 矩形, 强度: u8, 种子: u32, 模式: 噪声模式) {
+        if 盒.空() || 强度 == 0 {
+            return;
+        }
+        let Some((x0, y0, x1, y1)) = 材质区域(self, 盒, 0) else {
+            return;
+        };
+        unsafe {
+            aura_gfx_noise(
+                self.基址, self.宽, self.高, self.跨距像素,
+                盒.x, 盒.y, 盒.宽, 盒.高, 强度 as u32, 种子, 模式.码(),
+                x0, y0, x1, y1,
+            );
+        }
+        self.排空累计(((x1 - x0) as u32).saturating_mul((y1 - y0) as u32));
+    }
+
+    /// 通用形状填充。
+    fn 填充形状(&mut self, 类型: 形状类型, 盒: 矩形, 参数: u32, 色: 颜色) {
+        if 盒.空() || 色.a == 0 {
+            return;
+        }
+        let Some((x0, y0, x1, y1)) = 材质区域(self, 盒, 0) else {
+            return;
+        };
+        unsafe {
+            aura_gfx_fill_shape(
+                self.基址, self.宽, self.高, self.跨距像素,
+                类型.码(), 盒.x, 盒.y, 盒.宽, 盒.高, 参数, 色.到ARGB(),
+                x0, y0, x1, y1,
+            );
+        }
+        self.排空累计(((x1 - x0) as u32).saturating_mul((y1 - y0) as u32));
+    }
+
+    /// 通用形状描边。
+    fn 描边形状(&mut self, 类型: 形状类型, 盒: 矩形, 参数: u32, 线宽: u32, 色: 颜色) {
+        if 盒.空() || 线宽 == 0 || 色.a == 0 {
+            return;
+        }
+        let Some((x0, y0, x1, y1)) = 材质区域(self, 盒, (线宽 as i32) / 2 + 2) else {
+            return;
+        };
+        unsafe {
+            aura_gfx_stroke_shape(
+                self.基址, self.宽, self.高, self.跨距像素,
+                类型.码(), 盒.x, 盒.y, 盒.宽, 盒.高, 参数, 线宽, 色.到ARGB(),
+                x0, y0, x1, y1,
+            );
+        }
+        self.排空累计(((x1 - x0) as u32).saturating_mul((y1 - y0) as u32));
+    }
+
+    /// 图案平铺。
+    fn 图案平铺(&mut self, 盒: 矩形, 源: &[u8], 宽: u32, 高: u32, 偏移: 点, 不透明度: u8) {
+        if 盒.空() || 宽 == 0 || 高 == 0 || 不透明度 == 0 {
+            return;
+        }
+        if 源.len() < (宽 as usize) * (高 as usize) * 4 {
+            return;
+        }
+        let Some((x0, y0, x1, y1)) = 材质区域(self, 盒, 0) else {
+            return;
+        };
+        unsafe {
+            aura_gfx_pattern(
+                self.基址, self.宽, self.高, self.跨距像素,
+                盒.x, 盒.y, 盒.宽, 盒.高, 源.as_ptr(), 宽, 高,
+                偏移.x, 偏移.y, 不透明度 as u32,
+                x0, y0, x1, y1,
+            );
+        }
+        self.排空累计(((x1 - x0) as u32).saturating_mul((y1 - y0) as u32));
+    }
+
+    /// 任意仿射变换贴图（缩放/旋转/镜像，双线性采样）。
+    fn 位图变换(&mut self, 源: &[u8], 宽: u32, 高: u32, 中心: 点, 变换: 变换参数) {
+        if 宽 == 0 || 高 == 0 || 变换.缩放百分 == 0 {
+            return;
+        }
+        if 源.len() < (宽 as usize) * (高 as usize) * 4 {
+            return;
+        }
+        let 半 = ((宽 as i32 + 高 as i32) * (变换.缩放百分 as i32).abs()) / 200 + 4;
+        let 盒 = 矩形::新(中心.x - 半, 中心.y - 半, (半 * 2).max(0) as u32, (半 * 2).max(0) as u32);
+        let Some((x0, y0, x1, y1)) = 材质区域(self, 盒, 0) else {
+            return;
+        };
+        unsafe {
+            aura_gfx_bitmap_transform(
+                self.基址, self.宽, self.高, self.跨距像素,
+                x0, y0, x1, y1, 源.as_ptr(), 宽, 高, 中心.x, 中心.y,
+                变换.缩放百分 as i32, 变换.旋转十分度,
+                if 变换.翻横 { 1 } else { 0 }, if 变换.翻纵 { 1 } else { 0 },
+            );
+        }
+        self.排空累计(((x1 - x0) as u32).saturating_mul((y1 - y0) as u32));
+    }
+
+    /// 离屏图层贴图（缩放 + 组不透明度 + 混合模式）。
+    fn 图层贴图(
+        &mut self, 目标: 矩形, 源: &[u32], 源宽: u32, 源高: u32, 源跨距: u32,
+        不透明度: u8, 模式: 混合模式,
+    ) {
+        if 目标.空() || 源宽 == 0 || 源高 == 0 || 不透明度 == 0 {
+            return;
+        }
+        let 跨 = 源跨距.max(源宽);
+        if 源.len() < (跨 as usize).saturating_mul(源高 as usize) {
+            return;
+        }
+        let Some((x0, y0, x1, y1)) = 材质区域(self, 目标, 0) else {
+            return;
+        };
+        unsafe {
+            aura_gfx_layer_blit(
+                self.基址, self.宽, self.高, self.跨距像素,
+                目标.x, 目标.y, 目标.宽, 目标.高,
+                源.as_ptr(), 源宽, 源高, 跨, 不透明度 as u32, 模式.码(),
+                x0, y0, x1, y1,
+            );
+        }
+        self.排空累计(((x1 - x0) as u32).saturating_mul((y1 - y0) as u32));
     }
 
     /// 引擎完成一块光栅化时的提交点。屏幕双缓冲不在这里翻页：
@@ -3014,6 +3310,9 @@ pub unsafe extern "C" fn aura_media_alloc(大小: usize, _标志: u32) -> *mut u
 /// 按需扩容媒体 arena：起步 8MB，按实际请求涨到够用（4K 壁纸约 40MB）。
 /// 不再一次性预留 40MB —— 多个进程各占 40MB 会把内核堆吃光，
 /// 之后部分解码随机失败（图标/壁纸“有的能解、有的解不出”）。
+/// 扩容前先 kfree 旧块（加载器对栈顶块做 LIFO 回收），否则旧块永久泄漏：
+/// 壁纸1需要 18MB、壁纸3需要 19MB，仅差 1MB 的扩容若不复用旧块，
+/// 18MB+19MB 会把桌面 64MB 堆窗吃光，导致壁纸3永远解不出来。
 unsafe fn 媒体确保(需求: usize) -> bool {
     if 需求 <= 媒体容量 {
         return true;
@@ -3021,13 +3320,21 @@ unsafe fn 媒体确保(需求: usize) -> bool {
     if 需求 > 媒体最大容量 {
         return false;
     }
-    // 以 1MB 为单位上取整，避免翻倍扩容一次性多占一大截。
-    let 新 = (需求 + 0xFFFFF) & !0xFFFFFusize;
+    // 以 1MB 为单位上取整；2560×1440 级壁纸（内置最大 4.3MB + 输出 14.75MB ≈ 19MB）
+    // 起步直接给 20MB，同尺寸不同体积的壁纸共用一次分配，不再为几十万字节反复扩容。
+    let 新0 = (需求 + 0xFFFFF) & !0xFFFFFusize;
+    let 新 = if 新0 < 20 * 1024 * 1024 { 20 * 1024 * 1024 } else { 新0 };
+    let 旧 = 媒体基址;
+    if !旧.is_null() {
+        媒体基址 = core::ptr::null_mut();
+        媒体容量 = 0;
+        媒体已用 = 0;
+        kfree(旧);
+    }
     let p = kmalloc(新, 1);
     if p.is_null() {
         return false;
     }
-    // 用户态没有 kfree：旧块只会在扩容时被丢弃（整机生命周期最多一两次）。
     媒体基址 = p;
     媒体容量 = 新;
     媒体已用 = 0;

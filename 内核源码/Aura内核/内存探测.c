@@ -89,7 +89,7 @@ static uint64_t bitmap_size = 0;
 /* 位图索引 -> 物理地址的基准（唯一被管理的最大可用 region 基址）。
    位图位 i 恒对应物理页 g_page_base + i*PAGE_SIZE。*/
 static uint64_t g_page_base = 0;
-#define MAX_ALLOC_ORDER 13  /* 支持 16MB 连续分配（真机2560x1600离屏=order 12），原 12 使 order 12 恰被拒 */
+#define MAX_ALLOC_ORDER 14  /* 与 内核堆.c / 内存管理模块.c(MAX_ORDER=15) 一致，最大 64MB 连续分配 */
 
 /* ============================================================================
  * 【如实标注】本文件的页分配器是【分阶位图】，不是伙伴系统
@@ -538,8 +538,9 @@ void page_allocator_init(void) {
 
     if (max_usable == 0) {
         /* 【不得静默失败】原实现静默 return: 不设 g_page_base(留 0)、
-           不设 total_pages(留 0) ⇒ 后续 mm_init(0) 被抬到 MIN_PAGE_COUNT=256
-           ⇒ 全系统只剩 1MB 页池，而调用方毫无察觉、不报错。
+           不设 total_pages(留 0) ⇒ 后续 mm_init(0) 要么被旧实现抬到
+           MIN_PAGE_COUNT=256（现实现已改为直接判失败），全系统只剩 1MB 页池，
+           而调用方毫无察觉、不报错。
            现在把"缺内存"变成可诊断的显式失败并停机 —— 继续跑只会得到一个
            随时 OOM 的假系统，比停下更难排查。 */
         printk("[MEM] 致命: 低 4GB 内找不到任何可用内存 region\n");

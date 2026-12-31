@@ -4103,20 +4103,49 @@ static int ring3_have_full_cap(void) {
 /* ring3 侧的 kmalloc：从本层堆窗【高址向下】分配，返回用户 VA。
    为什么不能直接用内核 kmalloc：它返回高半区地址(0xffffffff8xxxxxxx)，
    CPL3 一写就 #PF（实测 tty 在 memcpy 里崩在 0xffffffffeff287a0）。
-   向下分配是为了不和 sys_brk/malloc 自下而上的增长撞车。 */
+   向下分配是为了不和 sys_brk/malloc 自下而上的增长撞车。
+   每块前加 16B 头（魔数 + 块长）以支持 kfree 的栈顶回收（纯 LIFO）：
+   应用的大缓冲（例如媒体 arena 从 18MB 扩到 19MB）先释放再申请时，
+   旧块能真正还给堆窗，不会因旧块泄漏把 64MB 堆窗吃光。 */
+#define R3_ALLOC_HDR   16ULL
+#define R3_ALLOC_MAGIC 0x52414C4C4F435455ULL  /* "RALLOC TU" */
 static long ring3_umalloc(uint64_t size) {
     int d = g_elf_depth - 1;
     if (d < 0 || d >= PROG_DEPTH_MAX || !prog_ctx()->ring3_plan[d]) return 0;
     uint64_t lo = prog_ctx()->hpb_win_lo[d], hi = prog_ctx()->hpb_win_hi[d];
     if (!lo || !hi || hi <= lo) return 0;
-    size = (size + 15) & ~15ULL;
-    if (!size) size = 16;
+    if (size > (uint64_t)-1 - R3_ALLOC_HDR - 15) return 0;
+    uint64_t need = (size + R3_ALLOC_HDR + 15) & ~15ULL;
+    if (need < R3_ALLOC_HDR + 16) need = R3_ALLOC_HDR + 16;
     uint64_t cur = prog_ctx()->umalloc_cur[d];
     if (cur > hi || cur < lo) cur = hi;
-    if (cur - lo < size) return 0;
-    cur -= size;
+    if (cur - lo < need) return 0;
+    cur -= need;
+    uint64_t *hdr = (uint64_t *)(uintptr_t)cur;
+    hdr[0] = R3_ALLOC_MAGIC;
+    hdr[1] = need;
     prog_ctx()->umalloc_cur[d] = cur;
-    return (long)cur;
+    return (long)(cur + R3_ALLOC_HDR);
+}
+
+/* ring3 kfree：只回收恰在栈顶的最近一次分配（LIFO）。指针不在堆窗、
+   不是本分配器的块（魔数不符）或不在栈顶时一律当 no-op —— 行为不劣于
+   原来的空实现，且不会误释放仍在使用的块。 */
+static void ring3_ufree(uint64_t ptr) {
+    int d = g_elf_depth - 1;
+    if (d < 0 || d >= PROG_DEPTH_MAX || !prog_ctx()->ring3_plan[d]) return;
+    uint64_t lo = prog_ctx()->hpb_win_lo[d], hi = prog_ctx()->hpb_win_hi[d];
+    if (!lo || !hi || hi <= lo) return;
+    if (ptr < lo + R3_ALLOC_HDR || ptr >= hi) return;
+    uint64_t hdr_addr = ptr - R3_ALLOC_HDR;
+    if (prog_ctx()->umalloc_cur[d] != hdr_addr) return;
+    uint64_t *hdr = (uint64_t *)(uintptr_t)hdr_addr;
+    if (hdr[0] != R3_ALLOC_MAGIC) return;
+    uint64_t need = hdr[1];
+    if (need < R3_ALLOC_HDR + 16 || need > hi - hdr_addr) return;
+    hdr[0] = 0;
+    hdr[1] = 0;
+    prog_ctx()->umalloc_cur[d] = hdr_addr + need;
 }
 
 /* 内核导出常返回指向内核 .rodata / 字库缓存区的指针。以前应用全在 CPL0，
@@ -4218,7 +4247,7 @@ static long ring3_call_export(long num, long a0, long a1, long a2,
     case R3K_NEUTRAL: return 0;                 /* 跨环回调类: 明确空实现 */
     /* 内核堆只属于内核：应用侧的 malloc 语义改成"用户堆窗内分配" */
     case R3K_UMALLOC: return ring3_umalloc((uint64_t)a0);
-    case R3K_KFREE:   return 0;
+    case R3K_KFREE:   ring3_ufree((uint64_t)a0); return 0;
     /* 返回内核指针的只读导出：复制到应用可读的用户页。 */
     case R3K_HOME: {
         extern const char *sys_get_home_dir(void);

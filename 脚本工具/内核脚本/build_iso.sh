@@ -119,7 +119,7 @@ shopt -s nullglob
 #   功能改由 dt/Aura桌面/Aura桌面.html 内的 HTML 应用承担 —— 同样排除残留包。
 # 【2026-11-07】Aura渲染引擎.aua 也排除：第 1 代 dt HTML 桌面宿主，源码树里
 #   还留着旧产物 run/Aura渲染引擎/Aura渲染引擎.aua，不排除就会被 glob 重新打进镜像。
-EXCLUDE_AS_DEFAULT="hello_usr.aua debin.aua 浏览器.aua 视频播放器.aua 终端.aua 窗口管理服务.aua 文件管理器.aua 任务管理器.aua 设置.aua Aura任务管理器.aua 文件管理器2.0.aua Aura渲染引擎.aua 计算器.aua 记事本.aua 输入法.aua Aura输入法.aua"
+EXCLUDE_AS_DEFAULT="hello_usr.aua debin.aua 浏览器.aua 视频播放器.aua 终端.aua 窗口管理服务.aua 文件管理器.aua 任务管理器.aua 设置.aua Aura任务管理器.aua 文件管理器2.0.aua Aura渲染引擎.aua 计算器.aua 记事本.aua 输入法.aua Aura输入法.aua Wine兼容层.aua"
 EXCLUDE_AS="${EXCLUDE_AS:-$EXCLUDE_AS_DEFAULT}"
 # 2026-11-06 应用分包：产物统一落在 编译产物/应用产物/<应用名>/<应用名>.aua，
 #   本脚本只从这里收集；旧的 用户源码/*.aua、终端源码/*.aua 扁平产物不再读取。
@@ -302,9 +302,11 @@ fi
 # GRUB 模块上限61，五个应用各一个模块，总计54。
 # 【2026-12-28 包管理器】计算器不再预装 —— 改为"预置安装包"放 run/安装包/，
 #   由终端 `pkg install /run/安装包/计算器.aua` 装到 run/计算器/（见下方 6x2b）。
+# 【2027-01-01】记事本同样改为预置安装包（run/安装包/记事本.aua），不再预装。
 if [ "$CONSOLE_ONLY" != 1 ]; then
     _zm_n=0
-    for _z in "任务管理器" "设置" "文件管理器" "记事本"; do
+    # 任务管理器/设置/文件管理器已改为桌面内置窗口；计算器/记事本改为预置安装包。
+    for _z in; do
         # 清掉旧版构建留在暂存区的快捷方式副本，应用只在 /run 存一份真实文件。
         rm -f "$ISO_DIR/usr/root/zm/$_z.aua"
         _src="$APP_RUN_ROOT/$_z/$_z.aua"
@@ -339,6 +341,17 @@ if [ "$CONSOLE_ONLY" != 1 ]; then
         echo "  预置安装包: run/安装包/计算器.aua"
     else
         echo "  !! 缺少 $_calc —— 计算器安装包未预置" >&2
+    fi
+    # 记事本安装包：装到 /run/记事本/ 后桌面/开始菜单出现"记事本"应用与图标；未安装前无目录无图标。
+    _note="$APP_RUN_ROOT/记事本/记事本.aua"
+    if [ -f "$_note" ]; then
+        cp "$_note" "$STAGE_DIR/pkg_note.aua"
+        cp "$STAGE_DIR/pkg_note.aua" "$_pkgdir/记事本.aua"
+        MODULE_LINES="${MODULE_LINES}    module_path: odd(1:):/${SW_DIR_NAME}/安装包/记事本.aua"$'\n'
+        MODULE_LINES="${MODULE_LINES}    module_string: ${SW_DIR_NAME}/安装包/记事本.aua"$'\n'
+        echo "  预置安装包: run/安装包/记事本.aua"
+    else
+        echo "  !! 缺少 $_note —— 记事本安装包未预置" >&2
     fi
     # 输入法安装包：装到 /run/Aura输入法/Aura输入法.aua 后托盘输入法列表收录，
     # 选中"Aura输入法"即可在桌面输入框用离线拼音打字。
@@ -470,16 +483,18 @@ fi
 # 桌面包里 图标池::目录图标文件 与本布局一一对应。
 AURA_RES_SRC="$REPO_ROOT/用户源码/Aura桌面2.0/Aura桌面资源"
 
-# 按源码结构拷桌面自带图标：Aura桌面图标
+# 按源码结构拷桌面自带图标：Aura桌面图标（递归保留 <应用>/ 子文件夹）
 copy_icon_tree() {
-    local src="$1" dst="$2" sub _f
+    local src="$1" dst="$2" sub _f _rel
     for sub in "Aura桌面图标"; do
         [ -d "$src/$sub" ] || continue
         mkdir -p "$dst/$sub"
-        for _f in "$src/$sub"/*.png; do
+        while IFS= read -r _f; do
             [ -f "$_f" ] || continue
-            cp -f "$_f" "$dst/$sub/"
-        done
+            _rel="${_f#"$src/$sub"/}"
+            mkdir -p "$dst/$sub/$(dirname "$_rel")"
+            cp -f "$_f" "$dst/$sub/$_rel"
+        done < <(find "$src/$sub" -type f -iname '*.png' -print | sort -V)
     done
 }
 
@@ -519,9 +534,8 @@ if [ "${AURA_MATERIAL:-0}" = 1 ]; then
 fi
 
 # ---------- 6x4. 应用自带图标: run/<应用>/图标/** ----------
-# 【每个软件的资源在自己的目录里】源码 <应用目录>/图标/**，安装后 /run/<应用>/图标/**。
-# 桌面包里的图标池对这些槽位写死绝对路径（如 /run/设置/图标/设置.png），
-# 不再从桌面自己的 Aura桌面资源 里取别的软件的图标。
+# 独立的用户态应用（记事本/终端/可选应用等）图标仍随各自应用放 run/<应用>/图标/**；
+# 任务管理器/设置/文件管理器是桌面内置窗口，图标在 Aura桌面资源/Aura桌面图标/<应用>/。
 #   系统应用源码 → 运行目录名（与 build_zm.sh 封包时的 <应用>/<应用>.aua 一致）
 APP_ICON_ROOT="$REPO_ROOT/用户源码/系统应用"
 copy_app_icons() {
@@ -535,12 +549,9 @@ copy_app_icons() {
     done < <(find "$src" -type f -print | sort -V)
 }
 if [ "$CONSOLE_ONLY" != 1 ]; then
-    # 任务管理器 / 设置 / 文件管理器 / 记事本：随 ISO 预装
-    copy_app_icons "$APP_ICON_ROOT/Aura任务管理器2.0/图标" "$ISO_DIR/run/任务管理器/图标"
-    copy_app_icons "$APP_ICON_ROOT/Aura设置2.0/图标"       "$ISO_DIR/run/设置/图标"
-    copy_app_icons "$APP_ICON_ROOT/Aura文件管理器2.0/图标" "$ISO_DIR/run/文件管理器/图标"
-    copy_app_icons "$APP_ICON_ROOT/Aura记事本2.0/图标"     "$ISO_DIR/run/记事本/图标"
-    # 计算器不预装：未安装前 run/计算器 不存在（图标随安装包解压后才落位）。
+    # 任务管理器 / 设置 / 文件管理器是桌面内置窗口，没有独立应用目录；
+    #   它们的图标已放在 Aura桌面资源/Aura桌面图标/<应用>/，由上面的 copy_icon_tree 递归随桌面资源进镜像。
+    # 记事本/计算器不预装：未安装前 run/记事本、run/计算器 不存在（图标随安装包解压后才落位）。
     # 终端：应用目录是 run/Aura终端tty/（背景.bin 也在这里）
     copy_app_icons "$REPO_ROOT/终端源码/终端模块/图标" "$ISO_DIR/run/Aura终端tty/图标"
     # 尚未实现的应用（可选源码/应用/<名>/图标/）：只有图标、还没有软件本体，
@@ -550,7 +561,7 @@ if [ "$CONSOLE_ONLY" != 1 ]; then
         _on="$(basename "$_opt")"
         copy_app_icons "$_opt/图标" "$ISO_DIR/run/$_on/图标"
     done
-    echo "  应用图标 → run/<应用>/图标/（任务管理器/设置/文件管理器/记事本/终端/可选应用）"
+    echo "  应用图标 → run/<应用>/图标/（终端/可选应用；任务管理器/设置/文件管理器图标随桌面资源）"
 fi
 
 # ---------- 6y. 根文件系统包 rootfs/rootfs.pack ----------
@@ -572,8 +583,9 @@ AURA_USER_SUBDIRS="${AURA_USER_SUBDIRS:-zm wd xz tp sp yy}"
 # 桌面只显示快捷方式：预装应用的 .desktop 由下面的 python 写进账户桌面目录。
 # 【2026-12-28】计算器不在列表里 —— 它是"预置安装包"，由用户 pkg install 安装后
 #   由包管理器自己写 usr/root/zm/计算器.desktop（未安装前桌面上不应出现图标）。
+# 【2027-01-01】记事本同样不在列表里 —— 未安装前没有 run/记事本、没有文件夹和桌面图标。
 if [ "$CONSOLE_ONLY" != 1 ]; then
-    AURA_DESKTOP_APPS="${AURA_DESKTOP_APPS:-任务管理器 设置 文件管理器 记事本 终端 此电脑 浏览器 照片 绘图 软件商店 回收站}"
+    AURA_DESKTOP_APPS="${AURA_DESKTOP_APPS:-任务管理器 设置 文件管理器 终端 此电脑 浏览器 照片 绘图 软件商店 回收站}"
 fi
 
 if [ "${ROOTFS:-1}" = 1 ]; then

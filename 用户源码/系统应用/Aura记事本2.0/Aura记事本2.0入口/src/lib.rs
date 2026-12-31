@@ -24,7 +24,7 @@ struct 壳 { 应: 记事本 }
 impl 应用接口 for 壳 {
     fn 调整(&mut self, 宽: u32, 高: u32) { self.应.调整(宽, 高); }
     fn 事件(&mut self, 输入: &事件) { self.应.事件(输入); }
-    fn 更新(&mut self) {}
+    fn 更新(&mut self) { self.应.检查外观(); }
     fn 需要重绘(&self) -> bool { self.应.需要重绘() }
     fn 绘制(&mut self, 画布: &mut dyn 画布) { self.应.绘制(画布); }
     fn 光标增量(&mut self, _画布: &mut dyn 画布) -> bool {

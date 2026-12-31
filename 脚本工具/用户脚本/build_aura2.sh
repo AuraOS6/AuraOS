@@ -62,7 +62,7 @@ CARGO_TARGET_DIR="$RUST_OUT" \
 
 cd "$ROOT"
 ld -nostdlib -static -T "$LINK_SCRIPT" -z max-page-size=0x1000 -e _start \
-    --unresolved-symbols=ignore-all -q --emit-relocs --defsym=BASE=$BASE \
+    --unresolved-symbols=ignore-all -q --emit-relocs --gc-sections --defsym=BASE=$BASE \
     -o "$OUT_ELF" "$BUILD_OUT/crt0.o" "$STATIC_LIB"
 
 # 保险：加载器只认 64/PC32/PLT32/RELATIVE/IRELATIVE/GLOB_DAT/JUMP_SLOT。
